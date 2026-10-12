@@ -667,7 +667,7 @@ impl IpcServer {
                 tracing::warn!("Local console consent could not be completed: {reason:#}");
                 return error(
                     "E_PRODUCT_DESKTOP_CONSENT_DENIED",
-                    "Native consent could not be confirmed in the active local desktop",
+                    crate::console_capture::consent_failure_message(&reason),
                 );
             }
         };
