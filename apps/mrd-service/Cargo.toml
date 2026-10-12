@@ -91,6 +91,7 @@ production-vvc-software-codec = [
 [dev-dependencies]
 mrd-decode-openh264 = { path = "../../crates/mrd-decode-openh264" }
 mrd-encode-openh264 = { path = "../../crates/mrd-encode-openh264" }
+tokio = { workspace = true, features = ["test-util"] }
 realtime-server = { path = "../realtime-server" }
 mrd-transport-quic-quinn = { path = "../../crates/mrd-transport-quic-quinn" }
 mrd-transport-webrtc = { path = "../../crates/mrd-transport-webrtc" }
