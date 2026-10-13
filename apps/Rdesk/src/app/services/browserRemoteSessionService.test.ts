@@ -38,6 +38,33 @@ async function successfulGuestBootstrap(init: RequestInit) {
 }
 
 describe('temporary password guest browser access', () => {
+  it.each([
+    { routePreference: undefined, policy: 'direct_first' },
+    { routePreference: 'wan_relay' as const, policy: 'relay_only' },
+  ])('preserves the guest route policy $policy and requested input scopes in the create wire request', async ({ routePreference, policy }) => {
+    const request = vi.fn(async (url: string, init: RequestInit) => url.endsWith('/guest-browser-sessions') ? successfulGuestBootstrap(init) : new Response('{}'));
+    vi.stubGlobal('fetch', request);
+    await createBrowserRemoteSession('753662296', { temporaryPassword: 'ABCD2345', routePreference });
+    const creates = request.mock.calls.filter(([url]) => url.endsWith('/guest-browser-sessions'));
+    expect(creates).toHaveLength(1);
+    expect(JSON.parse(creates[0]![1].body as string)).toMatchObject({
+      route_policy: policy, access_mode: 'attended', temporary_password: 'ABCD2345',
+      requested_scopes: ['input.keyboard', 'input.pointer', 'screen.view'],
+    });
+  });
+
+  it.each([30, 60])('preserves an explicit 4 Mbps H.264 profile at %i fps in the guest create wire request', async (fps) => {
+    const request = vi.fn(async (url: string, init: RequestInit) => url.endsWith('/guest-browser-sessions') ? successfulGuestBootstrap(init) : new Response('{}'));
+    vi.stubGlobal('fetch', request);
+    const requestedProfile = { width: 1920, height: 1080, fps, bitrate_mbps: 4, codec: 'h264' };
+    await createBrowserRemoteSession('753662296', { temporaryPassword: 'ABCD2345', requestedProfile });
+    const creates = request.mock.calls.filter(([url]) => url.endsWith('/guest-browser-sessions'));
+    expect(creates).toHaveLength(1);
+    expect(JSON.parse(creates[0]![1].body as string)).toMatchObject({
+      requested_profile: requestedProfile, access_mode: 'attended', temporary_password: 'ABCD2345',
+    });
+  });
+
   it.each(['abcd2345', 'ABCD2340', 'ABCD2341', 'ABCD23I5', 'ABCD23O5'])('rejects a password outside the issued alphabet before network access: %s', async (temporaryPassword) => {
     const request = vi.fn(); vi.stubGlobal('fetch', request);
     await expect(createBrowserRemoteSession('753662296', { temporaryPassword })).rejects.toThrow('临时密码');
