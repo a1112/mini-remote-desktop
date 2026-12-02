@@ -15,9 +15,10 @@ pnpm --dir apps/Rdesk install --frozen-lockfile
 pnpm --dir apps/Rdesk debug:project
 ```
 
-要在已启动的 Air 上核对实际版本，再运行下面的只读检查。将路径改为正在验收的应用。它检查双层签名，按 IPC 返回的 PID 核对客户端和后台的实际可执行文件路径；任一进程仍在运行旧包时退出码为非零。
+Air 已安装签名包后，使用 `--launch` 启动并等待客户端、后台通过检查。再次运行会复用相同的运行进程。使用 `--runtime` 可以只读检查。两种模式都校验两个实际 PID 的可执行文件路径和运行时代码签名哈希，同时支持通用二进制。发现旧进程会报告其 PID 和路径，保留正在进行的会话。
 
 ```sh
+pnpm --dir apps/Rdesk debug:project --launch "$HOME/Applications/Rdesk.app"
 pnpm --dir apps/Rdesk debug:project --runtime "$HOME/Applications/Rdesk.app"
 ```
 
