@@ -412,6 +412,8 @@ async fn run_service(
     let (product_ready, product_ready_rx) = tokio::sync::oneshot::channel();
     let mut ipc_task = Box::pin(ipc_server.run_with_ready(ipc_ready));
     let mut management_task = Box::pin(management_server.run_with_ready(management_ready));
+    let resident_consent_server = product_server.clone();
+    let mut resident_consent = Box::pin(resident_consent_server.watch_resident_consent());
     let mut product_task = Box::pin(product_server.run_with_ready(product_ready));
     let mut web_task = Box::pin(web_bridge::wait_for_task(web_bridge_task));
     let mut agent_reconcile = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -444,6 +446,7 @@ async fn run_service(
     let mut shutdown_mode = mrd_ipc::ShutdownMode::Graceful;
     let shutdown_reason = loop {
         tokio::select! {
+            _ = &mut resident_consent, if mode == RunMode::WindowsService => unreachable!("resident consent observer stopped"),
             requested_mode = mrd_service::shutdown::wait_for_shutdown(&app_state) => {
                 shutdown_mode = requested_mode;
                 let _ = lifecycle.apply(LifecycleControl::Stop);
@@ -516,6 +519,7 @@ async fn run_service(
             }
         }
     };
+    drop(resident_consent);
 
     reporter.stop_pending()?;
     // SCM/console stop must close the same admission fence as local IPC stop.
@@ -654,7 +658,12 @@ async fn run_service(
     // macOS runs as the logged-in user and uses its native media adapters. It
     // does not impersonate or launch the Windows interactive Session Agent.
     let public_connection_task = mrd_service::public_connection::spawn(app_state.clone()).await?;
-    let ipc_server = IpcServer::new(app_state.clone());
+    let ui_launcher = shell::macos::MacosUiLauncher::default();
+    let ipc_server = IpcServer::new_with_launcher(
+        app_state.clone(),
+        mrd_ipc::transport::IpcEndpoint::service_from_env_or_default(),
+        Arc::new(std::sync::Mutex::new(ui_launcher.clone())),
+    );
     let management_server = IpcServer::new_management(app_state.clone());
     let _shutdown_runtime = app_state.shutdown.bind_runtime()?;
     let web_bridge_task = web_bridge::spawn_from_env(ipc_server.clone()).await?;
@@ -692,12 +701,15 @@ async fn run_service(
     let mut management_available = true;
     let mut shutdown_mode = mrd_ipc::ShutdownMode::Graceful;
     let mut os_stop_requested = false;
+    let mut consent_wake =
+        Box::pin(ui_launcher.watch_attended_consent(&app_state.session_authorizations));
     loop {
         tokio::select! {
             requested = mrd_service::shutdown::wait_for_shutdown(&app_state) => {
                 shutdown_mode = requested;
                 break;
             }
+            _ = &mut consent_wake => unreachable!("consent wake observer runs until shutdown"),
             _ = interrupt.recv() => { os_stop_requested = true; break; }
             _ = terminate.recv() => { os_stop_requested = true; break; }
             result = &mut ipc_task => {
@@ -721,6 +733,7 @@ async fn run_service(
             }
         }
     }
+    drop(consent_wake);
     reporter.stop_pending()?;
     let _ = app_state.shutdown.request(shutdown_mode.clone());
     drop(ipc_task);

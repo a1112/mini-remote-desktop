@@ -9,10 +9,7 @@ import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
 import type { RemoteSessionSnapshot } from "../adapters/tauri/types";
-import {
-  defaultSelectedScopes,
-  IncomingSessionDialog,
-} from "./IncomingSessionDialog";
+import { IncomingSessionDialog } from "./IncomingSessionDialog";
 
 function makeSession(
   overrides: Partial<RemoteSessionSnapshot> = {},
@@ -61,37 +58,45 @@ describe("IncomingSessionDialog", () => {
     expect(screen.getByRole("checkbox", { name: "控制系统安全桌面" })).toBeInTheDocument();
   });
 
-  it("defaults to every requested permission in development builds", () => {
+  it("approves the requested screen, mouse and keyboard in one click, leaving other permissions unselected", async () => {
+    const onRespond = vi.fn().mockResolvedValue(undefined);
     render(
       <IncomingSessionDialog
-        session={makeSession()}
+        session={makeSession({ requested_scopes: [
+          "input.keyboard", "screen.view", "input.pointer", "clipboard.read", "terminal.open",
+          "secure_desktop.control", "file.write", "power.shutdown",
+        ] })}
         consentDeadlineMs={Date.now() + 30_000}
-        onRespond={vi.fn()}
+        onRespond={onRespond}
       />,
     );
 
-    expect(screen.getByRole("checkbox", { name: "查看本机屏幕" })).toBeChecked();
-    expect(
-      screen.getByRole("checkbox", { name: "控制本机鼠标" }),
-    ).toBeChecked();
-    expect(
-      screen.getByRole("checkbox", { name: "读取本机剪贴板" }),
-    ).toBeChecked();
+    for (const name of ["控制本机键盘", "查看本机屏幕", "控制本机鼠标"]) {
+      expect(screen.getByRole("checkbox", { name })).toBeChecked();
+    }
+    for (const name of ["读取本机剪贴板", "打开本机终端", "控制系统安全桌面", "写入本机文件", "关闭本机"]) {
+      expect(screen.getByRole("checkbox", { name })).not.toBeChecked();
+    }
+    expect(onRespond).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: "同意本次连接" }));
+    expect(onRespond).toHaveBeenCalledTimes(1);
+    expect(onRespond).toHaveBeenCalledWith({
+      session_id: "session-1", decision: "approve", expected_policy_revision: "7",
+      approved_scopes: ["input.keyboard", "screen.view", "input.pointer"],
+    });
   });
 
-  it("keeps the release default limited to screen viewing", () => {
-    const selected = defaultSelectedScopes(makeSession(), false);
-
-    expect([...selected]).toEqual(["screen.view"]);
-  });
-
-  it("does not select a non-screen permission by default in a release build", () => {
-    const selected = defaultSelectedScopes(
-      makeSession({ requested_scopes: ["input.pointer"] }),
-      false,
+  it("requires explicit selection for a request containing only additional permissions", async () => {
+    const onRespond = vi.fn().mockResolvedValue(undefined);
+    render(
+      <IncomingSessionDialog session={makeSession({ requested_scopes: ["file.write"] })}
+        consentDeadlineMs={Date.now() + 30_000} onRespond={onRespond} />,
     );
-
-    expect(selected.size).toBe(0);
+    const approve = screen.getByRole("button", { name: "同意本次连接" });
+    expect(approve).toBeDisabled();
+    await userEvent.click(screen.getByRole("checkbox", { name: "写入本机文件" }));
+    await userEvent.click(approve);
+    expect(onRespond).toHaveBeenCalledWith(expect.objectContaining({ approved_scopes: ["file.write"] }));
   });
 
   it("submits only the explicitly selected permission subset", async () => {
@@ -105,17 +110,18 @@ describe("IncomingSessionDialog", () => {
       />,
     );
 
+    await user.click(screen.getByRole("checkbox", { name: "控制本机鼠标" }));
     await user.click(
       screen.getByRole("checkbox", { name: "读取本机剪贴板" }),
     );
     await user.click(
-      screen.getByRole("button", { name: "在本机确认" }),
+      screen.getByRole("button", { name: "同意本次连接" }),
     );
 
     expect(onRespond).toHaveBeenCalledWith({
       session_id: "session-1",
       decision: "approve",
-      approved_scopes: ["screen.view", "input.pointer"],
+      approved_scopes: ["screen.view", "clipboard.read"],
       expected_policy_revision: "7",
     });
   });
@@ -131,7 +137,7 @@ describe("IncomingSessionDialog", () => {
       />,
     );
 
-    await user.click(screen.getByRole("button", { name: "Deny" }));
+    await user.click(screen.getByRole("button", { name: "拒绝" }));
 
     expect(onRespond).toHaveBeenCalledWith({
       session_id: "session-1",
@@ -141,7 +147,7 @@ describe("IncomingSessionDialog", () => {
     });
   });
 
-  it("enables approval for a requested non-screen scope in development", () => {
+  it("allows a native input-only request without adding a screen grant", () => {
     render(
       <IncomingSessionDialog
         session={makeSession({ requested_scopes: ["input.pointer"] })}
@@ -151,9 +157,25 @@ describe("IncomingSessionDialog", () => {
     );
 
     const approve = screen.getByRole("button", {
-      name: "在本机确认",
+      name: "同意本次连接",
     });
     expect(approve).toBeEnabled();
+  });
+
+  it("requires screen viewing for a browser peer and allows a view-only grant", async () => {
+    const onRespond = vi.fn().mockResolvedValue(undefined);
+    render(<IncomingSessionDialog session={makeSession({
+      peer_device_id: `browser_${"a".repeat(32)}`, requested_scopes: ["screen.view", "input.pointer"],
+    })} consentDeadlineMs={Date.now() + 30_000} onRespond={onRespond} />);
+    const view = screen.getByRole("checkbox", { name: "查看本机屏幕" });
+    const approve = screen.getByRole("button", { name: "同意本次连接" });
+    await userEvent.click(view);
+    expect(approve).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("网页远控需要允许查看本机屏幕");
+    await userEvent.click(view);
+    await userEvent.click(screen.getByRole("checkbox", { name: "控制本机鼠标" }));
+    await userEvent.click(approve);
+    expect(onRespond).toHaveBeenCalledWith(expect.objectContaining({ approved_scopes: ["screen.view"] }));
   });
 
   it("latches the first decision while its submission is pending", async () => {
@@ -171,9 +193,9 @@ describe("IncomingSessionDialog", () => {
     );
 
     const approve = screen.getByRole("button", {
-      name: "在本机确认",
+      name: "同意本次连接",
     });
-    const deny = screen.getByRole("button", { name: "Deny" });
+    const deny = screen.getByRole("button", { name: "拒绝" });
     act(() => {
       fireEvent.click(approve);
       fireEvent.click(deny);
@@ -190,6 +212,9 @@ describe("IncomingSessionDialog", () => {
       resolveSubmission();
       await submission;
     });
+    expect(approve).toBeDisabled();
+    fireEvent.click(deny);
+    expect(onRespond).toHaveBeenCalledTimes(1);
   });
 
   it("disables approval after the consent deadline expires", () => {
@@ -202,10 +227,10 @@ describe("IncomingSessionDialog", () => {
     );
 
     expect(
-      screen.getByRole("button", { name: "在本机确认" }),
+      screen.getByRole("button", { name: "同意本次连接" }),
     ).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Deny" })).toBeEnabled();
-    expect(screen.getByText("This request has expired.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "拒绝" })).toBeEnabled();
+    expect(screen.getByText("本次连接请求已过期。")).toBeInTheDocument();
   });
 
   it("expires an open request when its deadline is reached", () => {
@@ -222,7 +247,7 @@ describe("IncomingSessionDialog", () => {
       );
 
       const approve = screen.getByRole("button", {
-        name: "在本机确认",
+        name: "同意本次连接",
       });
       expect(approve).toBeEnabled();
 
@@ -231,10 +256,43 @@ describe("IncomingSessionDialog", () => {
       });
 
       expect(approve).toBeDisabled();
-      expect(screen.getByText("This request has expired.")).toBeInTheDocument();
+      expect(screen.getByText("本次连接请求已过期。")).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("rechecks the clock on approval even if the deadline timer was suspended", () => {
+    vi.useFakeTimers();
+    try {
+      const deadline = Date.now() + 1_000;
+      const onRespond = vi.fn();
+      render(<IncomingSessionDialog session={makeSession()} consentDeadlineMs={deadline} onRespond={onRespond} />);
+      const approve = screen.getByRole("button", { name: "同意本次连接" });
+      vi.setSystemTime(deadline);
+      fireEvent.click(approve);
+      expect(onRespond).not.toHaveBeenCalled();
+      expect(approve).toBeDisabled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("isolates old submissions from a new policy revision and its pending decision", async () => {
+    let rejectPrevious!: (error: Error) => void;
+    const onRespond = vi.fn()
+      .mockReturnValueOnce(new Promise<void>((_, reject) => { rejectPrevious = reject; }))
+      .mockReturnValueOnce(new Promise<void>(() => {}));
+    const deadline = Date.now() + 30_000;
+    const { rerender } = render(<IncomingSessionDialog session={makeSession()} consentDeadlineMs={deadline} onRespond={onRespond} />);
+    await userEvent.click(screen.getByRole("checkbox", { name: "读取本机剪贴板" }));
+    await userEvent.click(screen.getByRole("button", { name: "同意本次连接" }));
+    rerender(<IncomingSessionDialog session={makeSession({ policy_revision: "8" })} consentDeadlineMs={deadline} onRespond={onRespond} />);
+    expect(screen.getByRole("checkbox", { name: "读取本机剪贴板" })).not.toBeChecked();
+    const approve = screen.getByRole("button", { name: "同意本次连接" });
+    await userEvent.click(approve);
+    await act(async () => { rejectPrevious(new Error("stale")); });
+    expect(approve).toBeDisabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(onRespond).toHaveBeenLastCalledWith(expect.objectContaining({ expected_policy_revision: "8" }));
   });
 
   it("resets permission selections when the session changes", async () => {
@@ -288,7 +346,7 @@ describe("IncomingSessionDialog", () => {
       />,
     );
 
-    const deny = screen.getByRole("button", { name: "Deny" });
+    const deny = screen.getByRole("button", { name: "拒绝" });
     await user.click(deny);
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -301,17 +359,20 @@ describe("IncomingSessionDialog", () => {
   });
 
   it("puts initial focus on the safe deny action", async () => {
+    const onRespond = vi.fn().mockResolvedValue(undefined);
     render(
       <IncomingSessionDialog
         session={makeSession()}
         consentDeadlineMs={Date.now() + 30_000}
-        onRespond={vi.fn()}
+        onRespond={onRespond}
       />,
     );
 
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Deny" })).toHaveFocus();
+      expect(screen.getByRole("button", { name: "拒绝" })).toHaveFocus();
     });
+    await userEvent.keyboard("{Enter}");
+    expect(onRespond).toHaveBeenCalledWith(expect.objectContaining({ decision: "deny", approved_scopes: [] }));
   });
 
   it("does not silently dismiss on Escape or an overlay click", async () => {

@@ -9,6 +9,7 @@ import type {
 
 const adapter = vi.hoisted(() => ({
   getRemoteSession: vi.fn(),
+  presentIncomingConsent: vi.fn(),
   respondToConsent: vi.fn(),
   showWindow: vi.fn(),
   subscribeSessionEvents: vi.fn(),
@@ -20,6 +21,7 @@ vi.mock('../utils/runtime', () => ({ isTauriRuntime: () => true }));
 
 vi.mock("../adapters/tauri", () => ({
   ipcGetRemoteSession: adapter.getRemoteSession,
+  ipcPresentIncomingConsent: adapter.presentIncomingConsent,
   ipcRespondToConsent: adapter.respondToConsent,
   ipcSubscribeSessionEvents: adapter.subscribeSessionEvents,
   showWindow: adapter.showWindow,
@@ -106,6 +108,7 @@ describe("IncomingSessionConsentHost", () => {
   beforeEach(() => {
     localStorage.clear();
     adapter.getRemoteSession.mockReset();
+    adapter.presentIncomingConsent.mockReset();
     adapter.respondToConsent.mockReset();
     adapter.showWindow.mockReset();
     adapter.subscribeSessionEvents.mockReset();
@@ -159,7 +162,7 @@ describe("IncomingSessionConsentHost", () => {
     render(<IncomingSessionConsentHost />);
 
     expect(
-      await screen.findByRole("heading", { name: "Incoming remote session" }),
+      await screen.findByRole("heading", { name: "远程连接请求" }),
     ).toBeInTheDocument();
     expect(screen.getByText("device-living-room")).toBeInTheDocument();
     expect(adapter.getRemoteSession).toHaveBeenCalledWith("session-1");
@@ -263,7 +266,7 @@ describe("IncomingSessionConsentHost", () => {
       expect(adapter.subscribeSessionEvents).toHaveBeenCalledTimes(2);
     });
     expect(
-      await screen.findByRole("heading", { name: "Incoming remote session" }),
+      await screen.findByRole("heading", { name: "远程连接请求" }),
     ).toBeInTheDocument();
     expect(adapter.getRemoteSession).not.toHaveBeenCalled();
     expect(adapter.subscribeSessionEvents).toHaveBeenLastCalledWith({
@@ -504,7 +507,7 @@ describe("IncomingSessionConsentHost", () => {
 
     expect(await screen.findByText("device-living-room")).toBeInTheDocument();
     expect(screen.queryByText("device-office")).not.toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Deny" }));
+    await user.click(screen.getByRole("button", { name: "拒绝" }));
 
     expect(adapter.respondToConsent).toHaveBeenCalledWith({
       session_id: "session-1",
@@ -638,7 +641,7 @@ describe("IncomingSessionConsentHost", () => {
 
     render(<IncomingSessionConsentHost />);
 
-    const deny = await screen.findByRole("button", { name: "Deny" });
+    const deny = await screen.findByRole("button", { name: "拒绝" });
     await user.click(deny);
     await waitFor(() => {
       expect(deny).toBeEnabled();
@@ -697,7 +700,7 @@ describe("IncomingSessionConsentHost", () => {
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   });
 
-  it("uses the authoritative authorization expiry when the service provides it", async () => {
+  it("does not reveal a stale request after its authoritative expiry", async () => {
     const now = Date.now();
     adapter.subscribeSessionEvents
       .mockResolvedValueOnce({ ok: true, value: subscription() })
@@ -712,10 +715,95 @@ describe("IncomingSessionConsentHost", () => {
 
     render(<IncomingSessionConsentHost />);
 
-    expect(await screen.findByText("This request has expired.")).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "在本机确认" }),
-    ).toBeDisabled();
+    await waitFor(() => expect(adapter.getRemoteSession).toHaveBeenCalledWith("session-1"));
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(adapter.showWindow).not.toHaveBeenCalled();
+    expect(adapter.respondToConsent).not.toHaveBeenCalled();
+  });
+
+  it("reveals the next live request when the first expires without an answer", async () => {
+    vi.useFakeTimers();
+    const first = makeSession({ authorization_expires_at_ms: Date.now() + 1000 });
+    const second = makeSession({ session_id: "later", peer_device_id: "second-device" });
+    adapter.subscribeSessionEvents.mockResolvedValueOnce({
+      ok: true, value: subscription({ events: [], pending_sessions: [first, second] }),
+    });
+    render(<IncomingSessionConsentHost />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(screen.getByText(first.peer_device_id)).toBeInTheDocument();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
+    expect(screen.getByText(second.peer_device_id)).toBeInTheDocument();
+    expect(adapter.showWindow).toHaveBeenCalledTimes(2);
+    expect(adapter.respondToConsent).not.toHaveBeenCalled();
+  });
+
+  it("presents one Windows native prompt for a repeated snapshot and accepts its decision", async () => {
+    const userAgent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Windows NT 10.0");
+    try {
+      const current = makeSession({ requested_scopes: ["screen.view", "input.pointer", "clipboard.read"] });
+      const prompt = deferred<{ ok: true; value: RemoteSessionSnapshot }>();
+      adapter.presentIncomingConsent.mockReturnValue(prompt.promise);
+      const next = deferred<{ ok: true; value: SessionEventSubscription }>();
+      const stale = deferred<{ ok: true; value: SessionEventSubscription }>();
+      adapter.subscribeSessionEvents
+        .mockResolvedValueOnce({ ok: true, value: subscription({ events: [], pending_sessions: [current], poll_after_ms: 0 }) })
+        .mockReturnValueOnce(next.promise)
+        .mockReturnValueOnce(stale.promise);
+      render(<IncomingSessionConsentHost />);
+      await waitFor(() => expect(adapter.presentIncomingConsent).toHaveBeenCalledExactlyOnceWith("session-1", "7"));
+      await act(async () => {
+        next.resolve({ ok: true, value: subscription({ events: [], pending_sessions: [{ ...current }], cursor_state: "reset_required", poll_after_ms: 0 }) });
+      });
+      await waitFor(() => expect(adapter.subscribeSessionEvents).toHaveBeenCalledTimes(3));
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+      expect(adapter.showWindow).not.toHaveBeenCalled();
+      await act(async () => {
+        prompt.resolve({ ok: true, value: { ...current, authorization_state: "denied" } });
+      });
+      await act(async () => {
+        stale.resolve({ ok: true, value: subscription({ events: [], pending_sessions: [current], cursor_state: "reset_required" }) });
+      });
+      expect(adapter.presentIncomingConsent).toHaveBeenCalledTimes(1);
+      expect(adapter.respondToConsent).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    } finally { userAgent.mockRestore(); }
+  });
+
+  it("dismisses a request already answered in the resident Agent without opening a second form", async () => {
+    vi.useFakeTimers();
+    const userAgent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Windows NT 10.0");
+    try {
+      const current = makeSession();
+      adapter.subscribeSessionEvents.mockResolvedValueOnce({
+        ok: true, value: subscription({ events: [], pending_sessions: [current] }),
+      });
+      adapter.presentIncomingConsent
+        .mockResolvedValueOnce({ ok: false, error: { code: "E_NATIVE_CONSENT_BUSY", message: "Already presenting" } })
+        .mockResolvedValueOnce({ ok: false, error: { code: "E_NATIVE_CONSENT_RESOLVED", message: "Already answered" } });
+      render(<IncomingSessionConsentHost />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(adapter.presentIncomingConsent).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+      expect(adapter.presentIncomingConsent).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+      expect(adapter.respondToConsent).not.toHaveBeenCalled();
+      expect(adapter.showWindow).not.toHaveBeenCalled();
+    } finally { userAgent.mockRestore(); }
+  });
+
+  it("requires a fresh native decision after an Agent error", async () => {
+    const userAgent = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Windows NT 10.0");
+    try {
+      adapter.subscribeSessionEvents.mockResolvedValueOnce({ ok: true, value: subscription({ events: [], pending_sessions: [makeSession()] }) });
+      adapter.presentIncomingConsent.mockResolvedValueOnce({ ok: false, error: { code: "E_PRODUCT_DESKTOP_CONSENT_DENIED", message: "Agent unavailable" } })
+        .mockImplementationOnce(() => new Promise(() => undefined));
+      render(<IncomingSessionConsentHost />);
+      expect(await screen.findByText(/Agent unavailable/)).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "同意本次连接" })).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "重新显示系统授权窗口" }));
+      expect(adapter.presentIncomingConsent).toHaveBeenCalledTimes(2);
+      expect(adapter.respondToConsent).not.toHaveBeenCalled();
+    } finally { userAgent.mockRestore(); }
   });
 
   it("stops safely when an in-flight poll resolves after teardown", async () => {
@@ -758,5 +846,16 @@ describe("IncomingSessionConsentHost", () => {
     });
 
     expect(adapter.subscribeSessionEvents).not.toHaveBeenCalled();
+  });
+
+  it("waits for the primary window identity before presenting any requests", async () => {
+    vi.useFakeTimers();
+    windowApi.getLabel.mockResolvedValueOnce(null).mockResolvedValueOnce("main");
+    adapter.subscribeSessionEvents.mockImplementation(() => new Promise(() => undefined));
+    render(<IncomingSessionConsentHost />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(adapter.subscribeSessionEvents).not.toHaveBeenCalled();
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(adapter.subscribeSessionEvents).toHaveBeenCalledTimes(1);
   });
 });

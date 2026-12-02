@@ -1833,6 +1833,14 @@ mod wire {
         pub authorization_expires_at_ms: Option<u64>,
     }
 
+    /// Identity of the pending request to show on the trusted Windows desktop.
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    pub struct IncomingConsentPresentation {
+        pub session_id: SessionId,
+        pub expected_policy_revision: DecimalU64,
+    }
+
     /// Local user's response to an exact incoming session request.
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
     pub struct ConsentResponse {
@@ -2228,6 +2236,9 @@ mod wire {
         GetRemoteSession { session_id: SessionId },
         /// Request a new authorized remote session without starting media early.
         RequestRemoteSession { request: RemoteSessionRequest },
+        /// Ask the installed Windows Agent to show an attended prompt. Only the
+        /// native Agent can supply the decision and scopes for this request.
+        PresentIncomingConsent(IncomingConsentPresentation),
         /// Record local attended consent for exact scopes and policy revision.
         RespondToConsent { response: ConsentResponse },
         /// Enable unattended access under a non-secret local policy.
@@ -2485,6 +2496,7 @@ mod wire {
                     | Self::SetSessionAudioMuted { .. }
                     | Self::RequestRemoteSession { .. }
                     | Self::RespondToConsent { .. }
+                    | Self::PresentIncomingConsent(_)
                     | Self::EnableUnattendedAccess { .. }
                     | Self::DisableUnattendedAccess { .. }
                     | Self::RotateUnattendedAccess { .. }

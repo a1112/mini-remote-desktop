@@ -54,8 +54,10 @@ pub struct VerifiedIncomingAuthorizationRequest {
 
 #[derive(Debug, Clone)]
 struct AuthorizationRecord {
-    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
     instance_id: u64,
+    #[cfg(any(windows, test))]
+    native_prompt_claimed: bool,
     request: VerifiedIncomingAuthorizationRequest,
     snapshot: RemoteSessionSnapshot,
     grant: Option<VerifiedSessionGrant>,
@@ -106,6 +108,8 @@ fn new_authorization_record(
     let (cancellation, _) = watch::channel(false);
     AuthorizationRecord {
         instance_id,
+        #[cfg(any(windows, test))]
+        native_prompt_claimed: false,
         request,
         snapshot,
         grant: None,
@@ -520,6 +524,100 @@ impl SessionAuthorizationRegistry {
         drop(inner);
         self.changed.notify_waiters();
         Ok(snapshot)
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    pub(crate) async fn next_attended_consent(&self, after: u64) -> (SessionId, u64) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let inner = self.inner.lock().await;
+                let now = unix_time_ms();
+                if let Some(record) = inner
+                    .records
+                    .values()
+                    .filter(|record| {
+                        record.instance_id > after && awaits_attended_consent(record, now)
+                    })
+                    .min_by_key(|record| record.instance_id)
+                {
+                    return (record.snapshot.session_id.clone(), record.instance_id);
+                }
+            }
+            changed.await;
+        }
+    }
+
+    /// The SCM watcher and an installed window can observe the same event. Reserve
+    /// delivery on the aggregate itself so a lost Agent reply cannot replay its prompt.
+    #[cfg(any(windows, test))]
+    pub(crate) async fn claim_native_prompt(
+        &self,
+        session_id: &SessionId,
+        instance: u64,
+        now: u64,
+    ) -> bool {
+        let mut inner = self.inner.lock().await;
+        let Some(record) = inner.records.get_mut(session_id) else {
+            return false;
+        };
+        if record.instance_id != instance
+            || record.native_prompt_claimed
+            || !awaits_attended_consent(record, now)
+        {
+            return false;
+        }
+        record.native_prompt_claimed = true;
+        true
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) async fn wait_native_prompt_invalid(
+        &self,
+        id: &SessionId,
+        instance: u64,
+        revision: DecimalU64,
+    ) {
+        loop {
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let now = unix_time_ms();
+            let deadline = {
+                let inner = self.inner.lock().await;
+                let Some(record) = inner.records.get(id) else {
+                    return;
+                };
+                if record.instance_id != instance
+                    || record.snapshot.policy_revision != revision
+                    || !awaits_attended_consent(record, now)
+                {
+                    return;
+                }
+                record.request.expires_at_ms
+            };
+            tokio::select! {
+                _ = changed => {}
+                _ = tokio::time::sleep(Duration::from_millis(deadline.saturating_sub(now))) => return,
+            }
+        }
+    }
+
+    // The immutable instance distinguishes reuse of the same public session ID. Serialize
+    // only the actual notification dispatch with consent, revocation and expiration.
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn if_still_awaiting_consent<T>(
+        &self,
+        session_id: &SessionId,
+        instance: u64,
+        dispatch: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let inner = self.inner.lock().await;
+        let record = inner.records.get(session_id)?;
+        (record.instance_id == instance && awaits_attended_consent(record, unix_time_ms()))
+            .then(dispatch)
     }
 
     pub async fn snapshot(&self, session_id: &SessionId) -> Option<RemoteSessionSnapshot> {
@@ -1391,7 +1489,21 @@ impl SessionAuthorizationRegistry {
 
     pub async fn respond_to_consent_with_audit<F>(
         &self,
+        response: ConsentResponse,
+        decided_at_ms: u64,
+        audit: F,
+    ) -> Result<RemoteSessionSnapshot, ConsentResolutionError>
+    where
+        F: FnOnce(&RemoteSessionSnapshot, &ConsentResponse) -> bool,
+    {
+        self.respond_to_consent_for_instance_with_audit(response, None, decided_at_ms, audit)
+            .await
+    }
+
+    pub(crate) async fn respond_to_consent_for_instance_with_audit<F>(
+        &self,
         mut response: ConsentResponse,
+        expected_instance: Option<u64>,
         decided_at_ms: u64,
         audit: F,
     ) -> Result<RemoteSessionSnapshot, ConsentResolutionError>
@@ -1406,6 +1518,12 @@ impl SessionAuthorizationRegistry {
                 "remote consent request was not found",
             )));
         };
+        if expected_instance.is_some_and(|expected| expected != record.instance_id) {
+            return Err(ConsentResolutionError::Rejected(failure(
+                RemoteReasonCode::PolicyChanged,
+                "local consent belongs to an earlier authorization request",
+            )));
+        }
         if record.snapshot.authorization_state != RemoteAuthorizationState::AwaitingLocalConsent {
             return Err(ConsentResolutionError::Rejected(
                 record.snapshot.failure.clone().unwrap_or_else(|| {
@@ -1717,6 +1835,14 @@ fn is_terminal_authorization_state(state: RemoteAuthorizationState) -> bool {
             | RemoteAuthorizationState::LockedOut
             | RemoteAuthorizationState::PolicyChanged
     )
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn awaits_attended_consent(record: &AuthorizationRecord, now: u64) -> bool {
+    record.snapshot.role == RemoteSessionRole::Agent
+        && record.snapshot.access_mode == RemoteAccessMode::Attended
+        && record.snapshot.authorization_state == RemoteAuthorizationState::AwaitingLocalConsent
+        && now < record.request.expires_at_ms
 }
 
 fn is_pending_incoming_record(record: &AuthorizationRecord) -> bool {
@@ -2170,6 +2296,127 @@ mod tests {
     const EXPIRES_AT_MS: u64 = 20_000;
 
     #[tokio::test]
+    async fn native_consent_is_delivered_once_across_resident_and_product_observers() {
+        let registry = SessionAuthorizationRegistry::default();
+        let session = registry
+            .begin_verified_incoming(control_request("native-claim", &[7; 32]))
+            .await
+            .unwrap();
+        let (instance, _) = registry
+            .product_audit_binding(&session.session_id)
+            .await
+            .unwrap();
+        assert!(
+            !registry
+                .claim_native_prompt(&session.session_id, instance + 1, CREATED_AT_MS + 1)
+                .await
+        );
+        assert!(
+            !registry
+                .claim_native_prompt(&session.session_id, instance, EXPIRES_AT_MS)
+                .await
+        );
+        let (resident, window) = tokio::join!(
+            registry.claim_native_prompt(&session.session_id, instance, CREATED_AT_MS + 1),
+            registry.claim_native_prompt(&session.session_id, instance, CREATED_AT_MS + 1)
+        );
+        assert_ne!(resident, window);
+        let (_, still_pending) = registry
+            .product_audit_binding(&session.session_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            still_pending.authorization_state,
+            RemoteAuthorizationState::AwaitingLocalConsent
+        );
+        assert!(still_pending.granted_scopes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn resolved_native_consent_cancels_the_prompt_and_cannot_be_replayed() {
+        let registry = SessionAuthorizationRegistry::default();
+        let now = unix_time_ms();
+        let mut request = control_request("native-denied", &[8; 32]);
+        request.created_at_ms = now;
+        request.expires_at_ms = now + 30_000;
+        let session = registry.begin_verified_incoming(request).await.unwrap();
+        let (instance, _) = registry
+            .product_audit_binding(&session.session_id)
+            .await
+            .unwrap();
+        assert!(
+            registry
+                .claim_native_prompt(&session.session_id, instance, now)
+                .await
+        );
+        let withdrawn = registry.wait_native_prompt_invalid(
+            &session.session_id,
+            instance,
+            session.policy_revision,
+        );
+        tokio::pin!(withdrawn);
+        assert!(timeout(Duration::from_millis(10), &mut withdrawn)
+            .await
+            .is_err());
+        let denied = registry
+            .respond_to_consent(
+                ConsentResponse {
+                    session_id: session.session_id.clone(),
+                    decision: ConsentDecision::Deny,
+                    approved_scopes: vec![],
+                    expected_policy_revision: session.policy_revision,
+                },
+                unix_time_ms(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.authorization_state, RemoteAuthorizationState::Denied);
+        timeout(Duration::from_secs(1), withdrawn).await.unwrap();
+        assert!(
+            !registry
+                .claim_native_prompt(&session.session_id, instance, unix_time_ms())
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_native_consent_cannot_approve_a_different_request_instance() {
+        let registry = SessionAuthorizationRegistry::default();
+        let session = registry
+            .begin_verified_incoming(control_request("native-reuse", &[7; 32]))
+            .await
+            .unwrap();
+        let (instance, _) = registry
+            .product_audit_binding(&session.session_id)
+            .await
+            .unwrap();
+        let response = ConsentResponse {
+            session_id: session.session_id.clone(),
+            expected_policy_revision: session.policy_revision,
+            decision: ConsentDecision::Approve,
+            approved_scopes: vec![RemotePermissionScope::InputKeyboard],
+        };
+        let result = registry
+            .respond_to_consent_for_instance_with_audit(
+                response,
+                Some(instance + 1),
+                CREATED_AT_MS + 1,
+                |_, _| panic!("stale approval must not be committed"),
+            )
+            .await;
+        assert!(matches!(result, Err(ConsentResolutionError::Rejected(_))));
+        let (_, pending) = registry
+            .product_audit_binding(&session.session_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            pending.authorization_state,
+            RemoteAuthorizationState::AwaitingLocalConsent
+        );
+        assert!(pending.granted_scopes.is_empty());
+    }
+
+    #[tokio::test]
     async fn same_account_authorization_intersects_ceilings_without_publishing_consent() {
         let registry = SessionAuthorizationRegistry::default();
         let mut request = control_request("same-account-intersection", &[7; 32]);
@@ -2495,6 +2742,88 @@ mod tests {
             assert!(inner.events.is_empty());
             assert_eq!(inner.next_instance_id, u64::MAX);
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_consent_wake_observes_only_new_pending_attended_instances() {
+        let registry = SessionAuthorizationRegistry::default();
+        let now = unix_time_ms();
+        let make_request = |id, key| {
+            let mut request = control_request(id, &[key; 32]);
+            request.created_at_ms = now;
+            request.expires_at_ms = now + 30_000;
+            request
+        };
+        registry
+            .begin_outgoing(make_request("outgoing", 1))
+            .await
+            .unwrap();
+        registry
+            .begin_same_account_incoming_with_audit(make_request("own", 2), |_| true)
+            .await
+            .unwrap();
+        let mut unattended = make_request("unattended", 3);
+        unattended.access_mode = RemoteAccessMode::Unattended;
+        registry.begin_verified_incoming(unattended).await.unwrap();
+        let mut expired = make_request("expired", 4);
+        expired.created_at_ms = now - 1_000;
+        expired.expires_at_ms = now;
+        registry.begin_verified_incoming(expired).await.unwrap();
+        let wait = registry.next_attended_consent(0);
+        tokio::pin!(wait);
+        assert!(timeout(Duration::from_millis(10), &mut wait).await.is_err());
+
+        let request = make_request("ordinary", 5);
+        registry
+            .begin_verified_incoming(request.clone())
+            .await
+            .unwrap();
+        let (session_id, instance) = timeout(Duration::from_secs(1), wait).await.unwrap();
+        assert_eq!(session_id, request.session_id);
+        assert_eq!(
+            registry
+                .if_still_awaiting_consent(&session_id, instance, || 42)
+                .await,
+            Some(42)
+        );
+        assert!(timeout(
+            Duration::from_millis(10),
+            registry.next_attended_consent(instance)
+        )
+        .await
+        .is_err());
+
+        registry
+            .revoke_peer_authorizations(&request.peer_key_id, now + 1)
+            .await;
+        assert!(registry
+            .if_still_awaiting_consent(&session_id, instance, || panic!("revoked"))
+            .await
+            .is_none());
+        // Model reclamation of the terminal record, then an identical ID from a new request.
+        registry.inner.lock().await.records.remove(&session_id);
+        registry.begin_verified_incoming(request).await.unwrap();
+        let (replacement, new_instance) = registry.next_attended_consent(instance).await;
+        assert_eq!(replacement, session_id);
+        assert!(new_instance > instance);
+        assert!(registry
+            .if_still_awaiting_consent(&session_id, instance, || panic!("reused ID"))
+            .await
+            .is_none());
+        registry
+            .inner
+            .lock()
+            .await
+            .records
+            .get_mut(&session_id)
+            .unwrap()
+            .request
+            .expires_at_ms = now;
+        assert!(registry
+            .if_still_awaiting_consent(&session_id, new_instance, || panic!("expired"))
+            .await
+            .is_none());
     }
 
     fn control_request(

@@ -28,8 +28,75 @@ use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
 
 const MAX_CONSOLE_TARGETS: usize = 64;
 
+pub(crate) fn is_basic_desktop_scope(scope: &RemotePermissionScope) -> bool {
+    matches!(
+        scope,
+        RemotePermissionScope::ScreenView
+            | RemotePermissionScope::InputPointer
+            | RemotePermissionScope::InputKeyboard
+    )
+}
+
+/// Console and logon verified at the product pipe or at Agent registration.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConsoleLogon {
+    pub(crate) windows_session_id: u32,
+    pub(crate) logon_sid_hash: [u8; 32],
+}
+
+impl From<&ObservedAgentIdentity> for ConsoleLogon {
+    fn from(caller: &ObservedAgentIdentity) -> Self {
+        Self {
+            windows_session_id: caller.windows_session_id,
+            logon_sid_hash: caller.logon_sid_hash,
+        }
+    }
+}
+
+impl ConsoleLogon {
+    pub(crate) fn resident_owner(state: &AppState) -> Option<Self> {
+        let windows_session_id = active_console().ok()?;
+        let logon_sid_hash = state
+            .agent_registry
+            .active_for_session_at(windows_session_id, now_ms())
+            .map(|agent| agent.identity.logon_sid_hash)
+            .or_else(|| crate::agent_runtime::console_token_logon_hash(windows_session_id))?;
+        Some(Self {
+            windows_session_id,
+            logon_sid_hash,
+        })
+    }
+
+    pub(crate) fn current_agent(state: &AppState) -> Option<Self> {
+        let windows_session_id = active_console().ok()?;
+        if !console_is_unlocked(windows_session_id) {
+            return None;
+        }
+        let now = now_ms();
+        let agent = state
+            .agent_registry
+            .active_for_session_at(windows_session_id, now)?;
+        for capability in [AgentCapability::Capture, AgentCapability::Consent] {
+            state
+                .agent_registry
+                .bind_active_session(windows_session_id, capability, now)
+                .ok()?;
+        }
+        Some(Self {
+            windows_session_id,
+            logon_sid_hash: agent.identity.logon_sid_hash,
+        })
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The local desktop is temporarily unavailable")]
+pub(crate) struct ConsentDesktopUnavailable;
+
 #[derive(Clone)]
 struct Target {
+    // Only the attended request that installed this binding may roll it back.
+    native_instance: Option<u64>,
     binding: AgentBinding,
     logon_hash: [u8; 32],
     authorization_expires_at_ms: u64,
@@ -68,6 +135,7 @@ pub struct ConsoleCaptureState {
     targets: Mutex<HashMap<SessionId, Target>>,
     issuer: RwLock<Option<Arc<ExecuteGrantIssuer>>>,
     operation: Mutex<()>,
+    pub(crate) consent_presentation: Mutex<()>,
     cleanup_cursor: std::sync::atomic::AtomicUsize,
 }
 
@@ -92,31 +160,26 @@ impl ConsoleCaptureState {
             .context("Capture authority unavailable")
     }
 
-    /// Called only from the already kernel-authenticated product consent path.
-    pub(crate) async fn prepare_consent(
+    /// Both the initial permission ceiling and the returned decision come from the
+    /// resident and the bound interactive Agent. A present-only caller supplies neither.
+    pub(crate) async fn prompt_for_consent(
         &self,
         state: &AppState,
-        caller: &ObservedAgentIdentity,
-        response: &ConsentResponse,
-    ) -> Result<()> {
-        if response.decision != ConsentDecision::Approve
-            || !response.approved_scopes.iter().any(|scope| {
-                matches!(
-                    scope,
-                    RemotePermissionScope::ScreenView
-                        | RemotePermissionScope::InputPointer
-                        | RemotePermissionScope::InputKeyboard
-                )
-            })
-        {
-            return Ok(());
-        }
-        let _operation = self.operation.lock().await;
-        let snapshot = state
+        desktop: ConsoleLogon,
+        session_id: &SessionId,
+        revision: mrd_ipc::DecimalU64,
+        expected_instance: u64,
+        selection: Option<&[RemotePermissionScope]>,
+    ) -> Result<ConsentResponse> {
+        let (instance, snapshot) = state
             .session_authorizations
-            .snapshot(&response.session_id)
+            .product_audit_binding(session_id)
             .await
             .context("Consent request no longer exists")?;
+        ensure!(
+            instance == expected_instance,
+            "Consent request was replaced"
+        );
         ensure!(
             snapshot.role == RemoteSessionRole::Agent
                 && snapshot.access_mode == RemoteAccessMode::Attended,
@@ -127,38 +190,37 @@ impl ConsoleCaptureState {
             "Consent is no longer pending"
         );
         ensure!(
-            snapshot.policy_revision == response.expected_policy_revision,
+            snapshot.policy_revision == revision,
             "Consent policy changed"
         );
-        let active = active_console()?;
-        ensure!(
-            caller.windows_session_id == active,
-            "Consent caller is not in the active console"
-        );
+        let active = active_console().map_err(|_| ConsentDesktopUnavailable)?;
+        if desktop.windows_session_id != active {
+            return Err(ConsentDesktopUnavailable.into());
+        }
         let observed = state
             .agent_registry
             .active_for_session_at(active, now_ms())
-            .context("No capture Agent owns this console")?;
-        ensure!(
-            observed.identity.logon_sid_hash == caller.logon_sid_hash,
-            "Capture Agent belongs to another logon"
-        );
+            .ok_or(ConsentDesktopUnavailable)?;
+        if observed.identity.logon_sid_hash != desktop.logon_sid_hash {
+            return Err(ConsentDesktopUnavailable.into());
+        }
         ensure!(
             observed.identity.protocol_minor
                 >= mrd_agent_ipc::AGENT_IPC_INPUT_DEADLINE_PROTOCOL_MINOR,
             "Capture Agent must be updated"
         );
+        let offered = selection.unwrap_or(&snapshot.requested_scopes);
         ensure!(
-            response
-                .approved_scopes
-                .iter()
-                .all(|scope| snapshot.requested_scopes.contains(scope)),
+            !offered.is_empty()
+                && offered
+                    .iter()
+                    .all(|scope| snapshot.requested_scopes.contains(scope)),
             "Consent cannot expand requested permissions"
         );
-        let binding =
-            state
-                .agent_registry
-                .bind_active_session(active, AgentCapability::Capture, now_ms())?;
+        let binding = state
+            .agent_registry
+            .bind_active_session(active, AgentCapability::Capture, now_ms())
+            .map_err(|_| ConsentDesktopUnavailable)?;
         {
             let mut targets = self.targets.lock().await;
             targets.retain(|_, target| {
@@ -167,17 +229,17 @@ impl ConsoleCaptureState {
                     || target.authorization_expires_at_ms > now_ms()
             });
             ensure!(
-                targets.len() < MAX_CONSOLE_TARGETS || targets.contains_key(&response.session_id),
+                targets.len() < MAX_CONSOLE_TARGETS || targets.contains_key(session_id),
                 "Capture session limit reached"
             );
-            if let Some(existing) = targets.get(&response.session_id) {
+            if let Some(existing) = targets.get(session_id) {
                 ensure!(
                     !existing.closing
                         && !existing.input.values().any(|input| input.cleanup_pending),
                     "Desktop cleanup is still pending"
                 );
                 ensure!(
-                    existing.binding == binding && existing.logon_hash == caller.logon_sid_hash,
+                    existing.binding == binding && existing.logon_hash == desktop.logon_sid_hash,
                     "Consent cannot retarget an existing desktop"
                 );
             }
@@ -188,44 +250,58 @@ impl ConsoleCaptureState {
             .context("Consent deadline missing")?
             .min(now.saturating_add(15_000));
         ensure!(expires > now, "Consent request expired");
-        let native = state
+        let server = state
             .console_agent_server()
-            .context("Capture Agent server unavailable")?
-            .request_consent(mrd_agent_ipc::ConsentRequest {
+            .context("Capture Agent server unavailable")?;
+        let consent_binding = state
+            .agent_registry
+            .bind_active_session(active, AgentCapability::Consent, now)
+            .map_err(|_| ConsentDesktopUnavailable)?;
+        // Pin the delivery route before enqueueing. A different logon or generation
+        // must never receive a prompt merely because it reused a Windows session ID.
+        if consent_binding.connection_id() != observed.connection_id
+            || consent_binding.connection_id() != binding.connection_id()
+            || consent_binding.desktop_epoch() != binding.desktop_epoch()
+            || ConsoleLogon::current_agent(state) != Some(desktop)
+        {
+            return Err(ConsentDesktopUnavailable.into());
+        }
+        ensure!(
+            state
+                .session_authorizations
+                .claim_native_prompt(session_id, instance, now)
+                .await,
+            "This consent prompt is no longer pending or has already been delivered"
+        );
+        let prompt = server.request_consent_on(
+            Some(consent_binding),
+            mrd_agent_ipc::ConsentRequest {
                 request_token: 1,
                 request_id: random_id()?,
-                session_id: response.session_id.clone(),
+                session_id: session_id.clone(),
                 peer: PeerBinding {
                     device_id: snapshot.peer_device_id.clone(),
                     key_id: decode_peer_key(&snapshot.peer_key_id)?,
                 },
-                requested_scopes: response
-                    .approved_scopes
-                    .iter()
-                    .copied()
-                    .map(PermissionScope::from)
-                    .collect(),
+                requested_scopes: offered.iter().copied().map(PermissionScope::from).collect(),
                 policy_revision: snapshot.policy_revision.get(),
                 windows_session_id: active,
                 issued_at_ms: now,
                 expires_at_ms: expires,
                 authorization_expires_at_ms: now
                     .saturating_add(mrd_agent_ipc::AGENT_CONSENT_MAX_LIFETIME_MS),
-            })
-            .await?;
-        ensure!(
-            native.consent().decision() == mrd_agent_ipc::ConsentDecision::Approved,
-            "Local desktop consent was not approved"
+            },
         );
-        let approved: PermissionScopes = response
-            .approved_scopes
-            .iter()
-            .copied()
-            .map(PermissionScope::from)
-            .collect();
+        let native = tokio::select! {
+            biased;
+            _ = state.session_authorizations.wait_native_prompt_invalid(session_id, instance, revision) => anyhow::bail!("Consent request was withdrawn"),
+            result = prompt => result?,
+        };
+        // Keep other sessions' input, capture and cleanup running during the human decision.
+        let _operation = self.operation.lock().await;
         ensure!(
-            native.consent().approved_scopes() == &approved,
-            "Local desktop approval did not include all selected permissions"
+            ConsoleLogon::current_agent(state) == Some(desktop),
+            "The active consent desktop changed"
         );
         let consent_binding = native.binding();
         ensure!(
@@ -236,14 +312,60 @@ impl ConsoleCaptureState {
             "Consent desktop changed while awaiting approval"
         );
         let target = Target {
+            native_instance: Some(instance),
             binding,
-            logon_hash: caller.logon_sid_hash,
+            logon_hash: desktop.logon_sid_hash,
             authorization_expires_at_ms: native.consent().authorization_expires_at_ms(),
             resource: None,
             input: HashMap::new(),
             closing: false,
         };
         self.validate_target(state, &target)?;
+        ensure!(
+            state
+                .session_authorizations
+                .product_audit_binding(session_id)
+                .await
+                .is_some_and(|(current, pending)| current == instance
+                    && pending.authorization_state
+                        == RemoteAuthorizationState::AwaitingLocalConsent
+                    && pending.policy_revision == revision
+                    && pending
+                        .authorization_expires_at_ms
+                        .is_some_and(|deadline| deadline > now_ms())),
+            "Consent request changed while the native prompt was open"
+        );
+        let granted = native.consent().approved_scopes();
+        let approved_scopes: Vec<_> = offered
+            .iter()
+            .copied()
+            .filter(|scope| granted.contains(&PermissionScope::from(*scope)))
+            .collect();
+        let decision = match native.consent().decision() {
+            mrd_agent_ipc::ConsentDecision::Approved => {
+                ensure!(
+                    !approved_scopes.is_empty() && approved_scopes.len() == granted.len(),
+                    "Invalid native permission selection"
+                );
+                ConsentDecision::Approve
+            }
+            mrd_agent_ipc::ConsentDecision::Denied | mrd_agent_ipc::ConsentDecision::Dismissed => {
+                ConsentDecision::Deny
+            }
+            mrd_agent_ipc::ConsentDecision::Expired => anyhow::bail!("Native consent expired"),
+        };
+        let response = ConsentResponse {
+            session_id: session_id.clone(),
+            expected_policy_revision: revision,
+            decision,
+            approved_scopes,
+        };
+        if decision == ConsentDecision::Deny
+            || !response.approved_scopes.iter().any(is_basic_desktop_scope)
+        {
+            return Ok(response);
+        }
+
         let mut targets = self.targets.lock().await;
         targets.retain(|_, target| {
             target.resource.is_some()
@@ -251,10 +373,10 @@ impl ConsoleCaptureState {
                 || target.authorization_expires_at_ms > now_ms()
         });
         ensure!(
-            targets.len() < MAX_CONSOLE_TARGETS || targets.contains_key(&response.session_id),
+            targets.len() < MAX_CONSOLE_TARGETS || targets.contains_key(session_id),
             "Capture session limit reached"
         );
-        if let Some(existing) = targets.get(&response.session_id) {
+        if let Some(existing) = targets.get(session_id) {
             ensure!(
                 !existing.closing && !existing.input.values().any(|input| input.cleanup_pending),
                 "Desktop cleanup is still pending"
@@ -264,9 +386,9 @@ impl ConsoleCaptureState {
                 "Consent cannot retarget an existing desktop"
             );
         } else {
-            targets.insert(response.session_id.clone(), target);
+            targets.insert(session_id.clone(), target);
         }
-        Ok(())
+        Ok(response)
     }
 
     /// Bind the active console only after the coordinator has obtained the
@@ -346,6 +468,7 @@ impl ConsoleCaptureState {
             "Desktop Agent changed during authorization"
         );
         let target = Target {
+            native_instance: None,
             binding,
             logon_hash: observed.identity.logon_sid_hash,
             authorization_expires_at_ms: expires_at,
@@ -660,6 +783,24 @@ impl ConsoleCaptureState {
             }
         }
         Ok(units)
+    }
+
+    pub(crate) async fn rollback_native_consent(
+        &self,
+        state: &AppState,
+        session_id: &SessionId,
+        instance: u64,
+    ) {
+        let _operation = self.operation.lock().await;
+        let installed_by_request = self
+            .targets
+            .lock()
+            .await
+            .get(session_id)
+            .is_some_and(|target| target.native_instance == Some(instance));
+        if installed_by_request {
+            self.stop_inner(state, session_id).await;
+        }
     }
 
     pub(crate) async fn stop(&self, state: &AppState, session_id: &SessionId) {
@@ -1185,7 +1326,9 @@ fn same_registration(left: &AgentBinding, right: &AgentBinding) -> bool {
 }
 
 fn same_target(left: &Target, right: &Target) -> bool {
-    left.binding == right.binding && left.logon_hash == right.logon_hash
+    left.binding == right.binding
+        && left.logon_hash == right.logon_hash
+        && left.native_instance == right.native_instance
 }
 
 fn frame_matches_target(
@@ -1223,6 +1366,44 @@ fn grant_template(
         now,
         expires,
     )?)
+}
+
+// Session 0 cannot inspect the user's input desktop. WTS supplies the kernel
+// lock state, and the interactive Agent advertises Consent only on Default.
+fn console_is_unlocked(session_id: u32) -> bool {
+    use windows::{
+        core::PWSTR,
+        Win32::System::RemoteDesktop::{
+            WTSActive, WTSFreeMemory, WTSQuerySessionInformationW, WTSSessionInfoEx, WTSINFOEXW,
+            WTS_CURRENT_SERVER_HANDLE, WTS_SESSIONSTATE_UNLOCK,
+        },
+    };
+    let mut raw = PWSTR::null();
+    let mut bytes = 0;
+    let status = unsafe {
+        WTSQuerySessionInformationW(
+            Some(WTS_CURRENT_SERVER_HANDLE),
+            session_id,
+            WTSSessionInfoEx,
+            &mut raw,
+            &mut bytes,
+        )
+    };
+    if raw.is_null() {
+        return false;
+    }
+    let info = (status.is_ok() && bytes as usize >= std::mem::size_of::<WTSINFOEXW>())
+        .then(|| unsafe { std::ptr::read_unaligned(raw.0.cast::<WTSINFOEXW>()) });
+    unsafe { WTSFreeMemory(raw.0.cast()) };
+    info.is_some_and(|info| {
+        if info.Level != 1 {
+            return false;
+        }
+        let level = unsafe { info.Data.WTSInfoExLevel1 };
+        level.SessionId == session_id
+            && level.SessionState == WTSActive
+            && u32::try_from(level.SessionFlags) == Ok(WTS_SESSIONSTATE_UNLOCK)
+    })
 }
 
 pub(crate) fn active_console() -> Result<u32> {

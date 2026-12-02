@@ -1546,6 +1546,22 @@ fn secure_remote_permission_and_reason_codes_have_stable_wire_values() {
 }
 
 #[test]
+fn native_consent_presentation_accepts_only_the_request_identity() {
+    let payload = serde_json::json!({"type": "PresentIncomingConsent", "session_id": "pending", "expected_policy_revision": "7"});
+    let request: IpcRequest = serde_json::from_value(payload.clone()).unwrap();
+    assert!(request.is_secure_remote());
+    assert_eq!(serde_json::to_value(request).unwrap(), payload);
+    for (field, value) in [
+        ("decision", serde_json::json!("approve")),
+        ("approved_scopes", serde_json::json!(["screen.view"])),
+    ] {
+        let mut injected = payload.clone();
+        injected[field] = value;
+        assert!(serde_json::from_value::<IpcRequest>(injected).is_err());
+    }
+}
+
+#[test]
 fn secure_remote_requests_have_stable_tags_and_required_fields() {
     let requests = vec![
         (
@@ -1566,6 +1582,13 @@ fn secure_remote_requests_have_stable_tags_and_required_fields() {
                 },
             },
             "RequestRemoteSession",
+        ),
+        (
+            IpcRequest::PresentIncomingConsent(mrd_ipc::IncomingConsentPresentation {
+                session_id: test_session_id(),
+                expected_policy_revision: du64(7),
+            }),
+            "PresentIncomingConsent",
         ),
         (
             IpcRequest::RespondToConsent {

@@ -134,7 +134,18 @@ pub async fn respond_to_consent(
     app_state: &Arc<AppState>,
     response: mrd_ipc::ConsentResponse,
 ) -> IpcResponse {
+    record_consent_for_instance(app_state, response, None).await
+}
+
+pub(crate) async fn record_consent_for_instance(
+    app_state: &Arc<AppState>,
+    response: mrd_ipc::ConsentResponse,
+    expected_instance: Option<u64>,
+) -> IpcResponse {
     let _authorization_security_guard = app_state.authorization_security_gate.lock().await;
+    if expected_instance.is_some() && !app_state.security_is_healthy() {
+        return security_audit_unavailable();
+    }
     let session_id = response.session_id.clone();
     let decision = response.decision;
     let approved_scope_count = response.approved_scopes.len();
@@ -156,29 +167,34 @@ pub async fn respond_to_consent(
     };
     let result = app_state
         .session_authorizations
-        .respond_to_consent_with_audit(response, current_time_ms(), |snapshot, response| {
-            let decision = match response.decision {
-                mrd_ipc::ConsentDecision::Approve => "approve",
-                mrd_ipc::ConsentDecision::Deny => "deny",
-            };
-            app_state
-                .audit_log
-                .record(
-                    "session.consent_decision",
-                    decision,
-                    Some(session_id.clone()),
-                    None,
-                    Some(snapshot.peer_device_id.clone()),
-                    Some(transport_kind.to_string()),
-                    (response.decision == mrd_ipc::ConsentDecision::Deny)
-                        .then(|| "consent_denied".to_string()),
-                    vec![(
-                        "approved_scope_count".to_string(),
-                        response.approved_scopes.len().to_string(),
-                    )],
-                )
-                .is_ok()
-        })
+        .respond_to_consent_for_instance_with_audit(
+            response,
+            expected_instance,
+            current_time_ms(),
+            |snapshot, response| {
+                let decision = match response.decision {
+                    mrd_ipc::ConsentDecision::Approve => "approve",
+                    mrd_ipc::ConsentDecision::Deny => "deny",
+                };
+                app_state
+                    .audit_log
+                    .record(
+                        "session.consent_decision",
+                        decision,
+                        Some(session_id.clone()),
+                        None,
+                        Some(snapshot.peer_device_id.clone()),
+                        Some(transport_kind.to_string()),
+                        (response.decision == mrd_ipc::ConsentDecision::Deny)
+                            .then(|| "consent_denied".to_string()),
+                        vec![(
+                            "approved_scope_count".to_string(),
+                            response.approved_scopes.len().to_string(),
+                        )],
+                    )
+                    .is_ok()
+            },
+        )
         .await;
     match result {
         Ok(session) => {

@@ -47,7 +47,8 @@ use windows::Win32::{
             PM_REMOVE, QS_ALLINPUT, SC_CLOSE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
             WM_CLOSE, WM_COMMAND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCCREATE,
             WM_NCDESTROY, WM_QUIT, WM_SETFONT, WM_SYSCOMMAND, WM_USER, WNDCLASSW, WS_CAPTION,
-            WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+            WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
+            WS_VISIBLE,
         },
     },
 };
@@ -998,7 +999,7 @@ fn open_surface(
         let _create_state = CreateStateGuard::enter(raw);
         unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
+                WS_EX_TOPMOST,
                 PCWSTR(resources.class_name.as_ptr()),
                 w!("Remote desktop consent"),
                 WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
@@ -1208,6 +1209,22 @@ fn create_surface_controls(
     install_control_subclass(unsafe { &(*raw).binding.allow.control })?;
     for checkbox in unsafe { &(*raw).checkboxes } {
         install_control_subclass(&checkbox.control)?;
+        let selected = matches!(
+            checkbox.scope,
+            PermissionScope::ScreenView
+                | PermissionScope::InputPointer
+                | PermissionScope::InputKeyboard
+        );
+        let _authority =
+            PromptAuthorityGuard::enter(AuthorityKind::Control, checkbox.control.authority);
+        unsafe {
+            SendMessageW(
+                HWND(checkbox.control.control_window as *mut c_void),
+                BM_SETCHECK,
+                Some(WPARAM(usize::from(selected))),
+                Some(LPARAM(0)),
+            )
+        };
     }
     Ok(())
 }
@@ -2454,7 +2471,9 @@ mod tests {
         let (driver, availability) = WindowsConsentSurfaceDriver::start().unwrap();
         let backend = NativeConsentBackend::new(driver.clone(), Arc::clone(&availability));
         let (abort, _) = watch::channel(None);
-        let requested = [PermissionScope::ScreenView].into_iter().collect();
+        let requested = [PermissionScope::ScreenView, PermissionScope::FileRead]
+            .into_iter()
+            .collect();
         let mut future = backend.prompt(
             ConsentPrompt::for_native_test(
                 SessionId("native-smoke".into()),
@@ -2516,10 +2535,16 @@ mod tests {
             )
         });
         let first_surface_authority = query_authority(surface, WM_MRD_QUERY_SURFACE_AUTHORITY);
-        let first_checkbox_authority = query_authority(checkbox, WM_MRD_QUERY_CONTROL_AUTHORITY);
         let first_allow_authority = query_authority(allow, WM_MRD_QUERY_CONTROL_AUTHORITY);
 
         let deny_style = unsafe { GetWindowLongPtrW(deny, GWL_STYLE) } as u32;
+        let surface_style = unsafe {
+            GetWindowLongPtrW(
+                surface,
+                windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+            )
+        } as u32;
+        assert_ne!(surface_style & super::WS_EX_TOPMOST.0, 0);
         assert_ne!(
             deny_style & u32::try_from(BS_DEFPUSHBUTTON).unwrap_or(0),
             0,
@@ -2544,7 +2569,7 @@ mod tests {
         }
         assert_eq!(
             unsafe { SendMessageW(checkbox, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 },
-            0,
+            1,
             "a sent control message has no generation dispatch authority"
         );
         assert!(unsafe { IsWindow(Some(surface)).as_bool() });
@@ -2581,14 +2606,13 @@ mod tests {
         thread::sleep(Duration::from_millis(25));
         assert_eq!(
             unsafe { SendMessageW(checkbox, BM_GETCHECK, Some(WPARAM(0)), Some(LPARAM(0))).0 },
-            0
+            1
         );
         assert!(unsafe { IsWindow(Some(surface)).as_bool() });
         assert_eq!(
             Future::poll(Pin::as_mut(&mut future), &mut Context::from_waker(waker)),
             Poll::Pending
         );
-        invoke_exact_control_action(checkbox, first_checkbox_authority);
         invoke_exact_control_action(allow, first_allow_authority);
         assert_eq!(
             wait_for_decision(&mut future, waker),

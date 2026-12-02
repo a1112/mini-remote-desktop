@@ -1,0 +1,40 @@
+name: Rdesk project debug
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &inputs
+      - 'apps/Rdesk/**'
+      - 'apps/mrd-service/**'
+      - 'apps/mrd-session-agent/**'
+      - 'crates/mrd-ipc/**'
+      - 'tests/browser-control-macos/**'
+      - 'Cargo.*'
+      - '.github/workflows/project-debug.yml'
+  pull_request:
+    paths: *inputs
+permissions:
+  contents: read
+concurrency:
+  group: project-debug-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  regression:
+    runs-on: macos-15
+    timeout-minutes: 75
+    env:
+      CARGO_BUILD_JOBS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: apps/Rdesk/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@v2
+      - run: pnpm --dir apps/Rdesk install --frozen-lockfile
+      - run: pnpm --dir apps/Rdesk debug:project

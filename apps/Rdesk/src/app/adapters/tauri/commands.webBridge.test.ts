@@ -5,6 +5,7 @@ import {
   browserWebrtcPreviewStop,
   ipcCapabilitySnapshot,
   ipcPeerCapabilitySnapshot,
+  ipcPresentIncomingConsent,
   ipcStartLanRemoteSession,
   ipcUpdateMediaProfile,
   ipcListLocalCaptureSources,
@@ -25,6 +26,15 @@ describe('commands service bridge integration', () => {
     delete (window as Window & { __MRD_FORCE_WEB_BRIDGE__?: boolean }).__MRD_FORCE_WEB_BRIDGE__;
     resetServiceBridgeConfigForTest();
     vi.unstubAllGlobals();
+  });
+
+  it('keeps native consent presentation off the browser bridge', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const result = await ipcPresentIncomingConsent('incoming', '1');
+    expect(result).toMatchObject({ ok: false, error: { code: 'E_NATIVE_ONLY' } });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(getMockInvoke()).not.toHaveBeenCalled();
   });
 
   it('uses the browser service bridge for capability snapshots outside Tauri', async () => {

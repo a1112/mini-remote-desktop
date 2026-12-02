@@ -1,0 +1,326 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Rdesk 本机远程控制 API",
+    "version": "1.0.0",
+    "description": "本机客户端可创建临时密码会话、读取已授权的远端画面并发送键鼠输入。回环 HTTP 上的所有请求均需本机 Bearer 令牌。Unix domain socket 上的同一组接口通过当前用户的文件系统权限认证。"
+  },
+  "servers": [
+    { "url": "/", "description": "提供本契约的 API 进程。离线导入时将服务器地址设为启动输出中的本机 URL，默认 http://127.0.0.1:9540。" }
+  ],
+  "security": [{ "localBearer": [] }],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "获取本机 API 就绪状态",
+        "responses": {
+          "200": {
+            "description": "本机 API 已就绪",
+            "content": { "application/json": { "schema": {
+              "type": "object", "required": ["ready", "sessions"],
+              "properties": { "ready": { "type": "boolean", "const": true }, "sessions": { "type": "integer", "minimum": 0 } }
+            } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "getOpenApiDocument",
+        "summary": "读取本进程的 OpenAPI 契约",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 文档",
+            "content": { "application/json": { "schema": { "type": "object", "required": ["openapi", "info", "paths"] } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" }
+        }
+      }
+    },
+    "/sessions": {
+      "get": {
+        "operationId": "listSessions",
+        "summary": "列出本进程管理的会话",
+        "responses": {
+          "200": {
+            "description": "各会话的当前状态",
+            "content": { "application/json": { "schema": {
+              "type": "object", "required": ["sessions"],
+              "properties": { "sessions": { "type": "array", "items": { "$ref": "#/components/schemas/Session" } } }
+            } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "502": { "$ref": "#/components/responses/RemoteFailure" }
+        }
+      },
+      "post": {
+        "operationId": "createSession",
+        "summary": "使用目标设备码与当前临时密码创建会话",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateSession" } } }
+        },
+        "responses": {
+          "201": { "$ref": "#/components/responses/Session" },
+          "400": { "$ref": "#/components/responses/InvalidRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "415": { "$ref": "#/components/responses/JsonRequired" },
+          "502": { "$ref": "#/components/responses/RemoteFailure" }
+        }
+      }
+    },
+    "/sessions/{id}": {
+      "parameters": [{ "$ref": "#/components/parameters/SessionId" }],
+      "get": {
+        "operationId": "getSession",
+        "summary": "获取会话当前状态和授权范围",
+        "responses": {
+          "200": { "$ref": "#/components/responses/Session" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "502": { "$ref": "#/components/responses/RemoteFailure" }
+        }
+      },
+      "delete": {
+        "operationId": "closeSession",
+        "summary": "关闭会话",
+        "responses": {
+          "200": {
+            "description": "会话已关闭。格式合法且未登记的会话 ID 同样返回成功。",
+            "content": { "application/json": { "schema": {
+              "type": "object", "required": ["closed"], "properties": { "closed": { "type": "boolean", "const": true } }
+            } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "502": { "$ref": "#/components/responses/RemoteFailure" }
+        }
+      }
+    },
+    "/sessions/{id}/frame": {
+      "parameters": [{ "$ref": "#/components/parameters/SessionId" }],
+      "get": {
+        "operationId": "getSessionFrame",
+        "summary": "获取最近一次真实解码的远端帧",
+        "description": "会话处于 streaming 并授予 screen.view 时可读取。",
+        "responses": {
+          "200": {
+            "description": "PNG 图像字节",
+            "headers": { "Cache-Control": { "schema": { "type": "string", "const": "no-store" } } },
+            "content": { "image/png": { "schema": { "type": "string", "format": "binary" } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "502": { "$ref": "#/components/responses/RemoteFailure" }
+        }
+      }
+    },
+    "/sessions/{id}/input": {
+      "parameters": [{ "$ref": "#/components/parameters/SessionId" }],
+      "post": {
+        "operationId": "sendInput",
+        "summary": "发送并确认一个键鼠输入操作",
+        "description": "streaming 会话中，指针操作要求 input.pointer，键盘操作要求 input.keyboard。坐标是当前视频帧的像素坐标，原点在左上角。",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Input" } } }
+        },
+        "responses": {
+          "200": {
+            "description": "输入操作已确认",
+            "content": { "application/json": { "schema": {
+              "type": "object", "required": ["acknowledged"], "properties": { "acknowledged": { "type": "boolean", "const": true } }
+            } } }
+          },
+          "400": { "$ref": "#/components/responses/InvalidRequest" },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/PayloadTooLarge" },
+          "415": { "$ref": "#/components/responses/JsonRequired" },
+          "429": { "$ref": "#/components/responses/QueueFull" },
+          "502": { "$ref": "#/components/responses/RemoteFailure" }
+        }
+      }
+    },
+    "/sessions/{id}/release": {
+      "parameters": [{ "$ref": "#/components/parameters/SessionId" }],
+      "post": {
+        "operationId": "releaseInputs",
+        "summary": "释放会话中已按下的键和按钮",
+        "responses": {
+          "200": {
+            "description": "已完成输入释放",
+            "content": { "application/json": { "schema": {
+              "type": "object", "required": ["released"], "properties": { "released": { "type": "boolean", "const": true } }
+            } } }
+          },
+          "401": { "$ref": "#/components/responses/Unauthorized" },
+          "403": { "$ref": "#/components/responses/Forbidden" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "429": { "$ref": "#/components/responses/QueueFull" },
+          "502": { "$ref": "#/components/responses/RemoteFailure" }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "localBearer": {
+        "type": "http", "scheme": "bearer",
+        "description": "由本机 API 生成。通过启动输出中的私有目录读取 http-token，将令牌放入 Authorization 请求头。"
+      }
+    },
+    "parameters": {
+      "SessionId": { "name": "id", "in": "path", "required": true, "schema": { "$ref": "#/components/schemas/Identifier" } }
+    },
+    "schemas": {
+      "Identifier": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$" },
+      "CreateSession": {
+        "type": "object", "required": ["deviceId", "temporaryPassword"],
+        "properties": {
+          "deviceId": { "$ref": "#/components/schemas/Identifier", "description": "受控设备的 Rdesk 设备码" },
+          "temporaryPassword": { "type": "string", "format": "password", "writeOnly": true, "pattern": "^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{8}$" },
+          "routePreference": { "type": "string", "enum": ["auto", "wan_relay"], "default": "auto" }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "required": ["id", "deviceId", "phase", "grantedScopes", "frameWidth", "frameHeight", "frameCount", "route", "error"],
+        "properties": {
+          "id": { "$ref": "#/components/schemas/Identifier" },
+          "deviceId": { "$ref": "#/components/schemas/Identifier" },
+          "phase": { "type": "string", "enum": ["waiting_consent", "negotiating", "streaming", "denied", "failed", "closed"] },
+          "grantedScopes": { "type": "array", "items": { "type": "string" } },
+          "frameWidth": { "type": ["integer", "null"], "minimum": 1 },
+          "frameHeight": { "type": ["integer", "null"], "minimum": 1 },
+          "frameCount": { "type": "integer", "minimum": 0 },
+          "route": { "type": ["string", "null"], "enum": ["direct", "relay", null] },
+          "error": { "type": ["string", "null"] }
+        }
+      },
+      "Coordinate": { "type": "integer", "minimum": 0, "description": "须小于对应的当前画面宽度或高度。" },
+      "MouseButton": { "type": "string", "enum": ["left", "middle", "right", "x1", "x2"], "default": "left" },
+      "Input": {
+        "oneOf": [
+          { "$ref": "#/components/schemas/MoveInput" },
+          { "$ref": "#/components/schemas/ClickInput" },
+          { "$ref": "#/components/schemas/ButtonInput" },
+          { "$ref": "#/components/schemas/ScrollInput" },
+          { "$ref": "#/components/schemas/KeyInput" }
+        ],
+        "discriminator": {
+          "propertyName": "kind",
+          "mapping": {
+            "move": "#/components/schemas/MoveInput",
+            "click": "#/components/schemas/ClickInput",
+            "button": "#/components/schemas/ButtonInput",
+            "scroll": "#/components/schemas/ScrollInput",
+            "key": "#/components/schemas/KeyInput"
+          }
+        }
+      },
+      "MoveInput": {
+        "type": "object", "required": ["kind", "x", "y"],
+        "properties": {
+          "kind": { "type": "string", "const": "move" },
+          "x": { "$ref": "#/components/schemas/Coordinate" }, "y": { "$ref": "#/components/schemas/Coordinate" }
+        }
+      },
+      "ClickInput": {
+        "type": "object", "required": ["kind", "x", "y"],
+        "properties": {
+          "kind": { "type": "string", "const": "click" },
+          "x": { "$ref": "#/components/schemas/Coordinate" }, "y": { "$ref": "#/components/schemas/Coordinate" },
+          "button": { "$ref": "#/components/schemas/MouseButton" }
+        }
+      },
+      "ButtonInput": {
+        "type": "object", "required": ["kind", "x", "y", "pressed"],
+        "properties": {
+          "kind": { "type": "string", "const": "button" },
+          "x": { "$ref": "#/components/schemas/Coordinate" }, "y": { "$ref": "#/components/schemas/Coordinate" },
+          "button": { "$ref": "#/components/schemas/MouseButton" }, "pressed": { "type": "boolean" }
+        }
+      },
+      "ScrollInput": {
+        "type": "object", "required": ["kind", "x", "y", "delta"],
+        "properties": {
+          "kind": { "type": "string", "const": "scroll" },
+          "x": { "$ref": "#/components/schemas/Coordinate" }, "y": { "$ref": "#/components/schemas/Coordinate" },
+          "delta": { "type": "integer", "minimum": -1200, "maximum": 1200, "not": { "const": 0 } },
+          "axis": { "type": "string", "enum": ["vertical", "horizontal"], "default": "vertical" }
+        }
+      },
+      "KeyInput": {
+        "type": "object", "required": ["kind", "code"],
+        "properties": {
+          "kind": { "type": "string", "const": "key" },
+          "code": { "type": "integer", "minimum": 1, "maximum": 254, "description": "Windows virtual-key 数字" },
+          "pressed": { "type": "boolean", "description": "省略时执行一次按下和释放。" }
+        }
+      },
+      "Error": {
+        "type": "object", "required": ["error"],
+        "properties": { "error": { "type": "string" } }
+      }
+    },
+    "responses": {
+      "Session": {
+        "description": "会话状态",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Session" } } }
+      },
+      "InvalidRequest": {
+        "description": "请求字段、坐标或 JSON 格式不符合要求",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Unauthorized": {
+        "description": "回环 HTTP 的 Bearer 令牌缺失或无效",
+        "headers": { "WWW-Authenticate": { "schema": { "type": "string", "example": "Bearer realm=\"Rdesk local API\"" } } },
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Forbidden": {
+        "description": "Host 或 Origin 校验失败，或目标设备未授予所需权限",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "NotFound": {
+        "description": "未找到会话或资源",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "Conflict": {
+        "description": "会话数量已达上限，或当前状态无法执行该操作",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "PayloadTooLarge": {
+        "description": "请求体超过 8192 字节",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "JsonRequired": {
+        "description": "请求体需要 application/json",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "QueueFull": {
+        "description": "当前会话的输入队列已满",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      },
+      "RemoteFailure": {
+        "description": "浏览器或远端操作失败",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } }
+      }
+    }
+  }
+}

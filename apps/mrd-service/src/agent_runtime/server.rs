@@ -730,17 +730,33 @@ impl AgentServer {
     /// a result validated against the exact request.
     pub async fn request_consent(
         &self,
+        request: ConsentRequest,
+    ) -> Result<CorrelatedConsent, AgentRequestError> {
+        self.request_consent_on(None, request).await
+    }
+
+    pub(crate) async fn request_consent_on(
+        &self,
+        exact: Option<AgentBinding>,
         mut request: ConsentRequest,
     ) -> Result<CorrelatedConsent, AgentRequestError> {
         let token = self.next_request_token()?;
         request.request_token = token;
         let now_ms = self.clock.now_ms();
         validate_consent_request(&request, now_ms).map_err(AgentRequestError::InvalidConsent)?;
-        let binding = self.registry.bind_active_session(
-            request.windows_session_id,
-            AgentCapability::Consent,
-            now_ms,
-        )?;
+        let binding = match exact {
+            Some(binding) if binding.windows_session_id() == request.windows_session_id => binding,
+            Some(_) => {
+                return Err(AgentRequestError::InvalidConsent(
+                    ConsentValidationError::RequestMismatch,
+                ))
+            }
+            None => self.registry.bind_active_session(
+                request.windows_session_id,
+                AgentCapability::Consent,
+                now_ms,
+            )?,
+        };
         let route = self.registry.resolve_exact_with_minimum_minor(
             &binding,
             AgentCapability::Consent,

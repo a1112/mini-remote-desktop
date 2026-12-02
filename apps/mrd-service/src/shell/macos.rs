@@ -4,8 +4,8 @@ use security_framework::os::macos::code_signing::{
     Flags as CodeSigningFlags, GuestAttributes, SecCode, SecRequirement,
 };
 use std::{
-    ffi::{c_void, CString},
-    os::unix::ffi::OsStrExt,
+    ffi::{c_void, CStr, CString},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, Mutex},
@@ -60,6 +60,7 @@ impl PinnedUiIdentity {
     }
 }
 
+#[derive(Clone)]
 pub struct MacosUiLauncher {
     app_name: String,
     ui_path: Arc<Mutex<Option<PathBuf>>>,
@@ -123,6 +124,50 @@ impl MacosUiLauncher {
             ui_path: Arc::new(Mutex::new(configured_path.or(embedded_bundle))),
             pinned_ui,
         }
+    }
+
+    fn verified_consent_launch(&self) -> anyhow::Result<tokio::process::Command> {
+        let pin = self
+            .pinned_ui
+            .as_ref()
+            .context("resident service has no pinned Rdesk bundle")?;
+        let current = PinnedUiIdentity::from_bundle(&pin.executable_path)?;
+        anyhow::ensure!(
+            current.executable_path == pin.executable_path
+                && current.requirement == pin.requirement,
+            "Rdesk identity changed since resident service startup"
+        );
+        let bundle = executable_bundle(&pin.executable_path)
+            .context("pinned Rdesk bundle is unavailable")?;
+        // Explicit -a with the absolute app path avoids activating a different installed
+        // copy with the same bundle identifier, and reopens the existing matching instance.
+        let mut command = tokio::process::Command::new("/usr/bin/open");
+        command.arg("-a").arg(bundle).kill_on_drop(true);
+        Ok(command)
+    }
+
+    /// Wake the local UI for new, verified requests. The UI retrieves the authoritative
+    /// pending requests via IPC; no peer-supplied strings or credentials enter Launch Services.
+    pub async fn watch_attended_consent(
+        &self,
+        registry: &crate::session_authorization::SessionAuthorizationRegistry,
+    ) {
+        if self.pinned_ui.is_none() {
+            tracing::warn!(
+                "Attended-consent wake unavailable without a signed enclosing Rdesk bundle"
+            );
+            std::future::pending::<()>().await;
+        }
+        let launcher = self.clone();
+        watch_consent_requests(registry, Duration::from_millis(750), move || {
+            if !active_local_console() {
+                return Ok(None);
+            }
+            let command = launcher.verified_consent_launch()?;
+            // Signature validation may take time while a user locks or switches the desktop.
+            Ok(active_local_console().then_some(command))
+        })
+        .await;
     }
 
     fn configured_ui_path(&self) -> Option<PathBuf> {
@@ -315,6 +360,78 @@ impl UiLauncherPort for MacosUiLauncher {
     }
 }
 
+async fn watch_consent_requests(
+    registry: &crate::session_authorization::SessionAuthorizationRegistry,
+    retry_delay: Duration,
+    prepare: impl Fn() -> anyhow::Result<Option<tokio::process::Command>> + Clone + Send + 'static,
+) {
+    let mut after = 0;
+    let mut last_warning = None;
+    loop {
+        let (session_id, instance) = registry.next_attended_consent(after).await;
+        let attempt = async {
+            let Some(mut command) = tokio::task::spawn_blocking(prepare.clone()).await?? else {
+                return Ok(false); // A locked or inactive desktop may become available before expiry.
+            };
+            let Some(child) = registry
+                .if_still_awaiting_consent(&session_id, instance, || command.spawn())
+                .await
+            else {
+                return Ok(true); // Revoked, resolved, replaced or expired during preparation.
+            };
+            let mut child = child?;
+            let status = tokio::time::timeout(Duration::from_secs(5), child.wait()).await??;
+            anyhow::ensure!(
+                status.success(),
+                "Launch Services rejected the wake request"
+            );
+            Ok::<_, anyhow::Error>(true)
+        }
+        .await;
+        match attempt {
+            Ok(true) => {
+                after = instance;
+                continue;
+            }
+            Err(_) if last_warning != Some(instance) => {
+                tracing::warn!("Unable to present attended consent; retrying while the request remains pending");
+                last_warning = Some(instance);
+            }
+            _ => {}
+        }
+        // Retain the cursor on temporary failure. The registry rechecks the live queue after
+        // this delay, so a withdrawn or expired head cannot block a later request.
+        tokio::time::sleep(retry_delay).await;
+    }
+}
+
+/// Only the logged-in user's unlocked, foreground WindowServer session can answer.
+fn active_local_console() -> bool {
+    let uid = nix::unistd::Uid::effective().as_raw();
+    if uid == 0 || !std::fs::metadata("/dev/console").is_ok_and(|console| console.uid() == uid) {
+        return false;
+    }
+    unsafe {
+        let dictionary = CGSessionCopyCurrentDictionary();
+        if dictionary.is_null() {
+            return false;
+        }
+        let dictionary = OwnedCf(dictionary);
+        let value = |key: &CStr| {
+            let key = CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), 0x0800_0100);
+            if key.is_null() {
+                return None;
+            }
+            let key = OwnedCf(key);
+            Some(CFDictionaryGetValue(dictionary.0, key.0))
+        };
+        let locked = value(c"CGSSessionScreenIsLocked");
+        value(c"kCGSSessionOnConsoleKey") == Some(kCFBooleanTrue)
+            && value(c"kCGSessionLoginDoneKey") == Some(kCFBooleanTrue)
+            && locked.is_some_and(|v| v.is_null() || v == kCFBooleanFalse)
+    }
+}
+
 fn live_code(pid: u32) -> Option<SecCode> {
     let pid = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0)?;
     let mut attributes = GuestAttributes::new();
@@ -439,6 +556,11 @@ fn paths_refer_to_same_file(expected: &Path, actual: &Path) -> bool {
 // launcher; the CoreFoundation objects never cross threads.
 type CfRef = *const c_void;
 
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> CfRef;
+}
+
 #[link(name = "Security", kind = "framework")]
 extern "C" {
     fn SecStaticCodeCreateWithPath(path: CfRef, flags: u32, code: *mut CfRef) -> i32;
@@ -450,6 +572,8 @@ extern "C" {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
+    static kCFBooleanTrue: CfRef;
+    static kCFBooleanFalse: CfRef;
     fn CFRelease(object: CfRef);
     fn CFURLCreateFromFileSystemRepresentation(
         allocator: CfRef,
@@ -1004,6 +1128,136 @@ mod tests {
         ] {
             assert!(bundle_executable_path(&app.bundle, invalid).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn macos_consent_wake_retries_unlock_and_transient_failure_until_delivered() {
+        use crate::session_authorization::{
+            SessionAuthorizationRegistry, VerifiedIncomingAuthorizationRequest,
+        };
+        use mrd_ipc::{RemoteAccessMode, RemotePermissionScope};
+        use mrd_proto::{DeviceId, SessionId};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let registry = Arc::new(SessionAuthorizationRegistry::default());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let scope = vec![RemotePermissionScope::ScreenView];
+        let request = VerifiedIncomingAuthorizationRequest {
+            session_id: SessionId("locked-then-unlocked".into()),
+            peer_device_id: DeviceId("peer".into()),
+            peer_key_id: "peer-key".into(),
+            peer_key_epoch: 1,
+            access_mode: RemoteAccessMode::Attended,
+            requested_scopes: scope.clone(),
+            peer_permission_ceiling: scope.clone(),
+            machine_permission_ceiling: scope.clone(),
+            runtime_capabilities: scope,
+            transport_kind: "quic".into(),
+            request_nonce: [1; 16],
+            created_at_ms: now,
+            expires_at_ms: now + 30_000,
+        };
+        registry
+            .begin_verified_incoming(request.clone())
+            .await
+            .unwrap();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let directory = tempfile::tempdir().unwrap();
+        let delivered = directory.path().join("delivered");
+        let (observed, mut observations) = tokio::sync::mpsc::unbounded_channel();
+        let observer = tokio::spawn({
+            let registry = Arc::clone(&registry);
+            let count = Arc::clone(&attempts);
+            let delivered = delivered.clone();
+            async move {
+                watch_consent_requests(&registry, Duration::from_millis(20), move || {
+                    let attempt = count.fetch_add(1, Ordering::SeqCst);
+                    observed.send(attempt).unwrap();
+                    Ok(match attempt {
+                        0 | 3 => None, // The local console is locked.
+                        1 => Some(tokio::process::Command::new("/usr/bin/false")),
+                        _ => {
+                            let mut command = tokio::process::Command::new("/usr/bin/touch");
+                            command.arg(&delivered);
+                            Some(command)
+                        }
+                    })
+                })
+                .await
+            }
+        });
+        for expected in 0..3 {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), observations.recv())
+                    .await
+                    .unwrap(),
+                Some(expected)
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !delivered.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), observations.recv())
+                .await
+                .is_err()
+        );
+
+        let mut second = request;
+        second.session_id = SessionId("locked-then-revoked".into());
+        registry
+            .begin_verified_incoming(second.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), observations.recv())
+                .await
+                .unwrap(),
+            Some(3)
+        );
+        registry
+            .revoke_peer_authorizations(&second.peer_key_id, now + 1)
+            .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), observations.recv())
+                .await
+                .is_err()
+        );
+        observer.abort();
+        let _ = observer.await;
+    }
+
+    #[test]
+    fn macos_consent_wake_requires_startup_pin_and_ignores_mutable_launch_path() {
+        let app = TestApp::new(UI_IDENTIFIER);
+        let other = TestApp::new(UI_IDENTIFIER);
+        let no_pin = MacosUiLauncher::from_startup_paths(
+            "Rdesk".to_owned(),
+            Some(other.bundle.clone()),
+            None,
+            true,
+        );
+        assert!(no_pin.verified_consent_launch().is_err());
+        let launcher = app.pinned_peer_launcher("another name");
+        launcher.set_ui_path(other.bundle.clone()).unwrap();
+        let command = launcher.verified_consent_launch().unwrap();
+        let system_command = command.as_std();
+        let expected = std::fs::canonicalize(&app.bundle).unwrap();
+        assert_eq!(system_command.get_program(), "/usr/bin/open");
+        assert_eq!(
+            system_command.get_args().collect::<Vec<_>>(),
+            [std::ffi::OsStr::new("-a"), expected.as_os_str()]
+        );
+        std::fs::write(app.bundle.join("Contents/Info.plist"), b"changed").unwrap();
+        assert!(launcher.verified_consent_launch().is_err());
     }
 
     #[test]

@@ -300,45 +300,37 @@ impl IpcServer {
                 telemetry::audit_events_v2(&self.app_state, query).await
             }
 
-            IpcRequest::RespondToConsent { response } => {
+            IpcRequest::PresentIncomingConsent(mrd_ipc::IncomingConsentPresentation {
+                session_id,
+                expected_policy_revision,
+            }) => {
                 #[cfg(windows)]
-                let session_id = response.session_id.clone();
-                #[cfg(windows)]
-                let audit_cursor = match self.product_audit_cursor().await {
-                    Ok(cursor) => cursor,
-                    Err(denial) => {
-                        self.app_state
-                            .console_capture
-                            .stop(&self.app_state, &session_id)
-                            .await;
-                        return denial;
-                    }
-                };
-                #[cfg(windows)]
-                let previous_instance = self
-                    .app_state
-                    .session_authorizations
-                    .product_audit_binding(&session_id)
-                    .await
-                    .map(|(instance, _)| instance);
-                let result = session::respond_to_consent(&self.app_state, response).await;
-                #[cfg(windows)]
-                self.remember_product_response(
-                    &session_id,
-                    &result,
-                    mrd_ipc::RemoteSessionRole::Agent,
-                    audit_cursor,
-                    previous_instance.map(super::product::ProductAuditOwnerProof::Consent),
-                )
-                .await;
-                #[cfg(windows)]
-                if !matches!(result, IpcResponse::ConsentRecorded { .. }) {
-                    self.app_state
-                        .console_capture
-                        .stop(&self.app_state, &session_id)
+                if self.product_only {
+                    return self
+                        .record_product_consent(&session_id, expected_policy_revision, None)
                         .await;
                 }
-                result
+                let _ = (session_id, expected_policy_revision);
+                IpcResponse::Error {
+                    code: "E_NATIVE_CONSENT_UNSUPPORTED".into(),
+                    message:
+                        "Native consent presentation requires the installed Windows product channel"
+                            .into(),
+                }
+            }
+
+            IpcRequest::RespondToConsent { response } => {
+                #[cfg(windows)]
+                if self.product_only {
+                    return self
+                        .record_product_consent(
+                            &response.session_id,
+                            response.expected_policy_revision,
+                            Some(&response),
+                        )
+                        .await;
+                }
+                session::respond_to_consent(&self.app_state, response).await
             }
 
             IpcRequest::SubscribeSessionEvents { query } => {
@@ -1321,6 +1313,7 @@ fn requires_durable_audit_preflight(request: &IpcRequest) -> bool {
         request,
         IpcRequest::RegisterDevice { .. }
             | IpcRequest::RequestRemoteSession { .. }
+            | IpcRequest::PresentIncomingConsent(_)
             | IpcRequest::RespondToConsent { .. }
             | IpcRequest::ApproveLanPairing { .. }
             | IpcRequest::EnableUnattendedAccess { .. }
@@ -1476,6 +1469,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn present_incoming_consent_requires_installed_windows_product_channel() {
+        let request = IpcRequest::PresentIncomingConsent(mrd_ipc::IncomingConsentPresentation {
+            session_id: SessionId("product-consent-only".into()),
+            expected_policy_revision: DecimalU64::new(1),
+        });
+        assert!(!crate::web_bridge::is_ipc_request_allowed(&request));
+        assert!(!super::management_request_is_allowed(&request));
+        let server = IpcServer::new(Arc::new(AppState::new()));
+        assert!(matches!(dispatch_request(&server, request).await,
+            IpcResponse::Error { ref code, .. } if code == "E_NATIVE_CONSENT_UNSUPPORTED"));
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@
 
 use super::IpcServer;
 use crate::agent_runtime::{verify_connected_windows_interactive_peer, VerifiedWindowsAgentPeer};
+use crate::console_capture::ConsoleLogon;
 use mrd_ipc::{
     transport::{
         windows_product::{verify_installed_process, InstalledImage, VerifiedInstalledProcess},
@@ -128,6 +129,7 @@ fn product_request_is_allowed(request: &IpcRequest) -> bool {
             | IpcRequest::ListSessions
             | IpcRequest::GetRemoteSession { .. }
             | IpcRequest::RequestRemoteSession { .. }
+            | IpcRequest::PresentIncomingConsent(_)
             | IpcRequest::RespondToConsent { .. }
             | IpcRequest::SubscribeSessionEvents { .. }
             | IpcRequest::GetRouteEvidence { .. }
@@ -229,9 +231,13 @@ impl IpcServer {
         if !self.product_only || self.product_caller.is_none() {
             return Ok(None);
         }
+        self.desktop_audit_cursor().await.map(Some)
+    }
+
+    async fn desktop_audit_cursor(&self) -> Result<u64, IpcResponse> {
         let log = self.app_state.audit_log.clone();
         match tokio::task::spawn_blocking(move || log.last_sequence()).await {
-            Ok(Ok(sequence)) => Ok(Some(sequence)),
+            Ok(Ok(sequence)) => Ok(sequence),
             _ => {
                 self.app_state.mark_security_unhealthy();
                 Err(super::audit::security_store_unavailable_response())
@@ -255,6 +261,26 @@ impl IpcServer {
         let Some(after_sequence) = after_sequence else {
             return;
         };
+        self.remember_desktop_response(
+            caller.into(),
+            expected_id,
+            response,
+            expected_role,
+            after_sequence,
+            proof,
+        )
+        .await;
+    }
+
+    async fn remember_desktop_response(
+        &self,
+        desktop: ConsoleLogon,
+        expected_id: &mrd_proto::SessionId,
+        response: &IpcResponse,
+        expected_role: mrd_ipc::RemoteSessionRole,
+        after_sequence: u64,
+        proof: Option<ProductAuditOwnerProof>,
+    ) {
         let session = match (expected_role, response) {
             (
                 mrd_ipc::RemoteSessionRole::Controller,
@@ -297,7 +323,7 @@ impl IpcServer {
         owners.retain(|_, owner| owner.remembered_at.elapsed() < AUDIT_OWNER_TTL);
         if let Some(owner) = owners.get_mut(&session.session_id) {
             if owner.instance_id == instance_id {
-                if owner.matches(caller, instance_id, &current) {
+                if owner.matches(desktop, instance_id, &current) {
                     owner.screen_view_seen |= current
                         .granted_scopes
                         .contains(&RemotePermissionScope::ScreenView);
@@ -309,8 +335,8 @@ impl IpcServer {
             owners.insert(
                 session.session_id.clone(),
                 ProductAuditOwner {
-                    windows_session_id: caller.windows_session_id,
-                    logon_sid_hash: caller.logon_sid_hash,
+                    windows_session_id: desktop.windows_session_id,
+                    logon_sid_hash: desktop.logon_sid_hash,
                     instance_id,
                     created_at_ms: current.created_at_ms,
                     role: current.role,
@@ -355,7 +381,7 @@ impl IpcServer {
             return;
         }
         if same_aggregate_identity(session, &current)
-            && owner.matches(caller, instance_id, &current)
+            && owner.matches(caller.into(), instance_id, &current)
         {
             owner.screen_view_seen |= current
                 .granted_scopes
@@ -389,7 +415,7 @@ impl IpcServer {
         let owner = owners
             .get(id)
             .filter(|owner| {
-                owner.matches(caller, instance_id, &current)
+                owner.matches(caller.into(), instance_id, &current)
                     && owner.screen_view_seen
                     && owner.remembered_at.elapsed() < AUDIT_OWNER_TTL
             })
@@ -445,6 +471,226 @@ impl IpcServer {
         result
     }
 
+    /// Polled only by the Windows SCM host. This path has no product-pipe caller.
+    /// The authoritative session event selects the request; the registered console
+    /// Agent supplies both the interactive logon and the human decision.
+    pub async fn watch_resident_consent(&self) {
+        let state = &self.app_state;
+        let registry = &state.session_authorizations;
+        let mut after = 0;
+        loop {
+            let (session_id, instance) = registry.next_attended_consent(after).await;
+            after = instance;
+            let Some(owner) = ConsoleLogon::resident_owner(state) else {
+                continue;
+            };
+            loop {
+                let Some((current, session)) = registry.product_audit_binding(&session_id).await
+                else {
+                    break;
+                };
+                if current != instance
+                    || session.authorization_state
+                        != mrd_ipc::RemoteAuthorizationState::AwaitingLocalConsent
+                    || !session
+                        .authorization_expires_at_ms
+                        .is_some_and(|deadline| now_ms() < deadline)
+                    || !session
+                        .requested_scopes
+                        .iter()
+                        .any(crate::console_capture::is_basic_desktop_scope)
+                {
+                    break;
+                }
+                let Some(desktop) = ConsoleLogon::current_agent(state) else {
+                    // SCM may start receiving requests while the interactive Agent is registering.
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    continue;
+                };
+                if desktop != owner {
+                    break;
+                }
+                let _presentation = state.console_capture.consent_presentation.lock().await;
+                if state.security_is_healthy() && self.verify_audit_integrity().await.is_ok() {
+                    let result = self
+                        .record_desktop_consent(
+                            desktop,
+                            &session_id,
+                            session.policy_revision,
+                            Some(instance),
+                            None,
+                        )
+                        .await;
+                    if matches!(result, IpcResponse::Error { ref code, .. } if code == "E_NATIVE_CONSENT_BUSY")
+                    {
+                        drop(_presentation);
+                        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    pub(super) async fn record_product_consent(
+        &self,
+        session_id: &mrd_proto::SessionId,
+        revision: mrd_ipc::DecimalU64,
+        legacy: Option<&mrd_ipc::ConsentResponse>,
+    ) -> IpcResponse {
+        let Some(caller) = self.product_caller.as_ref().filter(|_| self.product_only) else {
+            return caller_denied();
+        };
+        let capture = &self.app_state.console_capture;
+        let Ok(_presentation) = capture.consent_presentation.try_lock() else {
+            return error(
+                "E_NATIVE_CONSENT_BUSY",
+                "The active desktop already has a pending consent presentation",
+            );
+        };
+        self.record_desktop_consent(caller.into(), session_id, revision, None, legacy)
+            .await
+    }
+
+    async fn record_desktop_consent(
+        &self,
+        desktop: ConsoleLogon,
+        session_id: &mrd_proto::SessionId,
+        revision: mrd_ipc::DecimalU64,
+        expected_instance: Option<u64>,
+        legacy: Option<&mrd_ipc::ConsentResponse>,
+    ) -> IpcResponse {
+        let capture = &self.app_state.console_capture;
+        let Some((instance, snapshot)) = self
+            .app_state
+            .session_authorizations
+            .product_audit_binding(session_id)
+            .await
+        else {
+            return error(
+                "E_REMOTE_SESSION_NOT_FOUND",
+                "The remote consent request no longer exists",
+            );
+        };
+        if expected_instance.is_some_and(|expected| instance != expected) {
+            return error(
+                "E_NATIVE_CONSENT_RESOLVED",
+                "This consent request was replaced",
+            );
+        }
+        if legacy.is_none()
+            && snapshot.authorization_state
+                != mrd_ipc::RemoteAuthorizationState::AwaitingLocalConsent
+        {
+            return error(
+                "E_NATIVE_CONSENT_RESOLVED",
+                "This consent request is no longer pending",
+            );
+        }
+        if snapshot.policy_revision != revision
+            || snapshot.role != mrd_ipc::RemoteSessionRole::Agent
+            || snapshot.access_mode != mrd_ipc::RemoteAccessMode::Attended
+            || snapshot.authorization_state
+                != mrd_ipc::RemoteAuthorizationState::AwaitingLocalConsent
+        {
+            return error(
+                "E_PRODUCT_DESKTOP_CONSENT_DENIED",
+                "The remote consent request is no longer pending at this revision",
+            );
+        }
+        if legacy.is_none()
+            && !snapshot
+                .requested_scopes
+                .iter()
+                .any(crate::console_capture::is_basic_desktop_scope)
+        {
+            return error(
+                "E_NATIVE_CONSENT_UNSUPPORTED",
+                "This request requires explicit manual permission selection",
+            );
+        }
+        let needs_agent = legacy.is_none_or(|response| {
+            response.decision == mrd_ipc::ConsentDecision::Approve
+                && response
+                    .approved_scopes
+                    .iter()
+                    .any(crate::console_capture::is_basic_desktop_scope)
+        });
+        if needs_agent && ConsoleLogon::current_agent(&self.app_state) != Some(desktop) {
+            return error(
+                "E_NATIVE_CONSENT_BUSY",
+                "Waiting for an unlocked interactive desktop",
+            );
+        }
+        let cursor = match self.desktop_audit_cursor().await {
+            Ok(cursor) => cursor,
+            Err(denial) => return denial,
+        };
+        // Older clients may explicitly deny, or manually select only non-desktop
+        // permissions. All desktop approvals still come from the bound Agent.
+        let outcome = match legacy {
+            Some(response)
+                if response.decision == mrd_ipc::ConsentDecision::Deny
+                    || !response
+                        .approved_scopes
+                        .iter()
+                        .any(crate::console_capture::is_basic_desktop_scope) =>
+            {
+                Ok(response.clone())
+            }
+            selection => {
+                capture
+                    .prompt_for_consent(
+                        &self.app_state,
+                        desktop,
+                        session_id,
+                        revision,
+                        instance,
+                        selection.map(|response| response.approved_scopes.as_slice()),
+                    )
+                    .await
+            }
+        };
+        let response = match outcome {
+            Ok(response) => response,
+            Err(reason) if reason.is::<crate::console_capture::ConsentDesktopUnavailable>() => {
+                return error(
+                    "E_NATIVE_CONSENT_BUSY",
+                    "Waiting for an unlocked interactive desktop",
+                );
+            }
+            Err(reason) => {
+                tracing::warn!("Local console consent could not be completed: {reason:#}");
+                return error(
+                    "E_PRODUCT_DESKTOP_CONSENT_DENIED",
+                    "Native consent could not be confirmed in the active local desktop",
+                );
+            }
+        };
+        let result = crate::handlers::session::record_consent_for_instance(
+            &self.app_state,
+            response,
+            Some(instance),
+        )
+        .await;
+        self.remember_desktop_response(
+            desktop,
+            session_id,
+            &result,
+            mrd_ipc::RemoteSessionRole::Agent,
+            cursor,
+            Some(ProductAuditOwnerProof::Consent(instance)),
+        )
+        .await;
+        if !matches!(result, IpcResponse::ConsentRecorded { .. }) {
+            capture
+                .rollback_native_consent(&self.app_state, session_id, instance)
+                .await;
+        }
+        result
+    }
+
     pub(super) async fn product_request_denial(&self, request: &IpcRequest) -> Option<IpcResponse> {
         let Some(caller) = &self.product_caller else {
             return Some(caller_denied());
@@ -494,20 +740,6 @@ impl IpcServer {
                 ));
             }
         }
-        if let IpcRequest::RespondToConsent { response } = request {
-            if let Err(reason) = self
-                .app_state
-                .console_capture
-                .prepare_consent(&self.app_state, caller, response)
-                .await
-            {
-                tracing::warn!("Local console consent could not be completed: {reason:#}");
-                return Some(error(
-                    "E_PRODUCT_DESKTOP_CONSENT_DENIED",
-                    "Confirm this request in the active local desktop. The installed capture Agent must be running and unlocked.",
-                ));
-            }
-        }
         None
     }
 }
@@ -547,7 +779,7 @@ const AUDIT_OWNER_TTL: std::time::Duration = std::time::Duration::from_secs(3600
 impl ProductAuditOwner {
     fn matches(
         &self,
-        caller: &crate::agent_runtime::ObservedAgentIdentity,
+        caller: ConsoleLogon,
         instance_id: u64,
         snapshot: &mrd_ipc::RemoteSessionSnapshot,
     ) -> bool {

@@ -248,7 +248,15 @@ fn hide_to_tray(window: WebviewWindow) -> Result<(), String> {
 
 #[tauri::command]
 fn show_window(app_handle: AppHandle) -> Result<(), String> {
-    show_main_window(&app_handle)
+    let window = main_window(&app_handle)?;
+    reveal_main_window(&window)?;
+    // A queued OS activation can succeed before the window accepts clicks.
+    // Report that state so the pending consent prompt can retry its reveal.
+    check_main_window_ready(
+        window.is_visible().map_err(|err| err.to_string())?,
+        window.is_minimized().map_err(|err| err.to_string())?,
+        window.is_focused().map_err(|err| err.to_string())?,
+    )
 }
 
 #[tauri::command]
@@ -3948,11 +3956,45 @@ fn main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
 }
 
 fn show_main_window(app: &AppHandle) -> Result<(), String> {
-    let window = main_window(app)?;
-    let _ = window.unminimize();
+    reveal_main_window(&main_window(app)?)
+}
+
+fn reveal_main_window(window: &WebviewWindow) -> Result<(), String> {
+    // Cmd-H hides the entire macOS application independently of this window.
+    #[cfg(target_os = "macos")]
+    window.app_handle().show().map_err(|err| err.to_string())?;
+    if window.is_minimized().map_err(|err| err.to_string())? {
+        window.unminimize().map_err(|err| err.to_string())?;
+    }
     window.show().map_err(|err| err.to_string())?;
-    window.set_focus().map_err(|err| err.to_string())?;
-    Ok(())
+    window.set_focus().map_err(|err| err.to_string())
+}
+
+fn check_main_window_ready(visible: bool, minimized: bool, focused: bool) -> Result<(), String> {
+    if visible && !minimized && focused {
+        Ok(())
+    } else {
+        Err("Main window is not yet visible and focused".to_string())
+    }
+}
+
+#[cfg(test)]
+mod main_window_presentation_tests {
+    use super::check_main_window_ready;
+
+    #[test]
+    fn only_the_visible_restored_foreground_window_is_ready_for_consent() {
+        for visible in [false, true] {
+            for minimized in [false, true] {
+                for focused in [false, true] {
+                    assert_eq!(
+                        check_main_window_ready(visible, minimized, focused).is_ok(),
+                        (visible, minimized, focused) == (true, false, true)
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn hide_main_window(app: &AppHandle) -> Result<(), String> {
@@ -5126,6 +5168,16 @@ fn main() {
             test_save_preset,
             test_delete_preset,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app, _event| {
+            // Launch Services sends Reopen to an already-running application,
+            // including when the main webview is hidden or suspended.
+            #[cfg(target_os = "macos")]
+            if matches!(_event, tauri::RunEvent::Reopen { .. }) {
+                if let Err(error) = show_main_window(_app) {
+                    eprintln!("failed to reopen Rdesk main window: {error}");
+                }
+            }
+        });
 }

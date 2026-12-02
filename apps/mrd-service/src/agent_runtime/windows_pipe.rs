@@ -34,6 +34,7 @@ use windows::{
                 GetNamedPipeClientProcessId, GetNamedPipeClientSessionId,
                 ImpersonateNamedPipeClient,
             },
+            RemoteDesktop::WTSQueryUserToken,
             SystemServices::SE_GROUP_LOGON_ID,
             Threading::{
                 GetCurrentProcess, GetCurrentThread, GetProcessTimes, OpenProcess,
@@ -328,6 +329,14 @@ impl VerifiedWindowsAgentPeer {
 pub fn current_process_logon_sid() -> Result<Vec<u8>, WindowsAgentPipeError> {
     let token = open_process_token(unsafe { GetCurrentProcess() })?;
     token_logon_sid(&token)
+}
+
+/// The SCM can identify a logged-on console while its desktop Agent is starting.
+pub(crate) fn console_token_logon_hash(session_id: u32) -> Option<[u8; 32]> {
+    let mut raw = HANDLE::default();
+    unsafe { WTSQueryUserToken(session_id, &mut raw).ok()? };
+    let token = unsafe { Owned::new(raw) };
+    hash_windows_logon_sid(&token_logon_sid(&token).ok()?)
 }
 
 fn current_process_user_sid() -> Result<Vec<u8>, WindowsAgentPipeError> {

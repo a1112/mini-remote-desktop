@@ -1398,6 +1398,20 @@ export async function ipcRespondToConsent(
   );
 }
 
+/** Ask the installed Windows Agent to collect a local decision. This request carries no approval. */
+export async function ipcPresentIncomingConsent(
+  sessionId: string,
+  expectedPolicyRevision: DecimalU64,
+): Promise<AdapterResult<RemoteSessionSnapshot>> {
+  if (typeof window === 'undefined' || isBrowserContext()) {
+    return { ok: false, error: { code: 'E_NATIVE_ONLY', message: '需要本机桌面应用显示授权窗口' } };
+  }
+  return invokeSecureRemoteContract(
+    { type: 'PresentIncomingConsent', session_id: sessionId, expected_policy_revision: expectedPolicyRevision },
+    'ConsentRecorded', 'session',
+  );
+}
+
 export async function ipcEnableUnattendedAccess(
   policy: UnattendedAccessPolicy
 ): Promise<AdapterResult<UnattendedAccessSnapshot>> {

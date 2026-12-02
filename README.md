@@ -10,7 +10,7 @@ This repository now uses a product-oriented mainline layout.
 
 Current mainline roots:
 
-- `apps/Rdesk`
+- `apps/Rdesk` — [本机远控 API 与调用示例](apps/Rdesk/docs/local-remote-api.md)
 - `apps/Rdesk-iOS` — [iPhone / iPad 原生运行版](apps/Rdesk-iOS/README.md)
 - `apps/Rdesk-Mobile` — [Android 移动版](apps/Rdesk-Mobile/README.md)
 - `apps/Rdesk-Server`

@@ -128,16 +128,32 @@ impl ConsentBackend for TestConsent {
         prompt: ConsentPrompt,
         _: watch::Receiver<Option<ConsentAbortReason>>,
     ) -> ConsentBackendFuture {
-        Box::pin(async move { ConsentBackendDecision::Approved(prompt.requested_scopes().clone()) })
+        Box::pin(async move {
+            match prompt.session_id().0.as_str() {
+                "native-denied" => ConsentBackendDecision::Denied,
+                "native-limited" => ConsentBackendDecision::Approved(
+                    [PermissionScope::ScreenView].into_iter().collect(),
+                ),
+                _ => ConsentBackendDecision::Approved(prompt.requested_scopes().clone()),
+            }
+        })
     }
 }
 
-struct TestDesktop(watch::Sender<()>, std::sync::atomic::AtomicU64);
+struct TestDesktop(
+    watch::Sender<()>,
+    std::sync::atomic::AtomicU64,
+    std::sync::atomic::AtomicBool,
+);
 impl TrustedDesktopStateSource for TestDesktop {
     fn current_state(&self) -> Option<TrustedDesktopState> {
         Some(TrustedDesktopState {
             desktop_epoch: self.1.load(std::sync::atomic::Ordering::SeqCst),
-            desktop_kind: DesktopKind::Default,
+            desktop_kind: if self.2.load(std::sync::atomic::Ordering::SeqCst) {
+                DesktopKind::Winlogon
+            } else {
+                DesktopKind::Default
+            },
         })
     }
     fn subscribe(&self) -> watch::Receiver<()> {
@@ -262,6 +278,31 @@ async fn pending_target(
     }
 }
 
+async fn present_native(
+    state: &AppState,
+    caller: &ObservedAgentIdentity,
+    response: &ConsentResponse,
+) -> ConsentResponse {
+    let instance = state
+        .session_authorizations
+        .product_audit_binding(&response.session_id)
+        .await
+        .unwrap()
+        .0;
+    state
+        .console_capture
+        .prompt_for_consent(
+            state,
+            caller.into(),
+            &response.session_id,
+            response.expected_policy_revision,
+            instance,
+            None,
+        )
+        .await
+        .unwrap()
+}
+
 async fn grant_target(state: &AppState, response: ConsentResponse) {
     let session_id = response.session_id.clone();
     let approved = state
@@ -355,6 +396,7 @@ async fn real_console_agent_signed_capture_reaches_service_mux_and_decodes_then_
     let desktop = Arc::new(TestDesktop(
         watch::channel(()).0,
         std::sync::atomic::AtomicU64::new(1),
+        std::sync::atomic::AtomicBool::new(true),
     ));
     let recorded_input = Arc::new(std::sync::Mutex::new(Vec::new()));
     let runtime = AgentRuntime::new(
@@ -427,6 +469,65 @@ async fn real_console_agent_signed_capture_reaches_service_mux_and_decodes_then_
     .await
     .unwrap();
 
+    // Exercise the real SCM watcher with no attached product UI. The fixture
+    // provides an authenticated Agent with a test-only controlled surface.
+    let resident = crate::ipc_server::IpcServer::new_product(state.clone());
+    let watcher = tokio::spawn(async move { resident.watch_resident_consent().await });
+    for (test_id, decision, approved) in [
+        (
+            "native-limited",
+            ConsentDecision::Approve,
+            vec![RemotePermissionScope::ScreenView],
+        ),
+        ("native-denied", ConsentDecision::Deny, vec![]),
+    ] {
+        let requested = pending_target(
+            &state,
+            &SessionId(test_id.into()),
+            vec![
+                RemotePermissionScope::ScreenView,
+                RemotePermissionScope::InputKeyboard,
+            ],
+        )
+        .await;
+        if test_id == "native-limited" {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert!(ConsoleLogon::current_agent(&state).is_none());
+            let still_pending = state
+                .session_authorizations
+                .snapshot(&requested.session_id)
+                .await
+                .unwrap();
+            assert_eq!(
+                still_pending.authorization_state,
+                RemoteAuthorizationState::AwaitingLocalConsent
+            );
+            desktop.2.store(false, std::sync::atomic::Ordering::SeqCst);
+            desktop.1.store(2, std::sync::atomic::Ordering::SeqCst);
+            desktop.0.send_replace(());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = state
+                    .session_authorizations
+                    .snapshot(&requested.session_id)
+                    .await
+                    .unwrap();
+                if snapshot.authorization_state != RemoteAuthorizationState::AwaitingLocalConsent {
+                    break snapshot;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the verified console Agent must receive the prompt without a UI caller");
+        assert_eq!(result.granted_scopes, approved);
+        if decision == ConsentDecision::Deny {
+            assert_eq!(result.authorization_state, RemoteAuthorizationState::Denied);
+        }
+    }
+    watcher.abort();
+    let _ = watcher.await;
     let id = SessionId("real-console-capture".into());
     let response = pending_target(
         &state,
@@ -438,11 +539,7 @@ async fn real_console_agent_signed_capture_reaches_service_mux_and_decodes_then_
         ],
     )
     .await;
-    state
-        .console_capture
-        .prepare_consent(&state, &observed, &response)
-        .await
-        .unwrap();
+    let response = present_native(&state, &observed, &response).await;
     grant_target(&state, response).await;
     state
         .console_capture
@@ -728,11 +825,7 @@ async fn real_console_agent_signed_capture_reaches_service_mux_and_decodes_then_
         ],
     )
     .await;
-    state
-        .console_capture
-        .prepare_consent(&state, &observed, &expired_response)
-        .await
-        .unwrap();
+    let expired_response = present_native(&state, &observed, &expired_response).await;
     grant_target(&state, expired_response).await;
     state
         .console_capture
@@ -772,7 +865,7 @@ async fn real_console_agent_signed_capture_reaches_service_mux_and_decodes_then_
     })
     .await
     .expect("expiry must actually release the held key");
-    desktop.1.store(2, std::sync::atomic::Ordering::SeqCst);
+    desktop.1.store(3, std::sync::atomic::Ordering::SeqCst);
     desktop.0.send_replace(());
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -782,7 +875,7 @@ async fn real_console_agent_signed_capture_reaches_service_mux_and_decodes_then_
                     observed.windows_session_id,
                     crate::agent_runtime::AgentServerClock::now_ms(&*test_clock),
                 )
-                .is_some_and(|active| active.capabilities.desktop_epoch == 2)
+                .is_some_and(|active| active.capabilities.desktop_epoch == 3)
             {
                 break;
             }

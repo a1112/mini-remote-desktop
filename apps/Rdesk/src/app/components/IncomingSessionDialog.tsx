@@ -42,48 +42,40 @@ const permissionLabels: Record<RemotePermissionScope, string> = {
   "secure_desktop.control": "控制系统安全桌面",
 };
 
-/**
- * Select the scopes shown in the attended-consent UI before the user edits
- * the request. Development builds intentionally start with every requested
- * scope selected so the browser-control fixture can exercise the complete
- * input path. Release builds keep the conservative screen-only default.
- *
- * `defaultAllRequested` is injectable for tests; the application uses Vite's
- * build-time DEV flag and never derives this policy from request data.
- */
-export function defaultSelectedScopes(
-  session: RemoteSessionSnapshot | null,
-  defaultAllRequested = import.meta.env.DEV,
-) {
-  const requestedScopes = session?.requested_scopes ?? [];
-  if (defaultAllRequested) {
-    return new Set<RemotePermissionScope>(requestedScopes);
-  }
-  return requestedScopes.includes("screen.view")
-    ? new Set<RemotePermissionScope>(["screen.view"])
-    : new Set<RemotePermissionScope>();
-}
+const remoteControlScopes = new Set<RemotePermissionScope>([
+  "screen.view", "input.pointer", "input.keyboard",
+]);
 
 export function IncomingSessionDialog({
   session,
+  ...props
+}: IncomingSessionDialogProps) {
+  if (!session || session.role !== "agent" || session.access_mode !== "attended" ||
+      session.authorization_state !== "awaiting_local_consent") {
+    return null;
+  }
+  // Give each displayed request its own form and pending submission, including policy updates.
+  const key = JSON.stringify([
+    session.session_id, session.created_at_ms, session.policy_revision,
+    session.peer_device_id, session.peer_key_id, session.requested_scopes,
+  ]);
+  return <ConsentForm key={key} session={session} {...props} />;
+}
+
+function ConsentForm({
+  session,
   consentDeadlineMs,
   onRespond,
-}: IncomingSessionDialogProps) {
-  const [selectedScopes, setSelectedScopes] = useState<
-    Set<RemotePermissionScope>
-  >(() => defaultSelectedScopes(session));
+}: IncomingSessionDialogProps & { session: RemoteSessionSnapshot }) {
+  const [selectedScopes, setSelectedScopes] = useState(
+    () => new Set(session.requested_scopes.filter(scope => remoteControlScopes.has(scope))),
+  );
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submissionError, setSubmissionError] = useState<string | null>(null);
   const submittingRef = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const denyButtonId = useId();
-
-  useEffect(() => {
-    setSelectedScopes(defaultSelectedScopes(session));
-    submittingRef.current = false;
-    setIsSubmitting(false);
-    setSubmissionError(null);
-  }, [session?.session_id]);
+  const browserNeedsScreen = session.peer_device_id.startsWith("browser_") && !selectedScopes.has("screen.view");
 
   useEffect(() => {
     const now = Date.now();
@@ -97,13 +89,9 @@ export function IncomingSessionDialog({
       setNowMs(Date.now());
     }, remainingMs);
     return () => window.clearTimeout(timeout);
-  }, [consentDeadlineMs, session?.session_id]);
+  }, [consentDeadlineMs]);
 
   const isExpired = nowMs >= consentDeadlineMs;
-
-  if (session?.authorization_state !== "awaiting_local_consent") {
-    return null;
-  }
 
   const toggleScope = (scope: RemotePermissionScope) => {
     setSelectedScopes((current) => {
@@ -117,40 +105,29 @@ export function IncomingSessionDialog({
     });
   };
 
-  const submit = (response: ConsentResponse) => {
-    if (submittingRef.current) {
+  const submit = async (response: ConsentResponse) => {
+    if (submittingRef.current) return;
+    if (response.decision === "approve" && Date.now() >= consentDeadlineMs) {
+      setNowMs(Date.now());
       return;
     }
 
     submittingRef.current = true;
     setIsSubmitting(true);
     setSubmissionError(null);
-    let submission: Promise<void>;
     try {
-      submission = onRespond(response);
+      // A recorded decision is final, including while the parent awaits its next snapshot.
+      await onRespond(response);
     } catch (error) {
-      setSubmissionError(
-        error instanceof Error ? error.message : "Consent response failed.",
-      );
+      setSubmissionError(error instanceof Error ? error.message : "提交连接决定失败。");
       submittingRef.current = false;
       setIsSubmitting(false);
-      return;
     }
-
-    void submission
-      .catch((error: unknown) => {
-        setSubmissionError(
-          error instanceof Error ? error.message : "Consent response failed.",
-        );
-      })
-      .finally(() => {
-        submittingRef.current = false;
-        setIsSubmitting(false);
-      });
   };
 
   const approve = () => {
-    submit({
+    if (selectedScopes.size === 0 || browserNeedsScreen) return;
+    void submit({
       session_id: session.session_id,
       decision: "approve",
       approved_scopes: session.requested_scopes.filter((scope) =>
@@ -161,7 +138,7 @@ export function IncomingSessionDialog({
   };
 
   const deny = () => {
-    submit({
+    void submit({
       session_id: session.session_id,
       decision: "deny",
       approved_scopes: [],
@@ -179,19 +156,19 @@ export function IncomingSessionDialog({
         }}
       >
         <AlertDialogHeader>
-          <AlertDialogTitle>Incoming remote session</AlertDialogTitle>
+          <AlertDialogTitle>远程连接请求</AlertDialogTitle>
           <AlertDialogDescription>
-            选择允许的权限后，在本机系统窗口中确认请求。
+            对方申请连接这台设备。你可以调整本次允许的权限。
           </AlertDialogDescription>
         </AlertDialogHeader>
 
         <dl className="grid gap-2 text-sm">
           <div>
-            <dt className="text-muted-foreground">Device ID</dt>
+            <dt className="text-muted-foreground">对方设备标识</dt>
             <dd className="break-all font-mono">{session.peer_device_id}</dd>
           </div>
           <div>
-            <dt className="text-muted-foreground">Key ID</dt>
+            <dt className="text-muted-foreground">对方密钥标识</dt>
             <dd className="break-all font-mono">{session.peer_key_id}</dd>
           </div>
         </dl>
@@ -213,9 +190,13 @@ export function IncomingSessionDialog({
           </div>
         </fieldset>
 
+        {browserNeedsScreen && !isExpired ? (
+          <p className="text-muted-foreground text-sm" role="status">网页远控需要允许查看本机屏幕。</p>
+        ) : null}
+
         {isExpired ? (
           <p className="text-destructive text-sm" role="status">
-            This request has expired.
+            本次连接请求已过期。
           </p>
         ) : null}
 
@@ -233,14 +214,14 @@ export function IncomingSessionDialog({
             type="button"
             variant="destructive"
           >
-            Deny
+            拒绝
           </Button>
           <Button
-            disabled={isSubmitting || isExpired || selectedScopes.size === 0}
+            disabled={isSubmitting || isExpired || selectedScopes.size === 0 || browserNeedsScreen}
             onClick={approve}
             type="button"
           >
-            在本机确认
+            同意本次连接
           </Button>
         </AlertDialogFooter>
       </AlertDialogContent>
