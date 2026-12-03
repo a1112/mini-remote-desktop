@@ -17,6 +17,11 @@ export function tauriInvocation(input, platform = process.platform, env = proces
     || (targetArg >= 0 ? args[targetArg + 1] : undefined) || env.CARGO_BUILD_TARGET;
   const childEnv = { ...env };
   if (triple) childEnv.CARGO_BUILD_TARGET = triple;
+  if (platform === 'darwin' && command === 'build' && (!triple || triple.includes('darwin'))) {
+    // Tauri's release stripping can corrupt Mach-O string pools on older Rust.
+    // https://github.com/rust-lang/rust/issues/157750
+    childEnv.CARGO_PROFILE_RELEASE_STRIP ??= 'none';
+  }
   const config = {};
   if (uiOnly) {
     if (!['dev', 'build'].includes(command)) throw new Error('--ui-only requires dev or build');
