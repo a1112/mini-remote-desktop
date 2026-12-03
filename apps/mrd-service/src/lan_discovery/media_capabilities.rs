@@ -3,6 +3,11 @@ use super::protocol::{
     LAN_QUIC_PERSISTENT_MEDIA_60FPS_TRANSPORT, LAN_QUIC_PERSISTENT_MEDIA_TRANSPORT,
     LAN_QUIC_RELIABLE_MEDIA_TRANSPORT, LAN_QUIC_TRANSPORT_MUX_V1,
 };
+#[cfg(not(windows))]
+use super::{
+    media_access_unit::LanAccessUnitCodec, media_receiver_decoder::create_lan_video_decoder_for,
+    media_receiver_decoder_candidates::preferred_lan_receiver_decoder_candidates,
+};
 
 #[cfg(windows)]
 pub(super) const LAN_CAPTURE_DXGI_CAPABILITY: &str = "dxgi_capture";
@@ -48,13 +53,25 @@ pub(super) const LAN_DECODE_VIDEOTOOLBOX_HEVC_CAPABILITY: &str = "decode.videoto
 #[cfg(target_os = "macos")]
 pub(super) const LAN_RENDER_MACOS_NATIVE_CAPABILITY: &str = "macos_native_render";
 
+#[cfg(test)]
 pub(super) fn lan_media_capabilities() -> Vec<String> {
     // Task 19 re-enables this only with authenticated ControlEnvelopeV2.
     lan_media_capabilities_with_input_control(false)
 }
 
+#[cfg(test)]
 pub(super) fn lan_media_capabilities_with_input_control(
     input_control_available: bool,
+) -> Vec<String> {
+    lan_media_capabilities_for(
+        input_control_available,
+        &mrd_kernel::BackendSource::Installed,
+    )
+}
+
+pub(super) fn lan_media_capabilities_for(
+    input_control_available: bool,
+    backends: &mrd_kernel::BackendSource,
 ) -> Vec<String> {
     let mut capabilities = vec![
         LAN_QUIC_MEDIA_V2_TRANSPORT.to_string(),
@@ -66,32 +83,77 @@ pub(super) fn lan_media_capabilities_with_input_control(
     ];
     #[cfg(windows)]
     {
-        capabilities.extend(windows_lan_media_capabilities());
+        let capture_available = mrd_capture_api::capture_api(backends).is_ok();
+        capabilities.extend(
+            windows_lan_media_capabilities(backends)
+                .into_iter()
+                .filter(|item| capture_available || item != LAN_CAPTURE_DXGI_CAPABILITY),
+        );
     }
     #[cfg(target_os = "macos")]
     {
-        capabilities.extend(macos_lan_media_capabilities());
-        capabilities.push(crate::session_audio::CAPABILITY.to_string());
+        let capture_available = mrd_capture_api::capture_api(backends).is_ok();
+        capabilities.extend(
+            macos_lan_media_capabilities(backends)
+                .into_iter()
+                .filter(|item| capture_available || item != LAN_CAPTURE_MACOS_CAPABILITY),
+        );
+        if crate::session_audio::supported(backends) {
+            capabilities.push(crate::session_audio::CAPABILITY.to_string());
+        }
     }
     #[cfg(target_os = "linux")]
-    {
-        capabilities.extend([
-            "pipewire_capture".to_string(),
-            "openh264_fallback".to_string(),
-            "software_decode".to_string(),
-        ]);
+    if mrd_capture_api::capture_api(backends).is_ok() {
+        capabilities.push("pipewire_capture".to_string());
     }
-    #[cfg(all(not(windows), not(target_os = "macos"), not(target_os = "linux")))]
+    #[cfg(not(windows))]
     {
-        capabilities.extend([
-            "openh264_fallback".to_string(),
-            "software_decode".to_string(),
-        ]);
+        if backends.encoder(640, 480, 30, 2_000_000).is_ok() {
+            capabilities.push("openh264_fallback".to_string());
+        }
+        for (codec, backend, capability) in [
+            (LanAccessUnitCodec::H264, "h264_software", "decode.software"),
+            (
+                LanAccessUnitCodec::H264,
+                "ffmpeg_h264",
+                "decode.ffmpeg_h264",
+            ),
+            (
+                LanAccessUnitCodec::Hevc,
+                "ffmpeg_hevc",
+                "decode.ffmpeg_hevc",
+            ),
+            #[cfg(target_os = "linux")]
+            (LanAccessUnitCodec::H264, "linux_h264", "decode.linux_h264"),
+            #[cfg(target_os = "linux")]
+            (LanAccessUnitCodec::Hevc, "linux_hevc", "decode.linux_hevc"),
+        ] {
+            if receiver_backend_available(backends, codec, backend) {
+                capabilities.push(capability.to_string());
+                if codec == LanAccessUnitCodec::Hevc
+                    && !capabilities
+                        .iter()
+                        .any(|name| name == LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY)
+                {
+                    capabilities.push(LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY.to_string());
+                }
+            }
+        }
     }
     if input_control_available {
         capabilities.push(LAN_INPUT_CONTROL_CAPABILITY.to_string());
     }
     capabilities
+}
+
+#[cfg(not(windows))]
+fn receiver_backend_available(
+    backends: &mrd_kernel::BackendSource,
+    codec: LanAccessUnitCodec,
+    backend: &str,
+) -> bool {
+    preferred_lan_receiver_decoder_candidates(codec).contains(&backend)
+        && create_lan_video_decoder_for(backends, backend).is_ok()
 }
 
 #[cfg(windows)]
@@ -112,36 +174,42 @@ struct WindowsLanMediaCapabilityProbe {
 }
 
 #[cfg(windows)]
-fn windows_lan_media_capabilities() -> Vec<String> {
-    use std::sync::OnceLock;
-
-    // Probes may load drivers and open codec sessions. Run them once per service
-    // process, never on every discovery packet. Restart after runtime changes.
-    static CAPABILITIES: OnceLock<Vec<String>> = OnceLock::new();
-    CAPABILITIES
-        .get_or_init(|| {
-            windows_lan_media_capabilities_from_probe(probe_windows_lan_media_capabilities())
-        })
-        .clone()
+fn windows_lan_media_capabilities(backends: &mrd_kernel::BackendSource) -> Vec<String> {
+    windows_lan_media_capabilities_from_probe(probe_windows_lan_media_capabilities_for(backends))
 }
 
 #[cfg(windows)]
-fn probe_windows_lan_media_capabilities() -> WindowsLanMediaCapabilityProbe {
+fn probe_windows_lan_media_capabilities_for(
+    backends: &mrd_kernel::BackendSource,
+) -> WindowsLanMediaCapabilityProbe {
     use mrd_render::RendererFactory as _;
 
     WindowsLanMediaCapabilityProbe {
-        nvenc_h264: mrd_encode_nvenc::NvencH264Encoder::probe_h264_available().is_ok(),
-        nvenc_hevc: mrd_encode_nvenc::NvencHevcEncoder::probe_hevc_available().is_ok(),
-        nvenc_hevc_main10: mrd_encode_nvenc::NvencHevcEncoder::probe_hevc_main10_available()
+        nvenc_h264: crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::NvencH264)
             .is_ok(),
-        nvenc_av1: mrd_encode_nvenc_av1::NvencAv1Encoder::probe_av1_available().is_ok(),
-        nvdec_h264: mrd_decode_nvdec::probe_h264_available().is_ok(),
-        nvdec_hevc: mrd_decode_nvdec::probe_hevc_available().is_ok(),
-        nvdec_hevc_main10: mrd_decode_nvdec::probe_hevc_main10_available().is_ok(),
-        nvdec_av1: mrd_decode_nvdec::probe_av1_available().is_ok(),
-        software_h264_encoder: mrd_encode_openh264::OpenH264Encoder::new(640, 480, 30).is_ok(),
-        software_h264_decoder: mrd_decode::create_decoder("h264_software").is_ok(),
-        software_av1_decoder: mrd_decode::create_decoder("software_av1").is_ok(),
+        nvenc_hevc: crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::NvencHevc)
+            .is_ok(),
+        nvenc_hevc_main10: crate::hardware_codec::probe(
+            backends,
+            crate::hardware_codec::Probe::NvencHevcMain10,
+        )
+        .is_ok(),
+        nvenc_av1: crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::NvencAv1)
+            .is_ok(),
+        nvdec_h264: crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::NvdecH264)
+            .is_ok(),
+        nvdec_hevc: crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::NvdecHevc)
+            .is_ok(),
+        nvdec_hevc_main10: crate::hardware_codec::probe(
+            backends,
+            crate::hardware_codec::Probe::NvdecHevcMain10,
+        )
+        .is_ok(),
+        nvdec_av1: crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::NvdecAv1)
+            .is_ok(),
+        software_h264_encoder: backends.encoder(640, 480, 30, 0).is_ok(),
+        software_h264_decoder: backends.decoder().is_ok(),
+        software_av1_decoder: crate::hardware_codec::decoder(backends, "software_av1").is_ok(),
         d3d11_renderer: mrd_render_d3d11::D3d11RendererFactory.create().is_ok(),
     }
 }
@@ -206,32 +274,54 @@ pub(super) struct MacosLanMediaCapabilityProbe {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_lan_media_capabilities() -> Vec<String> {
-    use std::sync::OnceLock;
-
-    static MACOS_LAN_MEDIA_CAPABILITIES: OnceLock<Vec<String>> = OnceLock::new();
-    MACOS_LAN_MEDIA_CAPABILITIES
-        .get_or_init(|| {
-            macos_lan_media_capabilities_from_probe(probe_macos_lan_media_capabilities())
-        })
-        .clone()
+fn macos_lan_media_capabilities(backends: &mrd_kernel::BackendSource) -> Vec<String> {
+    macos_lan_media_capabilities_from_probe(probe_macos_lan_media_capabilities_for(backends))
 }
 
 #[cfg(target_os = "macos")]
+#[cfg(test)]
 pub(super) fn probe_macos_lan_media_capabilities() -> MacosLanMediaCapabilityProbe {
+    probe_macos_lan_media_capabilities_for(&mrd_kernel::BackendSource::Installed)
+}
+
+#[cfg(target_os = "macos")]
+fn probe_macos_lan_media_capabilities_for(
+    backends: &mrd_kernel::BackendSource,
+) -> MacosLanMediaCapabilityProbe {
+    use crate::hardware_codec::{self, Encoder, Probe};
+
+    let has_encoder = |probe, encoder| {
+        hardware_codec::probe(backends, probe).is_ok()
+            && hardware_codec::encoder(
+                backends,
+                encoder,
+                640,
+                480,
+                30,
+                2_000_000,
+                mrd_pipeline_core::ColorMode::Full,
+            )
+            .is_ok()
+    };
     MacosLanMediaCapabilityProbe {
-        videotoolbox_h264_encoder: mrd_codec_videotoolbox::VideoToolboxH264Encoder::new(
-            640, 480, 30,
-        )
-        .is_ok(),
-        videotoolbox_hevc_encoder: mrd_codec_videotoolbox::VideoToolboxHevcEncoder::new(
-            640, 480, 30,
-        )
-        .is_ok(),
-        videotoolbox_h264_decoder: videotoolbox_decoder_enabled()
-            && mrd_codec_videotoolbox::VideoToolboxH264Decoder::new().is_ok(),
-        videotoolbox_hevc_decoder: videotoolbox_decoder_enabled()
-            && mrd_codec_videotoolbox::VideoToolboxHevcDecoder::new().is_ok(),
+        videotoolbox_h264_encoder: has_encoder(
+            Probe::VideoToolboxH264Encode,
+            Encoder::VideoToolboxH264,
+        ),
+        videotoolbox_hevc_encoder: has_encoder(
+            Probe::VideoToolboxHevcEncode,
+            Encoder::VideoToolboxHevc,
+        ),
+        videotoolbox_h264_decoder: receiver_backend_available(
+            backends,
+            LanAccessUnitCodec::H264,
+            "videotoolbox",
+        ),
+        videotoolbox_hevc_decoder: receiver_backend_available(
+            backends,
+            LanAccessUnitCodec::Hevc,
+            "videotoolbox_hevc",
+        ),
     }
 }
 
@@ -242,14 +332,14 @@ pub(super) fn macos_lan_media_capabilities_from_probe(
     let mut capabilities = vec![
         LAN_CAPTURE_MACOS_CAPABILITY.to_string(),
         LAN_RENDER_MACOS_NATIVE_CAPABILITY.to_string(),
-        "openh264_fallback".to_string(),
-        "software_decode".to_string(),
     ];
     if probe.videotoolbox_h264_encoder {
         capabilities.push(LAN_ENCODE_VIDEOTOOLBOX_H264_CAPABILITY.to_string());
     }
     if probe.videotoolbox_hevc_encoder {
         capabilities.push(LAN_ENCODE_VIDEOTOOLBOX_HEVC_CAPABILITY.to_string());
+    }
+    if probe.videotoolbox_hevc_encoder || probe.videotoolbox_hevc_decoder {
         capabilities.push(LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY.to_string());
     }
     if probe.videotoolbox_h264_decoder {
@@ -262,14 +352,6 @@ pub(super) fn macos_lan_media_capabilities_from_probe(
         capabilities.push(LAN_DECODE_VIDEOTOOLBOX_CAPABILITY.to_string());
     }
     capabilities
-}
-
-#[cfg(target_os = "macos")]
-fn videotoolbox_decoder_enabled() -> bool {
-    !matches!(
-        std::env::var("MRD_DISABLE_VIDEOTOOLBOX_DECODER").as_deref(),
-        Ok("1") | Ok("true") | Ok("yes")
-    )
 }
 
 #[cfg(test)]

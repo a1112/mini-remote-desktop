@@ -20,9 +20,19 @@ $sourceService = Join-Path $SourceDirectory 'mrd-service.exe'
 $sourceAgent = Join-Path $SourceDirectory 'mrd-session-agent.exe'
 $clientExe = Join-Path $InstallDirectory 'app.exe'
 $sourceClient = Join-Path $SourceDirectory 'app.exe'
-$releaseBinaries = @($sourceService, $sourceAgent)
-$installedBinaries = @($serviceExe, $agentExe)
+$publisherName = 'mrd-official.pub'
+$catalogName = 'mrd-plugins\active.json'
+$sourceKey = Join-Path $SourceDirectory $publisherName
+$installedKey = Join-Path $InstallDirectory $publisherName
+$sourceCatalog = Join-Path $SourceDirectory $catalogName
+$installedCatalog = Join-Path $InstallDirectory $catalogName
+$releaseBinaries = @($sourceService, $sourceAgent, $sourceKey, $sourceCatalog)
+$installedBinaries = @($serviceExe, $agentExe, $installedKey, $installedCatalog)
 if ($InstallClient) {
+    $sourceWorkbench = Join-Path $SourceDirectory 'mrd-workbench.exe'
+    $installedWorkbench = Join-Path $InstallDirectory 'mrd-workbench.exe'
+    $releaseBinaries += $sourceWorkbench
+    $installedBinaries += $installedWorkbench
     $releaseBinaries += $sourceClient
     $installedBinaries += $clientExe
 }
@@ -84,6 +94,20 @@ if (-not $WhatIfPreference) {
 }
 
 if ($PSCmdlet.ShouldProcess($serviceName, "Install or update background service in $InstallDirectory; back up existing binaries, preserve startup configuration, and grant interactive start access")) {
+    if ((Test-Path -LiteralPath $installedKey) -and
+        ((Get-Content -LiteralPath $installedKey -Raw).Trim() -cne (Get-Content -LiteralPath $sourceKey -Raw).Trim())) {
+        throw 'Backend publisher key differs from the installed trust anchor.'
+    }
+    $sourceImages = Join-Path $SourceDirectory 'mrd-plugins'
+    $installedImages = Join-Path $InstallDirectory 'mrd-plugins'
+    $manifest = (Get-Content -LiteralPath $sourceCatalog -Raw | ConvertFrom-Json).manifest | ConvertFrom-Json
+    if ($manifest.os -cne 'windows' -or $manifest.abi_major -ne 1) { throw 'Incompatible backend catalogue.' }
+    foreach ($backend in $manifest.backends) {
+        if ($backend.file -cnotmatch '^[0-9a-f]{64}-[A-Za-z0-9_.-]+\.dll$' -or
+            $backend.sha256 -cne $backend.file.Substring(0, 64)) { throw 'Invalid backend image name.' }
+        $digest = (Get-FileHash -LiteralPath (Join-Path $sourceImages $backend.file) -Algorithm SHA256).Hash
+        if ($digest -ine $backend.sha256) { throw 'Backend image digest mismatch.' }
+    }
     $existing = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
     $wasRunning = $existing -and $existing.Status -eq 'Running'
     $existingConfig = if ($existing) {
@@ -94,6 +118,7 @@ if ($PSCmdlet.ShouldProcess($serviceName, "Install or update background service 
         CreatedService = $false
         OldSddl = $null
         Backups = @()
+        NewFiles = @()
     }
     $binaryPath = '"{0}" --service' -f $serviceExe
     $backupDirectory = Join-Path $InstallDirectory ('service-backup-{0}-{1}' -f [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ'), [Guid]::NewGuid().ToString('N').Substring(0, 8))
@@ -120,7 +145,7 @@ if ($PSCmdlet.ShouldProcess($serviceName, "Install or update background service 
                 $backupBinary = Join-Path $backupDirectory (Split-Path -Leaf $installedBinary)
                 Copy-Item -LiteralPath $installedBinary -Destination $backupBinary -Force
                 $upgradeState.Backups += @{ Installed = $installedBinary; Backup = $backupBinary }
-            }
+            } else { $upgradeState.NewFiles += $installedBinary }
         }
         if ($existing -and $existing.Status -ne 'Stopped') {
             Stop-Service -Name $serviceName -Force
@@ -130,7 +155,23 @@ if ($PSCmdlet.ShouldProcess($serviceName, "Install or update background service 
         # Executables are replaced only after the old process releases them.
         Copy-Item -LiteralPath $sourceService -Destination $serviceExe -Force
         Copy-Item -LiteralPath $sourceAgent -Destination $agentExe -Force
-        if ($InstallClient) { Copy-Item -LiteralPath $sourceClient -Destination $clientExe -Force }
+        if ($InstallClient) {
+            Copy-Item -LiteralPath $sourceClient -Destination $clientExe -Force
+            Copy-Item -LiteralPath $sourceWorkbench -Destination $installedWorkbench -Force
+        }
+        New-Item -ItemType Directory -Path $installedImages -Force | Out-Null
+        foreach ($backend in $manifest.backends) {
+            $targetImage = Join-Path $installedImages $backend.file
+            if (-not (Test-Path -LiteralPath $targetImage)) {
+                $upgradeState.NewFiles += $targetImage
+                Copy-Item -LiteralPath (Join-Path $sourceImages $backend.file) -Destination $targetImage
+            }
+        }
+        Copy-Item -LiteralPath $sourceKey -Destination $installedKey -Force
+        Copy-Item -LiteralPath $sourceCatalog -Destination $installedCatalog -Force
+        # The installed loader verifies the Ed25519 catalogue and mapped DLL before restart.
+        $probe = Invoke-MrdNativeCommand -FilePath $serviceExe -Arguments @('--probe-kernel-backends')
+        if ($probe.ExitCode -ne 0) { throw "Installed backend probe failed ($($probe.ExitCode))" }
         New-Item -ItemType Directory -Path $DataDirectory -Force | Out-Null
         Set-ProtectedDataAcl -Path $DataDirectory
     } -Configure {
@@ -162,6 +203,9 @@ if ($PSCmdlet.ShouldProcess($serviceName, "Install or update background service 
         if ($current -and $current.Status -ne 'Stopped') {
             Stop-Service -Name $serviceName -Force
             $current.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+        }
+        foreach ($file in $upgradeState.NewFiles) {
+            if (Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file -Force }
         }
         foreach ($backup in $upgradeState.Backups) {
             Copy-Item -LiteralPath $backup.Backup -Destination $backup.Installed -Force

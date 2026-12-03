@@ -1,10 +1,19 @@
 use thiserror::Error;
 
-#[cfg(windows)]
-pub mod windows;
+/// Official backend factory. The host tracks held input and authorizes every
+/// injection before invoking the backend's platform adapter.
+#[derive(Clone, Copy)]
+pub struct InputCapability {
+    pub open: fn() -> Box<dyn InputInjector>,
+    pub is_available: fn() -> bool,
+}
 
-#[cfg(target_os = "macos")]
-pub mod macos;
+// This table contains only Rust function pointers and is exchanged only
+// between official artifacts from the same build epoch.
+unsafe impl mrd_plugin_api::CapabilityTable for InputCapability {
+    const ID: &'static str = "input";
+    const ROLE: u32 = mrd_plugin_api::INPUT;
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InputButton {

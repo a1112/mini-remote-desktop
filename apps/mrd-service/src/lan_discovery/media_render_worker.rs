@@ -175,12 +175,11 @@ pub(super) async fn render_lan_h264_access_unit_frame(
     if !macos_render_proxy_compressed_media_enabled_for_profile(profile) {
         return Ok(false);
     }
-    if app_state
+    if !app_state
         .media_surface_renderers
         .lock()
         .await
-        .session_surface_count(session_id)
-        == 0
+        .accepts_compressed(session_id)
     {
         return Ok(false);
     }
@@ -286,12 +285,11 @@ pub(super) async fn render_lan_hevc_access_unit_frame(
     if !macos_render_proxy_compressed_media_enabled_for_profile(profile) {
         return Ok(false);
     }
-    if app_state
+    if !app_state
         .media_surface_renderers
         .lock()
         .await
-        .session_surface_count(session_id)
-        == 0
+        .accepts_compressed(session_id)
     {
         return Ok(false);
     }

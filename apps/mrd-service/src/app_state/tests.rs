@@ -629,20 +629,26 @@ fn media_surface_renderer_registry_reuses_existing_surface_on_duplicate_attach()
 
     let mut registry = MediaSurfaceRendererRegistry::default();
     let session_id = SessionId("surface-session".to_string());
-    registry.insert_renderer_for_test(&session_id, "surface-1", Box::new(NoopRenderer));
-
-    let result = registry.attach_surface(
+    let binding = AttachedRenderSurface {
+        surface_id: "surface-1".to_string(),
+        backend: platform_surface_backend_for_test().to_string(),
+        window_handle: Some(0),
+        render_proxy_endpoint: None,
+    };
+    registry.insert_test_surface(
         &session_id,
-        &AttachedRenderSurface {
-            surface_id: "surface-1".to_string(),
-            backend: platform_surface_backend_for_test().to_string(),
-            window_handle: Some(0),
-            render_proxy_endpoint: None,
-        },
+        binding.surface_id.clone(),
+        Box::new(NoopRenderer),
+        Some(binding.clone()),
     );
 
-    assert!(result.is_ok());
+    let original = registry.renderers_for_session(&session_id).pop().unwrap();
+    registry.attach_surface(&session_id, &binding).unwrap();
     assert_eq!(registry.session_surface_count(&session_id), 1);
+    assert!(Arc::ptr_eq(
+        &original,
+        &registry.renderers_for_session(&session_id)[0]
+    ));
 }
 
 #[cfg(any(windows, target_os = "macos"))]

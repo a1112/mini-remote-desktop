@@ -3,7 +3,7 @@ use super::now_us;
 use anyhow::{Context, Result};
 use bytes::Bytes;
 use mrd_ipc::MediaProfile;
-use mrd_transport_quic_quinn::{
+use mrd_transport_api::quic::{
     fragment_media_payload_v3, is_quic_media_v3_datagram, QuicMediaCodec, QuicMediaFragment,
     QuicMediaPayloadType, QUIC_MEDIA_V3_FRAGMENT_HEADER_LEN,
 };

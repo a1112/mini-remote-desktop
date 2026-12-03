@@ -24,6 +24,23 @@ impl IpcServer {
         loop {
             match stream.recv_request().await {
                 Ok(request) => {
+                    #[cfg(target_os = "macos")]
+                    if matches!(&request, mrd_ipc::IpcRequest::WatchDisplayView { .. }) {
+                        if let Some(denied) =
+                            peer_bound_server.macos_sensitive_request_denial(&request)
+                        {
+                            return stream.send_response(&denied).await;
+                        }
+                    }
+                    if let mrd_ipc::IpcRequest::WatchDisplayView {
+                        session_id,
+                        surface_id,
+                    } = request
+                    {
+                        return peer_bound_server
+                            .watch_display(stream, session_id, surface_id)
+                            .await;
+                    }
                     let shutdown_mode = match &request {
                         mrd_ipc::IpcRequest::ShutdownService { mode } => Some(mode.clone()),
                         _ => None,
@@ -136,6 +153,19 @@ impl IpcServer {
                 }
             };
             first_frame = false;
+            if let mrd_ipc::IpcRequest::WatchDisplayView {
+                session_id,
+                surface_id,
+            } = &request
+            {
+                let bound = caller.bind(self);
+                if let Some(denial) = bound.product_request_denial(&request).await {
+                    return stream.send_response(&denial).await;
+                }
+                return bound
+                    .watch_display(stream, session_id.clone(), surface_id.clone())
+                    .await;
+            }
             let response = match caller.normalize(&mut request) {
                 Ok(()) => caller.bind(self).handle_request(request).await,
                 Err(denial) => denial,

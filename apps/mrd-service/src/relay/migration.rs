@@ -11,7 +11,7 @@ use mrd_application::{
 };
 use mrd_proto::{DeviceId, SessionId};
 use mrd_relay_control::RelayDirectoryError;
-use mrd_transport_webrtc::{PeerConnectionConfig, PeerConnectionRole};
+use mrd_transport_api::webrtc::{PeerConnectionConfig, PeerConnectionRole};
 use std::{collections::HashMap, fmt, sync::Arc, time::Duration};
 use thiserror::Error;
 use tokio::sync::{watch, Mutex};

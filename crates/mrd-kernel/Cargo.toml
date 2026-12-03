@@ -1,0 +1,17 @@
+[package]
+name = "mrd-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ed25519-dalek.workspace = true
+hex = "0.4"
+libloading = "0.8"
+mrd-plugin-api = { path = "../mrd-plugin-api" }
+mrd-pipeline-core = { path = "../mrd-pipeline-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+tempfile = "3"

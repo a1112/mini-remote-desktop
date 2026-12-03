@@ -7,30 +7,9 @@ use webrtc::data_channel::{
 };
 use webrtc::peer_connection::RTCPeerConnection;
 
-pub const CTRL_REL_LABEL: &str = "ctrl_rel";
-pub const CTRL_RT_LABEL: &str = "ctrl_rt";
-pub const BULK_LABEL: &str = "bulk";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ControlLane {
-    Reliable,
-    Realtime,
-    Bulk,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlChannelInfo {
-    pub label: String,
-    pub ordered: bool,
-    pub max_retransmits: Option<u16>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlChannels {
-    pub reliable: ControlChannelInfo,
-    pub realtime: ControlChannelInfo,
-    pub bulk: ControlChannelInfo,
-}
+pub use mrd_transport_api::webrtc_wire::{
+    ControlChannelInfo, ControlChannels, ControlLane, BULK_LABEL, CTRL_REL_LABEL, CTRL_RT_LABEL,
+};
 
 #[derive(Debug)]
 pub(crate) struct QueuedBytes {

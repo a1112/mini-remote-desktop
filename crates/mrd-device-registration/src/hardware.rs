@@ -53,7 +53,7 @@ impl fmt::Display for HardwareInfo {
 
 /// 获取与后台服务相同的持久设备身份；不可用时禁止主机名或临时随机回退。
 fn get_motherboard_serial() -> String {
-    mrd_device_registration::stable_machine_identity(None).unwrap_or_else(|error| {
+    crate::stable_machine_identity(None).unwrap_or_else(|error| {
         tracing::error!("Device identity unavailable: {error}");
         String::new()
     })

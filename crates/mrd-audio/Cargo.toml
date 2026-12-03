@@ -6,8 +6,8 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+mrd-plugin-api = { path = "../mrd-plugin-api" }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-screencapturekit = "1.5.4"
-cpal = "0.15.3"
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+mrd-kernel = { path = "../mrd-kernel" }
 

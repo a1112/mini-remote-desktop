@@ -13,6 +13,9 @@ name = "mrd-session-agent"
 path = "src/main.rs"
 
 [dependencies]
+mrd-kernel = { path = "../../crates/mrd-kernel" }
+mrd-capture-api = { path = "../../crates/mrd-capture-api" }
+mrd-plugin-api = { path = "../../crates/mrd-plugin-api" }
 ed25519-dalek.workspace = true
 mrd-agent-ipc = { path = "../../crates/mrd-agent-ipc" }
 mrd-input = { path = "../../crates/mrd-input" }
@@ -25,9 +28,7 @@ tracing.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-mrd-capture-dxgi = { path = "../../crates/mrd-capture-dxgi" }
-mrd-decode = { path = "../../crates/mrd-decode" }
-mrd-encode-openh264 = { path = "../../crates/mrd-encode-openh264" }
+mrd-media-codec-api = { path = "../../crates/mrd-media-codec-api" }
 mrd-pipeline-core = { path = "../../crates/mrd-pipeline-core" }
 mrd-render = { path = "../../crates/mrd-render" }
 mrd-render-d3d11 = { path = "../../crates/mrd-render-d3d11" }

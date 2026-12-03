@@ -29,7 +29,7 @@ use mrd_signal_proto::{
     webrtc_candidate_fingerprint_v3, AuthenticatedPayload, SignalReplayGuard, SignedSignal,
     WanRoutePolicyV3, WebRtcCandidateV3, WebRtcDescriptionRoleV3,
 };
-use mrd_transport_webrtc::{
+use mrd_transport_api::webrtc::{
     IceCandidate, IceTransportPolicy, PeerConnectionConfig, PeerConnectionRole, SessionDescription,
     SessionDescriptionType,
 };

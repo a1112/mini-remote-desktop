@@ -283,7 +283,11 @@ impl ConsoleCaptureState {
                     device_id: snapshot.peer_device_id.clone(),
                     key_id: decode_peer_key(&snapshot.peer_key_id)?,
                 },
-                requested_scopes: offered.iter().copied().map(PermissionScope::from).collect(),
+                requested_scopes: offered
+                    .iter()
+                    .copied()
+                    .map(crate::ipc_projection::permission_scope_from_wire)
+                    .collect(),
                 policy_revision: snapshot.policy_revision.get(),
                 windows_session_id: active,
                 issued_at_ms: now,
@@ -339,7 +343,9 @@ impl ConsoleCaptureState {
         let approved_scopes: Vec<_> = offered
             .iter()
             .copied()
-            .filter(|scope| granted.contains(&PermissionScope::from(*scope)))
+            .filter(|scope| {
+                granted.contains(&crate::ipc_projection::permission_scope_from_wire(*scope))
+            })
             .collect();
         let decision = match native.consent().decision() {
             mrd_agent_ipc::ConsentDecision::Approved => {
@@ -503,7 +509,7 @@ impl ConsoleCaptureState {
             .granted_scopes
             .iter()
             .copied()
-            .map(PermissionScope::from)
+            .map(crate::ipc_projection::permission_scope_from_wire)
             .collect();
         let peer = PeerBinding {
             device_id: snapshot.peer_device_id.clone(),

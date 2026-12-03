@@ -1,8 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Loader2, ShieldCheck } from 'lucide-react';
-import { ipcCapabilitySnapshot } from '../adapters/tauri/commands';
-import type { CapabilitySnapshot } from '../adapters/tauri/types';
-import { useTheme } from './ThemeContext';
+import { ArrowUpRight, ChevronDown, Monitor, MousePointer2, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import { ipcCapabilitySnapshot, openSystemPermissionSettings } from '../adapters/tauri/commands';
+import type { CapabilitySnapshot, SystemPermission } from '../adapters/tauri/types';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 
 const MAX_REFRESH_READS = 3;
@@ -11,7 +10,18 @@ const MAX_SNAPSHOT_AGE_MS = 30_000;
 const hasNativeIpc = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 
 type PermissionLabel = '可用' | '待授权' | '待检查' | '受限' | '暂不支持' | '未能确认';
-type PermissionRow = { name: string; label: PermissionLabel; description: string };
+type PermissionRow = { permission: SystemPermission; name: string; label: PermissionLabel };
+
+const permissionDetails = {
+  screen_recording: { name: '录屏', title: '屏幕录制', pane: '屏幕与系统音频录制', Icon: Monitor },
+  accessibility: { name: '键鼠', title: '键鼠控制', pane: '辅助功能', Icon: MousePointer2 },
+} as const;
+
+function permissionColor(label: PermissionLabel) {
+  if (label === '可用') return 'text-emerald-700 dark:text-emerald-300';
+  if (label === '待授权' || label === '受限') return 'text-amber-800 dark:text-amber-300';
+  return 'text-neutral-600 dark:text-neutral-300';
+}
 
 function validSnapshot(value: unknown): value is CapabilitySnapshot {
   if (!value || typeof value !== 'object') return false;
@@ -27,20 +37,18 @@ function permissionRows(snapshot: CapabilitySnapshot | null, now: number): Permi
   const captureId = snapshot?.platform === 'macos' ? 'capture.macos'
     : snapshot?.platform === 'windows' ? (snapshot.capabilities.some(item => item.id === 'capture.dxgi') ? 'capture.dxgi' : 'capture.winrt')
       : snapshot?.platform === 'linux' ? 'capture.linux' : null;
-  return [{ name: '录屏', id: captureId, domain: 'capture' }, { name: '键鼠', id: 'control.keyboard_mouse', domain: 'control' }].map(({ name, id, domain }) => {
+  const entries = [
+    { permission: 'screen_recording', id: captureId, domain: 'capture' },
+    { permission: 'accessibility', id: 'control.keyboard_mouse', domain: 'control' },
+  ] as const;
+  return entries.map(({ permission, id, domain }) => {
     const matches = fresh && id ? snapshot.capabilities.filter(item => item.id === id) : [];
     const item = matches.length === 1 ? matches[0] : undefined;
     const status = item?.platform === snapshot?.platform && item?.domain === domain ? item.status : 'unknown';
     const label: PermissionLabel = status === 'available' || status === 'usable' ? '可用'
       : status === 'permission_missing' ? '待授权' : status === 'supported' ? '待检查'
         : status === 'degraded' ? '受限' : status === 'unsupported' || status === 'unimplemented' ? '暂不支持' : '未能确认';
-    const description = label === '待授权' ? name === '录屏' ? '录屏权限缺失'
-      : snapshot?.platform === 'macos' ? '辅助功能或事件控制权限缺失' : '键鼠控制权限缺失'
-      : label === '可用' ? `当前本机服务报告${name}能力可用。`
-        : label === '待检查' ? '已支持此能力，尚未确认当前运行中的权限。'
-          : label === '受限' ? '当前本机服务报告此能力受限。'
-            : label === '暂不支持' ? '当前本机服务暂不支持此能力。' : '未能确认当前本机服务的权限。';
-    return { name, label, description };
+    return { permission, name: permissionDetails[permission].name, label };
   });
 }
 
@@ -51,7 +59,11 @@ export function PermissionStatus() {
 }
 
 function NativePermissionStatus() {
-  const { isDark } = useTheme();
+  const isMac = /^Mac/i.test(navigator.platform);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [opening, setOpening] = useState<SystemPermission | null>(null);
+  const [failedPermission, setFailedPermission] = useState<SystemPermission | null>(null);
+  const openingRef = useRef(false);
   const [snapshot, setSnapshot] = useState<CapabilitySnapshot | null>(null);
   const [readFailed, setReadFailed] = useState(false);
   const [checking, setChecking] = useState(true);
@@ -66,7 +78,7 @@ function NativePermissionStatus() {
     const refresh = async () => {
       if (stopped || running || !hasNativeIpc()) return;
       running = true;
-      setChecking(true); setReadFailed(false); setSnapshot(null);
+      setChecking(true); setReadFailed(false);
       let firstUpdatedAt: number | undefined;
       try {
         for (let attempt = 0; attempt < MAX_REFRESH_READS; attempt += 1) {
@@ -124,35 +136,99 @@ function NativePermissionStatus() {
       : rows.some(row => row.label === '待检查') ? '待检查'
         : rows.some(row => row.label === '受限') ? '受限'
           : rows.every(row => row.label === '暂不支持') ? '暂不支持' : '未能确认';
-  const color = (label: PermissionLabel) => label === '可用' ? 'text-emerald-600'
-    : label === '待授权' || label === '受限' ? 'text-amber-600' : isDark ? 'text-gray-400' : 'text-gray-500';
   const accessibleName = `本机系统权限：${rows.map(row => row.name + row.label).join('，')}`;
+  const shortcuts = isMac ? rows.filter(row => row.label !== '可用' && row.label !== '暂不支持') : [];
 
-  return <Popover onOpenChange={open => { if (open) refreshRef.current?.(); }}>
-    <PopoverTrigger asChild>
-      <button type="button" aria-label={accessibleName} title={accessibleName} data-no-drag="true"
-        className={`flex h-full shrink-0 items-center gap-1.5 px-2 transition-colors ${isDark ? 'hover:bg-gray-700' : 'hover:bg-gray-100'}`}
-        style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
-        {checking ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ShieldCheck className={`h-3.5 w-3.5 ${color(summary)}`} />}
-        <span className={`text-[11px] xl:hidden ${color(summary)}`}>权限：{summary}</span>
-        <span className="hidden text-[11px] xl:flex xl:flex-col xl:items-start">
-          {rows.map(row => <span key={row.name} className={color(row.label)}>{row.name}：{row.label}</span>)}
-        </span>
-      </button>
-    </PopoverTrigger>
-    <PopoverContent align="end" role="dialog" aria-label="本机系统权限详情" data-no-drag="true"
-      className={`max-w-[calc(100vw-24px)] text-xs ${isDark ? 'border-gray-700 bg-[#1e1e1e] text-gray-200' : 'border-gray-200 bg-white text-gray-800'}`}
-      style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
-      <h2 className="mb-3 font-medium">本机系统权限</h2>
-      <dl className="space-y-3">{rows.map(row => <div key={row.name}>
-        <div className="flex items-center justify-between"><dt>{row.name}</dt><dd className={color(row.label)}>{row.label}</dd></div>
-        <p className="mt-1 leading-relaxed opacity-70">{row.description}</p>
-      </div>)}</dl>
-      {readFailed && <p role="status" className="mt-3 text-amber-600">未能读取本机权限状态，请重新检查。</p>}
-      {snapshot && <p className="mt-3 opacity-60">快照更新时间：{new Date(snapshot.updated_at_ms).toLocaleTimeString('zh-CN')}</p>}
-      <p className="mt-3 leading-relaxed opacity-60">此处显示本机服务的能力状态；每次连接的应用授权仍需单独确认。</p>
-      <button type="button" aria-label="重新检查本机权限" disabled={checking} onClick={() => refreshRef.current?.()}
-        className="mt-3 rounded border border-current/20 px-3 py-1.5 disabled:opacity-50">{checking ? '正在检查…' : '重新检查'}</button>
+  async function openSettings(permission: SystemPermission) {
+    if (openingRef.current) return;
+    openingRef.current = true;
+    setOpening(permission);
+    setFailedPermission(null);
+    try {
+      const result = await openSystemPermissionSettings(permission);
+      if (result.ok) return;
+    } catch {
+      // Show the same local settings path for launch and IPC failures.
+    } finally {
+      openingRef.current = false;
+      setOpening(null);
+    }
+    setFailedPermission(permission);
+    setDetailsOpen(true);
+  }
+
+  function changeDetails(open: boolean) {
+    setDetailsOpen(open);
+    if (open) refreshRef.current?.();
+    else setFailedPermission(null);
+  }
+
+  return <Popover open={detailsOpen} onOpenChange={changeDetails}>
+    <div data-no-drag="true" className="flex shrink-0 items-center gap-0.5" style={{ WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
+      {shortcuts.length > 0 && <div className={shortcuts.length > 1
+        ? 'flex gap-0.5 @max-[640px]/titlebar:grid @max-[640px]/titlebar:gap-0 @max-[640px]/titlebar:[&_button]:h-[22px]'
+        : 'flex'}>
+        {shortcuts.map(row => {
+          const { Icon, pane } = permissionDetails[row.permission];
+          const action = row.label === '待授权' ? `授权${row.name}` : `${row.name}设置`;
+          return <button key={row.permission} type="button" title={`在系统设置的「${pane}」中允许 Rdesk Service`}
+            aria-label={`${action}，打开系统设置中的${pane}`} aria-busy={opening === row.permission}
+            disabled={opening !== null} onClick={() => void openSettings(row.permission)}
+            className={`flex h-7 items-center gap-1 whitespace-nowrap rounded-md px-1.5 text-xs font-medium hover:bg-black/5 disabled:opacity-60 dark:hover:bg-white/10 ${permissionColor(row.label)}`}>
+            <Icon aria-hidden="true" size={14} className="@max-[640px]/titlebar:hidden" /><span>{action}</span>
+          </button>;
+        })}
+      </div>}
+      <PopoverTrigger asChild>
+        <button type="button" aria-label={accessibleName} title="查看本机系统权限" data-no-drag="true"
+          className="flex h-7 min-w-6 items-center justify-center gap-1 rounded-md px-1 text-xs text-neutral-600 hover:bg-black/5 data-[state=open]:bg-black/5 dark:text-neutral-300 dark:hover:bg-white/10 dark:data-[state=open]:bg-white/10">
+          {!shortcuts.length && <><ShieldCheck aria-hidden="true" size={14} className={permissionColor(summary)} /><span>权限{summary}</span></>}
+          <ChevronDown aria-hidden="true" size={12} />
+        </button>
+      </PopoverTrigger>
+    </div>
+
+    <PopoverContent align="end" sideOffset={8} collisionPadding={10} aria-label="本机系统权限详情" data-no-drag="true"
+      className="w-72 max-w-[calc(100vw-20px)] overflow-y-auto rounded-xl border-black/10 bg-white/95 p-0 text-neutral-900 shadow-[0_12px_36px_-8px_rgb(0_0_0/30%),0_2px_8px_rgb(0_0_0/12%)] backdrop-blur-xl dark:border-white/15 dark:bg-neutral-800/95 dark:text-neutral-50 dark:shadow-[0_14px_38px_-6px_rgb(0_0_0/65%)]"
+      style={{ maxHeight: 'var(--radix-popover-content-available-height)', WebkitAppRegion: 'no-drag' } as React.CSSProperties}>
+      <div className="flex items-center justify-between px-3.5 pt-2.5">
+        <h2 className="text-sm font-semibold">本机系统权限</h2>
+        <button type="button" aria-label="关闭权限详情" onClick={() => changeDetails(false)}
+          className="grid size-6 place-items-center rounded-full text-neutral-500 hover:bg-black/5 focus-visible:outline-neutral-400 dark:text-neutral-400 dark:hover:bg-white/10">
+          <X aria-hidden="true" size={14} />
+        </button>
+      </div>
+      <ul className="mx-3.5 mt-2 divide-y divide-black/[.06] rounded-lg border border-black/[.06] bg-black/[.025] px-2.5 dark:divide-white/10 dark:border-white/10 dark:bg-white/[.035]">
+        {rows.map(row => {
+          const { Icon, title, pane } = permissionDetails[row.permission];
+          return <li key={row.permission} className="flex items-center gap-2.5 py-2">
+            <Icon aria-hidden="true" size={17} className="shrink-0 text-neutral-500 dark:text-neutral-300" />
+            <div className="min-w-0 flex-1">
+              <div className="text-[13px] font-medium">{title}</div>
+              <div className={`text-[11px] ${permissionColor(row.label)}`}>{row.label}</div>
+            </div>
+            {isMac && row.label !== '暂不支持' &&
+              <button type="button" aria-label={`打开${pane}设置`} disabled={opening !== null} onClick={() => void openSettings(row.permission)}
+                className="flex h-6 items-center gap-0.5 rounded-md px-1.5 text-xs text-neutral-700 hover:bg-black/5 focus-visible:outline-neutral-400 disabled:opacity-60 dark:text-neutral-200 dark:hover:bg-white/10">
+                {row.label === '待授权' ? '去授权' : '设置'}<ArrowUpRight aria-hidden="true" size={12} />
+              </button>}
+          </li>;
+        })}
+      </ul>
+      <p className="mx-3.5 mt-2 text-[11px] leading-relaxed text-neutral-600 dark:text-neutral-300">
+        {isMac && summary === '待授权' && '请在系统设置中允许 Rdesk Service（mrd-service）。'}远程连接仍遵循本机的授权策略。
+      </p>
+      {failedPermission && <p role="alert" className="mx-3.5 mt-2 text-xs leading-relaxed text-amber-800 dark:text-amber-300">
+        无法打开系统设置。请前往「系统设置」→「隐私与安全性」→「{permissionDetails[failedPermission].pane}」。
+      </p>}
+      {readFailed && <p role="status" className="mx-3.5 mt-2 text-xs text-amber-800 dark:text-amber-300">未能读取本机权限状态，请重新检查。</p>}
+      <div className="flex min-h-9 items-center justify-between gap-2 px-3.5 text-[11px] text-neutral-600 dark:text-neutral-300">
+        {snapshot && <span>更新于 {new Date(snapshot.updated_at_ms).toLocaleTimeString('zh-CN')}</span>}
+        <button type="button" aria-label="重新检查本机权限" disabled={checking} onClick={() => refreshRef.current?.()}
+          className="ml-auto flex items-center gap-1 rounded px-1 py-1 text-[11px] hover:bg-black/5 focus-visible:outline-neutral-400 disabled:opacity-65 dark:hover:bg-white/10">
+          <RefreshCw aria-hidden="true" size={12} className={checking ? 'motion-safe:animate-spin' : ''} />{checking ? '正在检查' : '重新检查'}
+        </button>
+      </div>
     </PopoverContent>
   </Popover>;
 }

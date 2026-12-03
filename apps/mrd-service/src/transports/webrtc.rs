@@ -17,7 +17,7 @@ use mrd_application::ports::{
 use mrd_pipeline_core::{EncodedAccessUnit, VideoCodec};
 use mrd_proto::SessionId;
 use mrd_signal_proto::WanRoutePolicyV3;
-use mrd_transport_webrtc::{
+use mrd_transport_api::webrtc::{
     CandidateKind, ControlLane, IceCandidate, IceServerConfig, IceTransportPolicy,
     PeerConnectionConfig, RestartRouteEvidence, SelectedCandidatePairStats, SessionDescription,
     WebRtcPeerConnection,
@@ -133,9 +133,18 @@ impl ServiceTurnRelayCredentials {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ServiceWebRtcTransportHost {
     sessions: RwLock<HashMap<SessionId, ServiceWebRtcSession>>,
+    backends: mrd_kernel::BackendSource,
+}
+
+impl fmt::Debug for ServiceWebRtcTransportHost {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ServiceWebRtcTransportHost")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -281,6 +290,13 @@ impl ServiceWebRtcTransportHost {
         Self::default()
     }
 
+    pub(crate) fn with_backends(backends: mrd_kernel::BackendSource) -> Self {
+        Self {
+            backends,
+            ..Self::default()
+        }
+    }
+
     pub async fn open_session(
         &self,
         session_id: SessionId,
@@ -316,7 +332,7 @@ impl ServiceWebRtcTransportHost {
                 .saturating_add(DATA_CHANNEL_WIRE_BUDGET_OVERHEAD),
         );
         let peer = Arc::new(
-            WebRtcPeerConnection::new(config)
+            WebRtcPeerConnection::new_with(&self.backends, config)
                 .await
                 .map_err(transport_error)?,
         );
@@ -896,7 +912,9 @@ fn replacement_urls_digest(
     Ok(urls_digest(&urls))
 }
 
-fn transport_error(error: mrd_transport_webrtc::TransportError) -> ServiceWebRtcTransportError {
+fn transport_error(
+    error: mrd_transport_api::webrtc::TransportError,
+) -> ServiceWebRtcTransportError {
     ServiceWebRtcTransportError::Transport(error.to_string())
 }
 
@@ -912,7 +930,7 @@ impl WebRtcTransportMux {
         session_id: SessionId,
         config: TransportMuxConfig,
     ) -> Result<(Self, Self)> {
-        use mrd_transport_webrtc::PeerConnectionRole;
+        use mrd_transport_api::webrtc::PeerConnectionRole;
 
         let offerer = Arc::new(
             WebRtcPeerConnection::new(PeerConnectionConfig {
@@ -1118,13 +1136,13 @@ async fn refresh_webrtc_route(core: &SessionMuxCore, peer: &WebRtcPeerConnection
     let Some(stats) = peer.selected_candidate_pair_stats().await else {
         return;
     };
-    if stats.local_candidate_kind == mrd_transport_webrtc::CandidateKind::Unknown
-        || stats.remote_candidate_kind == mrd_transport_webrtc::CandidateKind::Unknown
+    if stats.local_candidate_kind == mrd_transport_api::webrtc::CandidateKind::Unknown
+        || stats.remote_candidate_kind == mrd_transport_api::webrtc::CandidateKind::Unknown
     {
         return;
     }
-    let kind = if stats.local_candidate_kind == mrd_transport_webrtc::CandidateKind::Relay
-        || stats.remote_candidate_kind == mrd_transport_webrtc::CandidateKind::Relay
+    let kind = if stats.local_candidate_kind == mrd_transport_api::webrtc::CandidateKind::Relay
+        || stats.remote_candidate_kind == mrd_transport_api::webrtc::CandidateKind::Relay
     {
         TransportRouteKind::WebRtcRelay
     } else {
@@ -1208,13 +1226,13 @@ async fn send_data_envelope(
     peer: &WebRtcPeerConnection,
     lane: ControlLane,
     envelope: &TransportEnvelope,
-) -> Result<usize, mrd_transport_webrtc::TransportError> {
+) -> Result<usize, mrd_transport_api::webrtc::TransportError> {
     let payload = quic::encode_envelope(envelope)
-        .map_err(|error| mrd_transport_webrtc::TransportError::Message(error.to_string()))?;
+        .map_err(|error| mrd_transport_api::webrtc::TransportError::Message(error.to_string()))?;
     let fragments = fragment_data_envelope(envelope.sequence, &payload)
-        .map_err(mrd_transport_webrtc::TransportError::Message)?;
+        .map_err(mrd_transport_api::webrtc::TransportError::Message)?;
     if lane == ControlLane::Realtime && fragments.len() != 1 {
-        return Err(mrd_transport_webrtc::TransportError::Message(
+        return Err(mrd_transport_api::webrtc::TransportError::Message(
             "realtime WebRTC envelope exceeds one data-channel message".into(),
         ));
     }
@@ -1530,7 +1548,7 @@ impl TransportMuxPort for WebRtcTransportMux {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mrd_transport_webrtc::PeerConnectionRole;
+    use mrd_transport_api::webrtc::PeerConnectionRole;
 
     fn credentials() -> ServiceTurnRelayCredentials {
         ServiceTurnRelayCredentials {

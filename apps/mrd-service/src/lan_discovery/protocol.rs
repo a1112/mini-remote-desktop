@@ -6,7 +6,7 @@ use mrd_ipc::{
     DisplayModeChange, MediaProfile, MediaProfileNegotiation, RemoteAccessMode,
     RemoteDevicePowerAction, RemoteFailure, RemotePermissionScope, RemoteReasonCode,
 };
-use mrd_transport_quic_quinn::certificate_fingerprint_sha256;
+use mrd_transport_api::quic::certificate_fingerprint_sha256;
 use ring::digest;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{fmt, net::SocketAddr};

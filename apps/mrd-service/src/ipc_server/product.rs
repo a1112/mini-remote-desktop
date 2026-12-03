@@ -117,6 +117,7 @@ fn product_request_is_allowed(request: &IpcRequest) -> bool {
             | IpcRequest::GetShellStatus
             | IpcRequest::UiAttached { .. }
             | IpcRequest::UiDetached { .. }
+            | IpcRequest::GetKernelProtocol
             | IpcRequest::ListDevices
             | IpcRequest::GetDevicePreferences
             | IpcRequest::UpdateDevicePreference { .. }
@@ -149,6 +150,7 @@ fn product_request_is_allowed(request: &IpcRequest) -> bool {
             | IpcRequest::ListRemoteDisplayModes { .. }
             | IpcRequest::SetRemoteDisplayMode { .. }
             | IpcRequest::RestoreRemoteDisplayMode { .. }
+            | IpcRequest::WatchDisplayView { .. }
             | IpcRequest::AttachRenderSurface { .. }
             | IpcRequest::DetachRenderSurface { .. }
             | IpcRequest::StartSender { .. }
@@ -191,6 +193,7 @@ fn authorized_media_session(
         | IpcRequest::ConfigureMediaAdaptation { session_id, .. }
         | IpcRequest::ListRemoteCaptureSources { session_id, .. }
         | IpcRequest::ListRemoteDisplayModes { session_id }
+        | IpcRequest::WatchDisplayView { session_id, .. }
         | IpcRequest::AttachRenderSurface { session_id, .. }
         | IpcRequest::DetachRenderSurface { session_id, .. }
         | IpcRequest::StartSender { session_id }

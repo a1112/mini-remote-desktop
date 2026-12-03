@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["compressed-input"]
+compressed-input = ["dep:mrd-codec-videotoolbox"]
+
 [dependencies]
 bytes = { workspace = true }
 mrd-render = { path = "../mrd-render" }
@@ -12,7 +16,7 @@ mrd-render = { path = "../mrd-render" }
 core-graphics-types = "0.2"
 dispatch2 = "0.3"
 metal = "0.33"
-mrd-codec-videotoolbox = { path = "../mrd-codec-videotoolbox" }
+mrd-codec-videotoolbox = { path = "../mrd-codec-videotoolbox", optional = true }
 objc = "0.2"
 
 [dev-dependencies]

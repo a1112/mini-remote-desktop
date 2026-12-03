@@ -1,0 +1,30 @@
+[Unit]
+Description=Mini Remote Desktop machine service
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=4
+
+[Service]
+Type=simple
+User=mrd-service
+Group=mrd-service
+ExecStart=/usr/lib/mrd/mrd-service
+LoadCredentialEncrypted=mrd-store-key:/etc/credstore.encrypted/mrd-store-key
+StateDirectory=mrd-service
+StateDirectoryMode=0700
+RuntimeDirectory=mrd-service
+RuntimeDirectoryMode=0700
+Environment=MRD_SERVICE_IPC_ENDPOINT=/run/mrd-service/service.sock
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

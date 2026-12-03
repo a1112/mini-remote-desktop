@@ -109,7 +109,7 @@ impl Default for WindowsDxgiOpenH264CaptureAdapter {
 #[cfg(windows)]
 impl CaptureAdapter for WindowsDxgiOpenH264CaptureAdapter {
     fn is_available(&self) -> bool {
-        true
+        mrd_capture_api::capture_api(&mrd_kernel::BackendSource::Installed).is_ok()
     }
 
     fn start(&mut self, resource: &MediaResource, session_id: &SessionId) -> bool {
@@ -159,14 +159,16 @@ impl CaptureAdapter for WindowsDxgiOpenH264CaptureAdapter {
         let join = std::thread::Builder::new()
             .name("mrd-agent-dxgi-capture".to_owned())
             .spawn(move || {
-                use mrd_capture_dxgi::DxgiDesktopCapture;
-                use mrd_encode_openh264::OpenH264Encoder;
-                use mrd_pipeline_core::{FrameCapture, VideoEncoder};
+                use mrd_kernel::{BackendEncoder, BackendSource};
+                use mrd_pipeline_core::VideoEncoder;
 
-                let Ok(mut capture) = DxgiDesktopCapture::new_for_index(display_id) else {
+                let Ok(api) = mrd_capture_api::capture_api(&BackendSource::Installed) else {
                     return;
                 };
-                let Ok(mut encoder) = OpenH264Encoder::new_with_bitrate(
+                let Ok(mut capture) = (api.open_desktop)(display_id) else {
+                    return;
+                };
+                let Ok(mut encoder) = BackendEncoder::new_with_bitrate(
                     profile.width as usize,
                     profile.height as usize,
                     profile.fps,
@@ -416,7 +418,7 @@ mod tests {
             bitrate_bps: 600_000,
         };
         assert!(adapter.start_with_profile(registry.get(&id).unwrap(), &session, Some(profile)));
-        let mut decoder = mrd_decode::H264SoftwareDecoder::new().unwrap();
+        let mut decoder = mrd_kernel::BackendDecoder::new().unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let decoded = loop {
             if let Some(unit) = adapter.pop_encoded(&id) {

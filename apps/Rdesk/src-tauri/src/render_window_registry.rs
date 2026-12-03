@@ -42,9 +42,19 @@ pub struct RenderWindowContext {
     pub session_window_count: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct RemovedRenderWindow {
+    pub session_id: SessionId,
+    pub surface_id: String,
+    pub detach_service_surface: bool,
+    pub remaining_windows: usize,
+    pub service_watches_view: bool,
+}
+
 #[derive(Default)]
 pub struct RenderWindowRegistry {
     next_ids: HashMap<SessionId, u32>,
+    leases: HashMap<String, mrd_ipc::client::IpcClient>,
     windows_by_session: HashMap<SessionId, Vec<RenderWindowEntry>>,
     native_surface_service_bindings: HashMap<String, NativeSurfaceServiceBinding>,
 }
@@ -79,7 +89,7 @@ impl RenderWindowRegistry {
     ) -> Result<PendingRenderWindow, String> {
         let next_id = self.next_ids.entry(session_id.clone()).or_insert(1);
         let label = format!("render-{}-{}", session_id.0, *next_id);
-        let surface_id = surface_id.unwrap_or_else(|| format!("surface-{}", *next_id));
+        let surface_id = surface_id.unwrap_or_else(|| format!("surface-{}", uuid::Uuid::new_v4()));
         *next_id += 1;
 
         let url = remote_display_url_with_query(&session_id.0, &surface_id, &query_params)?;
@@ -118,7 +128,7 @@ impl RenderWindowRegistry {
     ) -> Result<String, String> {
         let next_id = self.next_ids.entry(session_id.clone()).or_insert(1);
         let label = format!("render-{}-{}", session_id.0, *next_id);
-        let surface_id = surface_id.unwrap_or_else(|| format!("surface-{}", *next_id));
+        let surface_id = surface_id.unwrap_or_else(|| format!("surface-{}", uuid::Uuid::new_v4()));
         *next_id += 1;
 
         let url = remote_display_url(&session_id.0, &surface_id)?;
@@ -155,10 +165,12 @@ impl RenderWindowRegistry {
             .windows_by_session
             .entry(session_id.clone())
             .or_default();
-        entries.retain(|entry| app.get_webview_window(&entry.label).is_some());
-        let count = entries.len();
-        entries
+        let live: Vec<_> = entries
             .iter()
+            .filter(|entry| app.get_webview_window(&entry.label).is_some())
+            .collect();
+        let count = live.len();
+        live.into_iter()
             .map(|entry| RenderWindowContext {
                 label: entry.label.clone(),
                 session_id: session_id.0.clone(),
@@ -182,28 +194,48 @@ impl RenderWindowRegistry {
             let _ = window.close();
         }
 
-        self.remove_window_entry(label);
-
         Ok(())
     }
 
-    pub fn remove_window_entry(&mut self, label: &str) -> Option<(SessionId, usize)> {
-        let mut removed = None;
-
-        for (session_id, entries) in self.windows_by_session.iter_mut() {
-            let before = entries.len();
-            entries.retain(|candidate| candidate.label != label);
-            if entries.len() != before {
-                removed = Some((session_id.clone(), entries.len()));
-            }
+    pub fn hold_view_lease(&mut self, label: String, client: mrd_ipc::client::IpcClient) {
+        if self
+            .windows_by_session
+            .values()
+            .flatten()
+            .any(|entry| entry.label == label)
+        {
+            self.leases.insert(label, client);
         }
+    }
 
-        self.windows_by_session
-            .retain(|_session_id, entries| !entries.is_empty());
-        if removed.is_some() {
-            self.native_surface_service_bindings.remove(label);
+    pub fn remove_window_entry(&mut self, label: &str) -> Option<RemovedRenderWindow> {
+        let (session, entries, index) =
+            self.windows_by_session
+                .iter_mut()
+                .find_map(|(session, entries)| {
+                    let index = entries.iter().position(|entry| entry.label == label)?;
+                    Some((session, entries, index))
+                })?;
+        let session_id = session.clone();
+        let entry = entries.remove(index);
+        let remaining_windows = entries.len();
+        let was_bound = self.native_surface_service_bindings.remove(label).is_some();
+        let still_bound = entries.iter().any(|other| {
+            other.surface_id == entry.surface_id
+                && self
+                    .native_surface_service_bindings
+                    .contains_key(&other.label)
+        });
+        if remaining_windows == 0 {
+            self.windows_by_session.remove(&session_id);
         }
-        removed
+        Some(RemovedRenderWindow {
+            session_id,
+            surface_id: entry.surface_id,
+            detach_service_surface: was_bound && !still_bound,
+            service_watches_view: self.leases.remove(label).is_some(),
+            remaining_windows,
+        })
     }
 
     #[allow(dead_code)]
@@ -214,8 +246,10 @@ impl RenderWindowRegistry {
         renderer_attached: bool,
     ) {
         for entries in self.windows_by_session.values_mut() {
-            entries.retain(|entry| app.get_webview_window(&entry.label).is_some());
-            if let Some(entry) = entries.iter_mut().find(|entry| entry.label == label) {
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| entry.label == label && app.get_webview_window(label).is_some())
+            {
                 entry.renderer_attached = renderer_attached;
                 return;
             }
@@ -228,8 +262,10 @@ impl RenderWindowRegistry {
         label: &str,
     ) -> Option<RenderWindowContext> {
         for (session_id, entries) in self.windows_by_session.iter_mut() {
-            entries.retain(|entry| app.get_webview_window(&entry.label).is_some());
-            if let Some(entry) = entries.iter().find(|entry| entry.label == label) {
+            if let Some(entry) = entries
+                .iter()
+                .find(|entry| entry.label == label && app.get_webview_window(label).is_some())
+            {
                 return Some(RenderWindowContext {
                     label: label.to_string(),
                     session_id: session_id.0.clone(),
@@ -238,7 +274,10 @@ impl RenderWindowRegistry {
                     renderer_attached: entry.renderer_attached,
                     render_mode: entry.render_mode.clone(),
                     native_surface_attached: entry.native_surface_attached,
-                    session_window_count: entries.len(),
+                    session_window_count: entries
+                        .iter()
+                        .filter(|item| app.get_webview_window(&item.label).is_some())
+                        .count(),
                 });
             }
         }
@@ -254,8 +293,10 @@ impl RenderWindowRegistry {
         surface_id: String,
     ) -> Result<(SessionId, Option<String>), String> {
         for (session_id, entries) in self.windows_by_session.iter_mut() {
-            entries.retain(|entry| app.get_webview_window(&entry.label).is_some());
-            if let Some(entry) = entries.iter_mut().find(|entry| entry.label == label) {
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| entry.label == label && app.get_webview_window(label).is_some())
+            {
                 let previous_surface_id =
                     (entry.surface_id != surface_id).then(|| entry.surface_id.clone());
                 entry.surface_id = surface_id;
@@ -274,9 +315,14 @@ impl RenderWindowRegistry {
         native_surface_attached: bool,
     ) -> Result<RenderWindowContext, String> {
         for (session_id, entries) in self.windows_by_session.iter_mut() {
-            entries.retain(|entry| app.get_webview_window(&entry.label).is_some());
-            let count = entries.len();
-            if let Some(entry) = entries.iter_mut().find(|entry| entry.label == label) {
+            let count = entries
+                .iter()
+                .filter(|item| app.get_webview_window(&item.label).is_some())
+                .count();
+            if let Some(entry) = entries
+                .iter_mut()
+                .find(|entry| entry.label == label && app.get_webview_window(label).is_some())
+            {
                 entry.render_mode = render_mode;
                 entry.native_surface_attached = native_surface_attached;
                 entry.renderer_attached = native_surface_attached;
@@ -352,10 +398,11 @@ impl RenderWindowRegistry {
             .windows_by_session
             .entry(session_id.clone())
             .or_default();
-        entries.retain(|entry| app.get_webview_window(&entry.label).is_some());
         entries
             .iter()
-            .filter(|entry| entry.surface_id == surface_id)
+            .filter(|entry| {
+                entry.surface_id == surface_id && app.get_webview_window(&entry.label).is_some()
+            })
             .count()
     }
 }
@@ -438,7 +485,8 @@ fn url_query_escape(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        NativeSurfaceServiceAction, RenderWindowContext, RenderWindowEntry, RenderWindowRegistry,
+        NativeSurfaceServiceAction, RemovedRenderWindow, RenderWindowContext, RenderWindowEntry,
+        RenderWindowRegistry,
     };
     use mrd_proto::SessionId;
 
@@ -655,11 +703,27 @@ mod tests {
             ],
         );
 
-        let removed = registry.remove_window_entry("render-session-a-1");
-        assert_eq!(removed, Some((session.clone(), 1)));
+        registry.record_native_surface_service_binding(
+            "render-session-a-1",
+            true,
+            "d3d11",
+            Some("1"),
+        );
+        let removed = registry.remove_window_entry("render-session-a-1").unwrap();
+        assert_eq!(removed.session_id, session);
+        assert_eq!(removed.remaining_windows, 1);
+        assert_eq!(removed.surface_id, "surface-1");
+        assert!(removed.detach_service_surface);
+        assert!(registry.remove_window_entry("render-session-a-1").is_none());
         assert_eq!(
             registry.remove_window_entry("render-session-a-2"),
-            Some((session, 0))
+            Some(RemovedRenderWindow {
+                session_id: session,
+                surface_id: "surface-2".to_owned(),
+                remaining_windows: 0,
+                detach_service_surface: false,
+                service_watches_view: false,
+            })
         );
         assert!(registry.windows_by_session.is_empty());
     }

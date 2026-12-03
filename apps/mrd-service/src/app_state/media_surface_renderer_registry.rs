@@ -2,6 +2,11 @@ use super::{create_platform_surface_renderer, surface_backend_matches_platform};
 use mrd_ipc::AttachedRenderSurface;
 use mrd_proto::SessionId;
 use mrd_render::{BoxedRenderer, RenderFrame, RenderTarget};
+
+struct SurfaceRenderer {
+    renderer: SharedSurfaceRenderer,
+    binding: Option<AttachedRenderSurface>,
+}
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
@@ -11,7 +16,7 @@ pub(crate) type SharedSurfaceRenderer = Arc<StdMutex<BoxedRenderer>>;
 /// Native renderer instances owned by mrd-service for receiver sessions.
 #[derive(Default)]
 pub struct MediaSurfaceRendererRegistry {
-    renderers: HashMap<(SessionId, String), SharedSurfaceRenderer>,
+    renderers: HashMap<(SessionId, String), SurfaceRenderer>,
 }
 
 impl MediaSurfaceRendererRegistry {
@@ -37,7 +42,12 @@ impl MediaSurfaceRendererRegistry {
             return Ok(());
         }
         let key = (session_id.clone(), surface.surface_id.clone());
-        if self.renderers.contains_key(&key) {
+        if self
+            .renderers
+            .get(&key)
+            .and_then(|entry| entry.binding.as_ref())
+            == Some(surface)
+        {
             tracing::info!(
                 session_id = %session_id.0,
                 surface_id = %surface.surface_id,
@@ -46,20 +56,27 @@ impl MediaSurfaceRendererRegistry {
             );
             return Ok(());
         }
-        let window_handle = surface.window_handle.ok_or_else(|| {
-            format!(
-                "render surface {} is missing native handle",
-                surface.surface_id
-            )
-        })?;
         let mut renderer = create_platform_surface_renderer(surface)?;
-        renderer
-            .attach_target(RenderTarget::WindowHandle(window_handle as isize))
-            .map_err(|error| {
-                format!("attach {} renderer target failed: {error}", surface.backend)
+        if surface.backend != "macos_frames" {
+            let window_handle = surface.window_handle.ok_or_else(|| {
+                format!(
+                    "render surface {} is missing native handle",
+                    surface.surface_id
+                )
             })?;
-        self.renderers
-            .insert(key, Arc::new(StdMutex::new(renderer)));
+            renderer
+                .attach_target(RenderTarget::WindowHandle(window_handle as isize))
+                .map_err(|error| {
+                    format!("attach {} renderer target failed: {error}", surface.backend)
+                })?;
+        }
+        self.renderers.insert(
+            key,
+            SurfaceRenderer {
+                renderer: Arc::new(StdMutex::new(renderer)),
+                binding: Some(surface.clone()),
+            },
+        );
         tracing::info!(
             session_id = %session_id.0,
             surface_id = %surface.surface_id,
@@ -100,7 +117,7 @@ impl MediaSurfaceRendererRegistry {
         self.renderers
             .iter()
             .filter(|((renderer_session_id, _), _)| renderer_session_id == session_id)
-            .map(|(_, renderer)| renderer.clone())
+            .map(|(_, entry)| entry.renderer.clone())
             .collect()
     }
 
@@ -123,6 +140,22 @@ impl MediaSurfaceRendererRegistry {
         Ok(rendered)
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn accepts_compressed(&self, session: &SessionId) -> bool {
+        let mut surfaces = self
+            .renderers
+            .iter()
+            .filter(|((id, _), _)| id == session)
+            .peekable();
+        surfaces.peek().is_some()
+            && surfaces.all(|(_, surface)| {
+                surface
+                    .binding
+                    .as_ref()
+                    .is_none_or(|binding| binding.backend != "macos_frames")
+            })
+    }
+
     pub fn session_surface_count(&self, session_id: &SessionId) -> usize {
         self.renderers
             .keys()
@@ -137,9 +170,23 @@ impl MediaSurfaceRendererRegistry {
         surface_id: impl Into<String>,
         renderer: BoxedRenderer,
     ) {
+        self.insert_test_surface(session_id, surface_id.into(), renderer, None);
+    }
+
+    #[cfg(test)]
+    pub fn insert_test_surface(
+        &mut self,
+        session_id: &SessionId,
+        surface_id: String,
+        renderer: BoxedRenderer,
+        binding: Option<AttachedRenderSurface>,
+    ) {
         self.renderers.insert(
-            (session_id.clone(), surface_id.into()),
-            Arc::new(StdMutex::new(renderer)),
+            (session_id.clone(), surface_id),
+            SurfaceRenderer {
+                renderer: Arc::new(StdMutex::new(renderer)),
+                binding,
+            },
         );
     }
 }

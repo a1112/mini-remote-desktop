@@ -1,0 +1,26 @@
+[package]
+name = "mrd-backend-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+mrd-capture-api = { path = "../mrd-capture-api" }
+mrd-ipc = { path = "../mrd-ipc" }
+mrd-pipeline-core = { path = "../mrd-pipeline-core" }
+mrd-plugin-api = { path = "../mrd-plugin-api" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mrd-capture-macos = { path = "../mrd-capture-macos" }
+
+[target.'cfg(windows)'.dependencies]
+mrd-capture-dxgi = { path = "../mrd-capture-dxgi" }
+mrd-capture-winrt = { path = "../mrd-capture-winrt" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+mrd-capture-pipewire = { path = "../mrd-capture-pipewire", features = ["portal"] }
+tokio.workspace = true

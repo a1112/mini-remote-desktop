@@ -1,0 +1,8 @@
+[package]
+name = "mrd-plugin-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+sha2 = "0.10"

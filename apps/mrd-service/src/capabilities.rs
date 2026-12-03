@@ -17,20 +17,32 @@ enum CapabilityProbeMode {
 }
 
 pub fn local_capability_snapshot() -> CapabilitySnapshot {
-    local_capability_snapshot_with_mode(CapabilityProbeMode::Runtime)
+    local_capability_snapshot_for(&mrd_kernel::BackendSource::Installed)
+}
+
+pub(crate) fn local_capability_snapshot_for(
+    backends: &mrd_kernel::BackendSource,
+) -> CapabilitySnapshot {
+    local_capability_snapshot_with_mode(CapabilityProbeMode::Runtime, backends)
 }
 
 pub fn local_capability_snapshot_static() -> CapabilitySnapshot {
-    local_capability_snapshot_with_mode(CapabilityProbeMode::Static)
+    local_capability_snapshot_with_mode(
+        CapabilityProbeMode::Static,
+        &mrd_kernel::BackendSource::Installed,
+    )
 }
 
-fn local_capability_snapshot_with_mode(probe_mode: CapabilityProbeMode) -> CapabilitySnapshot {
+fn local_capability_snapshot_with_mode(
+    probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
+) -> CapabilitySnapshot {
     let platform = current_platform();
     CapabilitySnapshot {
         schema_version: SCHEMA_VERSION,
         platform: platform.clone(),
         service_version: env!("CARGO_PKG_VERSION").to_string(),
-        capabilities: local_capabilities(platform, probe_mode),
+        capabilities: local_capabilities_for(platform, probe_mode, backends),
         constraints: default_constraints(),
         profiles: default_profiles(),
         updated_at_ms: now_ms(),
@@ -94,6 +106,9 @@ pub fn apply_control_input_capability_status(
             .iter_mut()
             .find(|item| item.id == "control.keyboard_mouse")
         {
+            if !input_injector_available && item.status == CapabilityStatus::DriverMissing {
+                return;
+            }
             item.status = if input_injector_available {
                 CapabilityStatus::Available
             } else {
@@ -119,6 +134,9 @@ pub fn apply_control_input_capability_status(
         .iter_mut()
         .find(|item| item.id == "control.keyboard_mouse")
     {
+        if item.status == CapabilityStatus::DriverMissing {
+            return;
+        }
         if cfg!(target_os = "macos") && item.platform == CapabilityPlatform::Macos {
             item.status = CapabilityStatus::PermissionMissing;
             item.reason = Some("Enable Accessibility for Rdesk Service in System Settings, then restart the service.".to_string());
@@ -372,22 +390,31 @@ fn capability_domain_from_id(id: &str) -> CapabilityDomain {
     }
 }
 
+#[cfg(test)]
 fn local_capabilities(
     platform: CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
 ) -> Vec<CapabilityItem> {
+    local_capabilities_for(platform, probe_mode, &mrd_kernel::BackendSource::Installed)
+}
+
+fn local_capabilities_for(
+    platform: CapabilityPlatform,
+    probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
+) -> Vec<CapabilityItem> {
     let mut items = Vec::new();
 
-    add_capture_capabilities(&mut items, &platform, probe_mode);
+    add_capture_capabilities(&mut items, &platform, probe_mode, backends);
     add_capture_source_capabilities(&mut items, &platform);
-    add_encode_capabilities(&mut items, &platform, probe_mode);
-    add_decode_capabilities(&mut items, &platform, probe_mode);
+    add_encode_capabilities(&mut items, &platform, probe_mode, backends);
+    add_decode_capabilities(&mut items, &platform, probe_mode, backends);
     add_render_capabilities(&mut items, &platform, probe_mode);
     add_memory_capabilities(&mut items, &platform, probe_mode);
     add_transport_capabilities(&mut items, &platform);
-    add_control_capabilities(&mut items, &platform, probe_mode);
-    add_audio_capabilities(&mut items, &platform);
-    add_service_capabilities(&mut items, &platform, probe_mode);
+    add_control_capabilities(&mut items, &platform, probe_mode, backends);
+    add_audio_capabilities(&mut items, &platform, probe_mode, backends);
+    add_service_capabilities(&mut items, &platform, probe_mode, backends);
     add_security_capabilities(&mut items, &platform);
 
     items
@@ -397,44 +424,61 @@ fn add_capture_capabilities(
     items: &mut Vec<CapabilityItem>,
     platform: &CapabilityPlatform,
     _probe_mode: CapabilityProbeMode,
+    _backends: &mrd_kernel::BackendSource,
 ) {
     match platform {
         CapabilityPlatform::Windows => {
-            push_available(
-                items,
-                platform,
-                CapabilityDomain::Capture,
-                "capture.dxgi",
-                "DXGI",
+            let mut status = (
+                CapabilityStatus::Supported,
+                Some("Windows capture requires the signed capture backend."),
             );
-            push_available(
-                items,
-                platform,
-                CapabilityDomain::Capture,
-                "capture.winrt",
-                "WinRT/WGC",
-            );
+            if cfg!(windows) && matches!(_probe_mode, CapabilityProbeMode::Runtime) {
+                status = if mrd_capture_api::capture_api(_backends).is_ok() {
+                    (CapabilityStatus::Available, None)
+                } else {
+                    (
+                        CapabilityStatus::DriverMissing,
+                        Some("The signed capture backend is unavailable."),
+                    )
+                };
+            }
+            for (id, name) in [("capture.dxgi", "DXGI"), ("capture.winrt", "WinRT/WGC")] {
+                push_item(
+                    items,
+                    platform,
+                    CapabilityDomain::Capture,
+                    id,
+                    name,
+                    status.0.clone(),
+                    status.1,
+                );
+            }
         }
         CapabilityPlatform::Macos => {
             #[cfg(target_os = "macos")]
             if matches!(_probe_mode, CapabilityProbeMode::Runtime) {
-                let granted = mrd_capture_macos::screen_capture_access_is_granted();
+                let (status, detail) = match mrd_capture_api::capture_api(_backends) {
+                    Ok(api) if (api.permission_granted)() => (
+                        CapabilityStatus::Available,
+                        "Screen Recording permission check passed for the running service.",
+                    ),
+                    Ok(_) => (
+                        CapabilityStatus::PermissionMissing,
+                        "Screen Recording permission is required for mrd-service.",
+                    ),
+                    Err(_) => (
+                        CapabilityStatus::DriverMissing,
+                        "The signed capture backend is unavailable.",
+                    ),
+                };
                 push_item(
                     items,
                     platform,
                     CapabilityDomain::Capture,
                     "capture.macos",
                     "ScreenCaptureKit",
-                    if granted {
-                        CapabilityStatus::Available
-                    } else {
-                        CapabilityStatus::PermissionMissing
-                    },
-                    Some(if granted {
-                        "Screen Recording permission check passed for the running service."
-                    } else {
-                        "Screen Recording permission is required for mrd-service."
-                    }),
+                    status,
+                    Some(detail),
                 );
                 return;
             }
@@ -449,28 +493,39 @@ fn add_capture_capabilities(
         }
         CapabilityPlatform::Linux => {
             #[cfg(target_os = "linux")]
-            let status = if mrd_capture_pipewire::PipewireScreenCapture::is_wayland_available() {
-                if mrd_capture_pipewire::PipewireScreenCapture::is_pipewire_available() {
-                    (
-                        CapabilityStatus::Supported,
-                        "Wayland capture requires portal session approval before it is usable.",
-                    )
-                } else {
-                    (
-                        CapabilityStatus::DriverMissing,
-                        "Wayland capture requires PipeWire and xdg-desktop-portal runtime support.",
-                    )
-                }
-            } else if mrd_capture_pipewire::PipewireScreenCapture::is_x11_available() {
+            let status = if matches!(_probe_mode, CapabilityProbeMode::Static) {
                 (
-                    CapabilityStatus::Available,
-                    "X11 capture backend is available for the current desktop session.",
+                    CapabilityStatus::Supported,
+                    "Linux screen capture requires the signed capture backend.",
                 )
             } else {
-                (
-                    CapabilityStatus::Unsupported,
-                    "No DISPLAY or WAYLAND_DISPLAY session was detected.",
-                )
+                match mrd_capture_api::capture_api(_backends) {
+                    Ok(api) => {
+                        let availability = (api.linux_availability)();
+                        match (availability.wayland, availability.pipewire, availability.x11) {
+                            (true, true, _) => (
+                                CapabilityStatus::Supported,
+                                "Wayland capture requires portal session approval before it is usable.",
+                            ),
+                            (true, false, _) => (
+                                CapabilityStatus::DriverMissing,
+                                "Wayland capture requires PipeWire and xdg-desktop-portal runtime support.",
+                            ),
+                            (false, _, true) => (
+                                CapabilityStatus::Available,
+                                "X11 capture backend is available for the current desktop session.",
+                            ),
+                            _ => (
+                                CapabilityStatus::Unsupported,
+                                "No DISPLAY or WAYLAND_DISPLAY session was detected.",
+                            ),
+                        }
+                    }
+                    Err(_) => (
+                        CapabilityStatus::DriverMissing,
+                        "The signed capture backend is unavailable.",
+                    ),
+                }
             };
 
             #[cfg(not(target_os = "linux"))]
@@ -540,14 +595,29 @@ fn add_encode_capabilities(
     items: &mut Vec<CapabilityItem>,
     platform: &CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
 ) {
-    push_degraded(
+    let (status, reason) = match probe_mode {
+        CapabilityProbeMode::Static => (
+            CapabilityStatus::Supported,
+            "Requires the OpenH264 backend package".to_owned(),
+        ),
+        CapabilityProbeMode::Runtime => match backends.encoder(64, 64, 30, 0).map(drop) {
+            Ok(()) => (
+                CapabilityStatus::Degraded,
+                "Verified software H.264 backend".to_owned(),
+            ),
+            Err(error) => (CapabilityStatus::DriverMissing, error.to_string()),
+        },
+    };
+    push_item(
         items,
         platform,
         CapabilityDomain::Encode,
         "encode.openh264",
         "OpenH264",
-        "Software encoder fallback; usable but below hardware path parity.",
+        status,
+        Some(&reason),
     );
     let (vvc_encode_status, vvc_encode_reason) = software_vvc_encode_status(probe_mode);
     push_item(
@@ -561,7 +631,7 @@ fn add_encode_capabilities(
     );
 
     let (h264_status, h264_reason) = match probe_mode {
-        CapabilityProbeMode::Runtime => probe_nvenc_h264_status(platform),
+        CapabilityProbeMode::Runtime => probe_nvenc_h264_status(platform, backends),
         CapabilityProbeMode::Static => static_nvenc_status(platform, "NVENC H.264"),
     };
     push_item(
@@ -575,7 +645,7 @@ fn add_encode_capabilities(
     );
 
     let (hevc_status, hevc_reason) = match probe_mode {
-        CapabilityProbeMode::Runtime => probe_nvenc_hevc_status(platform),
+        CapabilityProbeMode::Runtime => probe_nvenc_hevc_status(platform, backends),
         CapabilityProbeMode::Static => static_nvenc_status(platform, "NVENC HEVC"),
     };
     push_item(
@@ -589,7 +659,7 @@ fn add_encode_capabilities(
     );
 
     let (hevc_main10_status, hevc_main10_reason) = match probe_mode {
-        CapabilityProbeMode::Runtime => probe_nvenc_hevc_main10_status(platform),
+        CapabilityProbeMode::Runtime => probe_nvenc_hevc_main10_status(platform, backends),
         CapabilityProbeMode::Static => static_nvenc_status(platform, "NVENC HEVC Main10"),
     };
     push_item(
@@ -602,7 +672,7 @@ fn add_encode_capabilities(
         Some(hevc_main10_reason.as_str()),
     );
 
-    let (av1_status, av1_reason) = nvenc_av1_status(platform, probe_mode);
+    let (av1_status, av1_reason) = nvenc_av1_status(platform, probe_mode, backends);
     push_item(
         items,
         platform,
@@ -615,7 +685,7 @@ fn add_encode_capabilities(
 
     if matches!(platform, CapabilityPlatform::Macos) {
         let (h264_status, h264_reason) =
-            macos_videotoolbox_h264_encode_status(platform, probe_mode);
+            macos_videotoolbox_h264_encode_status(platform, probe_mode, backends);
         push_item(
             items,
             platform,
@@ -626,7 +696,7 @@ fn add_encode_capabilities(
             Some(h264_reason.as_str()),
         );
         let (hevc_status, hevc_reason) =
-            macos_videotoolbox_hevc_encode_status(platform, probe_mode);
+            macos_videotoolbox_hevc_encode_status(platform, probe_mode, backends);
         push_item(
             items,
             platform,
@@ -643,16 +713,31 @@ fn add_decode_capabilities(
     items: &mut Vec<CapabilityItem>,
     platform: &CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
 ) {
-    push_degraded(
+    let (status, reason) = match probe_mode {
+        CapabilityProbeMode::Static => (
+            CapabilityStatus::Supported,
+            "Requires the OpenH264 backend package".to_owned(),
+        ),
+        CapabilityProbeMode::Runtime => match backends.decoder().map(drop) {
+            Ok(()) => (
+                CapabilityStatus::Degraded,
+                "Verified software H.264 backend".to_owned(),
+            ),
+            Err(error) => (CapabilityStatus::DriverMissing, error.to_string()),
+        },
+    };
+    push_item(
         items,
         platform,
         CapabilityDomain::Decode,
         "decode.software",
         "Software H.264 decode",
-        "Software decoder fallback; usable but below hardware path parity.",
+        status,
+        Some(&reason),
     );
-    let (vvc_decode_status, vvc_decode_reason) = software_vvc_decode_status(probe_mode);
+    let (vvc_decode_status, vvc_decode_reason) = software_vvc_decode_status(probe_mode, backends);
     push_item(
         items,
         platform,
@@ -665,7 +750,7 @@ fn add_decode_capabilities(
 
     let nvdec_status = if matches!(platform, CapabilityPlatform::Windows) {
         let (status, reason) = match probe_mode {
-            CapabilityProbeMode::Runtime => probe_nvdec_h264_status(platform),
+            CapabilityProbeMode::Runtime => probe_nvdec_h264_status(platform, backends),
             CapabilityProbeMode::Static => static_windows_runtime_status("NVDEC H.264"),
         };
         push_item(
@@ -678,7 +763,7 @@ fn add_decode_capabilities(
             Some(reason.as_str()),
         );
         let (hevc_status, hevc_reason) = match probe_mode {
-            CapabilityProbeMode::Runtime => probe_nvdec_hevc_status(platform),
+            CapabilityProbeMode::Runtime => probe_nvdec_hevc_status(platform, backends),
             CapabilityProbeMode::Static => static_windows_runtime_status("NVDEC HEVC"),
         };
         push_item(
@@ -691,7 +776,7 @@ fn add_decode_capabilities(
             Some(hevc_reason.as_str()),
         );
         let (hevc_main10_status, hevc_main10_reason) = match probe_mode {
-            CapabilityProbeMode::Runtime => probe_nvdec_hevc_main10_status(platform),
+            CapabilityProbeMode::Runtime => probe_nvdec_hevc_main10_status(platform, backends),
             CapabilityProbeMode::Static => static_windows_runtime_status("NVDEC HEVC Main10"),
         };
         push_item(
@@ -724,7 +809,7 @@ fn add_decode_capabilities(
 
     if matches!(platform, CapabilityPlatform::Linux) {
         #[cfg(target_os = "linux")]
-        let (status, reason) = match mrd_decode::probe_linux_h264_hardware_available() {
+        let (status, reason) = match crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::LinuxH264) {
             Ok(label) => (
                 CapabilityStatus::Supported,
                 format!("{label} is available through the Linux GStreamer decode path."),
@@ -754,7 +839,7 @@ fn add_decode_capabilities(
         );
 
         #[cfg(target_os = "linux")]
-        let (status, reason) = match mrd_decode::probe_linux_hevc_hardware_available() {
+        let (status, reason) = match crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::LinuxHevc) {
             Ok(label) => (
                 CapabilityStatus::Supported,
                 format!("{label} is available through the Linux GStreamer decode path."),
@@ -784,7 +869,7 @@ fn add_decode_capabilities(
         );
 
         #[cfg(target_os = "linux")]
-        let (status, reason) = match mrd_decode::probe_linux_hevc_main10_hardware_available() {
+        let (status, reason) = match crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::LinuxHevcMain10) {
             Ok(label) => (
                 CapabilityStatus::Supported,
                 format!("{label} is available through the Linux GStreamer decode path."),
@@ -816,7 +901,7 @@ fn add_decode_capabilities(
 
     if matches!(platform, CapabilityPlatform::Macos) {
         let (h264_status, h264_reason) =
-            macos_videotoolbox_h264_decode_status(platform, probe_mode);
+            macos_videotoolbox_h264_decode_status(platform, probe_mode, backends);
         push_item(
             items,
             platform,
@@ -827,7 +912,7 @@ fn add_decode_capabilities(
             Some(h264_reason.as_str()),
         );
         let (hevc_status, hevc_reason) =
-            macos_videotoolbox_hevc_decode_status(platform, probe_mode);
+            macos_videotoolbox_hevc_decode_status(platform, probe_mode, backends);
         push_item(
             items,
             platform,
@@ -837,7 +922,8 @@ fn add_decode_capabilities(
             hevc_status,
             Some(hevc_reason.as_str()),
         );
-        let (decode_status, decode_reason) = macos_videotoolbox_decode_status(platform, probe_mode);
+        let (decode_status, decode_reason) =
+            macos_videotoolbox_decode_status(platform, probe_mode, backends);
         push_item(
             items,
             platform,
@@ -1143,7 +1229,9 @@ fn unsupported_macos_status(label: &str) -> (CapabilityStatus, String) {
 fn macos_videotoolbox_h264_encode_status(
     platform: &CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
 ) -> (CapabilityStatus, String) {
+    let _ = backends;
     if !matches!(platform, CapabilityPlatform::Macos) {
         return unsupported_macos_status("VideoToolbox H.264 encode");
     }
@@ -1154,16 +1242,22 @@ fn macos_videotoolbox_h264_encode_status(
             #[cfg(target_os = "macos")]
             {
                 static RESULT: OnceLock<(CapabilityStatus, String)> = OnceLock::new();
-                RESULT
-                    .get_or_init(|| {
-                        classify_runtime_probe(
-                            "VideoToolbox H.264 encode",
-                            mrd_codec_videotoolbox::VideoToolboxH264Encoder::new(640, 480, 30)
-                                .map(|_| ())
-                                .map_err(|error| error.to_string()),
+                cached_hardware_probe(backends, &RESULT, || {
+                    classify_runtime_probe(
+                        "VideoToolbox H.264 encode",
+                        crate::hardware_codec::encoder(
+                            backends,
+                            crate::hardware_codec::Encoder::VideoToolboxH264,
+                            640,
+                            480,
+                            30,
+                            12_000_000,
+                            mrd_pipeline_core::ColorMode::Full,
                         )
-                    })
-                    .clone()
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                    )
+                })
             }
 
             #[cfg(not(target_os = "macos"))]
@@ -1177,7 +1271,9 @@ fn macos_videotoolbox_h264_encode_status(
 fn macos_videotoolbox_hevc_encode_status(
     platform: &CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
 ) -> (CapabilityStatus, String) {
+    let _ = backends;
     if !matches!(platform, CapabilityPlatform::Macos) {
         return unsupported_macos_status("VideoToolbox HEVC encode");
     }
@@ -1188,16 +1284,22 @@ fn macos_videotoolbox_hevc_encode_status(
             #[cfg(target_os = "macos")]
             {
                 static RESULT: OnceLock<(CapabilityStatus, String)> = OnceLock::new();
-                RESULT
-                    .get_or_init(|| {
-                        classify_runtime_probe(
-                            "VideoToolbox HEVC encode",
-                            mrd_codec_videotoolbox::VideoToolboxHevcEncoder::new(640, 480, 30)
-                                .map(|_| ())
-                                .map_err(|error| error.to_string()),
+                cached_hardware_probe(backends, &RESULT, || {
+                    classify_runtime_probe(
+                        "VideoToolbox HEVC encode",
+                        crate::hardware_codec::encoder(
+                            backends,
+                            crate::hardware_codec::Encoder::VideoToolboxHevc,
+                            640,
+                            480,
+                            30,
+                            12_000_000,
+                            mrd_pipeline_core::ColorMode::Full,
                         )
-                    })
-                    .clone()
+                        .map(|_| ())
+                        .map_err(|error| error.to_string()),
+                    )
+                })
             }
 
             #[cfg(not(target_os = "macos"))]
@@ -1211,7 +1313,9 @@ fn macos_videotoolbox_hevc_encode_status(
 fn macos_videotoolbox_h264_decode_status(
     platform: &CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
 ) -> (CapabilityStatus, String) {
+    let _ = backends;
     if !matches!(platform, CapabilityPlatform::Macos) {
         return unsupported_macos_status("VideoToolbox H.264 decode");
     }
@@ -1230,16 +1334,14 @@ fn macos_videotoolbox_h264_decode_status(
             #[cfg(target_os = "macos")]
             {
                 static RESULT: OnceLock<(CapabilityStatus, String)> = OnceLock::new();
-                RESULT
-                    .get_or_init(|| {
-                        classify_runtime_probe(
-                            "VideoToolbox H.264 decode",
-                            mrd_codec_videotoolbox::VideoToolboxH264Decoder::new()
-                                .map(|_| ())
-                                .map_err(|error| error.to_string()),
-                        )
-                    })
-                    .clone()
+                cached_hardware_probe(backends, &RESULT, || {
+                    classify_runtime_probe(
+                        "VideoToolbox H.264 decode",
+                        crate::hardware_codec::decoder(backends, "videotoolbox")
+                            .map(|_| ())
+                            .map_err(|error| error.to_string()),
+                    )
+                })
             }
 
             #[cfg(not(target_os = "macos"))]
@@ -1253,7 +1355,9 @@ fn macos_videotoolbox_h264_decode_status(
 fn macos_videotoolbox_hevc_decode_status(
     platform: &CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
 ) -> (CapabilityStatus, String) {
+    let _ = backends;
     if !matches!(platform, CapabilityPlatform::Macos) {
         return unsupported_macos_status("VideoToolbox HEVC decode");
     }
@@ -1272,16 +1376,14 @@ fn macos_videotoolbox_hevc_decode_status(
             #[cfg(target_os = "macos")]
             {
                 static RESULT: OnceLock<(CapabilityStatus, String)> = OnceLock::new();
-                RESULT
-                    .get_or_init(|| {
-                        classify_runtime_probe(
-                            "VideoToolbox HEVC decode",
-                            mrd_codec_videotoolbox::VideoToolboxHevcDecoder::new()
-                                .map(|_| ())
-                                .map_err(|error| error.to_string()),
-                        )
-                    })
-                    .clone()
+                cached_hardware_probe(backends, &RESULT, || {
+                    classify_runtime_probe(
+                        "VideoToolbox HEVC decode",
+                        crate::hardware_codec::decoder(backends, "videotoolbox_hevc")
+                            .map(|_| ())
+                            .map_err(|error| error.to_string()),
+                    )
+                })
             }
 
             #[cfg(not(target_os = "macos"))]
@@ -1295,6 +1397,7 @@ fn macos_videotoolbox_hevc_decode_status(
 fn macos_videotoolbox_decode_status(
     platform: &CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
 ) -> (CapabilityStatus, String) {
     if !matches!(platform, CapabilityPlatform::Macos) {
         return unsupported_macos_status("VideoToolbox decode");
@@ -1304,8 +1407,10 @@ fn macos_videotoolbox_decode_status(
         return static_macos_runtime_status("VideoToolbox H.264/HEVC decode");
     }
 
-    let (h264_status, h264_reason) = macos_videotoolbox_h264_decode_status(platform, probe_mode);
-    let (hevc_status, hevc_reason) = macos_videotoolbox_hevc_decode_status(platform, probe_mode);
+    let (h264_status, h264_reason) =
+        macos_videotoolbox_h264_decode_status(platform, probe_mode, backends);
+    let (hevc_status, hevc_reason) =
+        macos_videotoolbox_hevc_decode_status(platform, probe_mode, backends);
     let h264_runs = capability_status_runs(&h264_status);
     let hevc_runs = capability_status_runs(&hevc_status);
     match (h264_runs, hevc_runs) {
@@ -1344,6 +1449,7 @@ fn macos_videotoolbox_decode_status(
 fn macos_hevc_main_media_profile_status(
     platform: &CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
 ) -> (CapabilityStatus, String) {
     if !matches!(platform, CapabilityPlatform::Macos) {
         return (
@@ -1361,7 +1467,7 @@ fn macos_hevc_main_media_profile_status(
         ),
         CapabilityProbeMode::Runtime => {
             let (encode_status, encode_reason) =
-                macos_videotoolbox_hevc_encode_status(platform, probe_mode);
+                macos_videotoolbox_hevc_encode_status(platform, probe_mode, backends);
             if capability_status_runs(&encode_status) {
                 (
                     CapabilityStatus::Available,
@@ -1381,7 +1487,11 @@ fn videotoolbox_decoder_enabled() -> bool {
     )
 }
 
-fn probe_nvenc_h264_status(platform: &CapabilityPlatform) -> (CapabilityStatus, String) {
+fn probe_nvenc_h264_status(
+    platform: &CapabilityPlatform,
+    backends: &mrd_kernel::BackendSource,
+) -> (CapabilityStatus, String) {
+    let _ = backends;
     if !matches!(
         platform,
         CapabilityPlatform::Windows | CapabilityPlatform::Linux
@@ -1392,15 +1502,13 @@ fn probe_nvenc_h264_status(platform: &CapabilityPlatform) -> (CapabilityStatus, 
     #[cfg(any(windows, target_os = "linux"))]
     {
         static RESULT: OnceLock<(CapabilityStatus, String)> = OnceLock::new();
-        RESULT
-            .get_or_init(|| {
-                classify_runtime_probe(
-                    "NVENC H.264",
-                    mrd_encode_nvenc::NvencH264Encoder::probe_h264_available()
-                        .map_err(|error| error.to_string()),
-                )
-            })
-            .clone()
+        cached_hardware_probe(backends, &RESULT, || {
+            classify_runtime_probe(
+                "NVENC H.264",
+                crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::NvencH264)
+                    .map(drop),
+            )
+        })
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -1409,7 +1517,11 @@ fn probe_nvenc_h264_status(platform: &CapabilityPlatform) -> (CapabilityStatus, 
     }
 }
 
-fn probe_nvenc_hevc_status(platform: &CapabilityPlatform) -> (CapabilityStatus, String) {
+fn probe_nvenc_hevc_status(
+    platform: &CapabilityPlatform,
+    backends: &mrd_kernel::BackendSource,
+) -> (CapabilityStatus, String) {
+    let _ = backends;
     if !matches!(
         platform,
         CapabilityPlatform::Windows | CapabilityPlatform::Linux
@@ -1420,15 +1532,13 @@ fn probe_nvenc_hevc_status(platform: &CapabilityPlatform) -> (CapabilityStatus, 
     #[cfg(any(windows, target_os = "linux"))]
     {
         static RESULT: OnceLock<(CapabilityStatus, String)> = OnceLock::new();
-        RESULT
-            .get_or_init(|| {
-                classify_runtime_probe(
-                    "NVENC HEVC",
-                    mrd_encode_nvenc::NvencHevcEncoder::probe_hevc_available()
-                        .map_err(|error| error.to_string()),
-                )
-            })
-            .clone()
+        cached_hardware_probe(backends, &RESULT, || {
+            classify_runtime_probe(
+                "NVENC HEVC",
+                crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::NvencHevc)
+                    .map(drop),
+            )
+        })
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -1437,7 +1547,11 @@ fn probe_nvenc_hevc_status(platform: &CapabilityPlatform) -> (CapabilityStatus, 
     }
 }
 
-fn probe_nvenc_hevc_main10_status(platform: &CapabilityPlatform) -> (CapabilityStatus, String) {
+fn probe_nvenc_hevc_main10_status(
+    platform: &CapabilityPlatform,
+    backends: &mrd_kernel::BackendSource,
+) -> (CapabilityStatus, String) {
+    let _ = backends;
     if !matches!(
         platform,
         CapabilityPlatform::Windows | CapabilityPlatform::Linux
@@ -1448,15 +1562,16 @@ fn probe_nvenc_hevc_main10_status(platform: &CapabilityPlatform) -> (CapabilityS
     #[cfg(any(windows, target_os = "linux"))]
     {
         static RESULT: OnceLock<(CapabilityStatus, String)> = OnceLock::new();
-        RESULT
-            .get_or_init(|| {
-                classify_runtime_probe(
-                    "NVENC HEVC Main10",
-                    mrd_encode_nvenc::NvencHevcEncoder::probe_hevc_main10_available()
-                        .map_err(|error| error.to_string()),
+        cached_hardware_probe(backends, &RESULT, || {
+            classify_runtime_probe(
+                "NVENC HEVC Main10",
+                crate::hardware_codec::probe(
+                    backends,
+                    crate::hardware_codec::Probe::NvencHevcMain10,
                 )
-            })
-            .clone()
+                .map(drop),
+            )
+        })
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -1468,6 +1583,7 @@ fn probe_nvenc_hevc_main10_status(platform: &CapabilityPlatform) -> (CapabilityS
 fn nvenc_av1_status(
     platform: &CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
 ) -> (CapabilityStatus, String) {
     if !matches!(platform, CapabilityPlatform::Windows) {
         return unsupported_nvenc_status("NVENC AV1");
@@ -1475,11 +1591,15 @@ fn nvenc_av1_status(
 
     match probe_mode {
         CapabilityProbeMode::Static => static_windows_runtime_status("NVENC AV1"),
-        CapabilityProbeMode::Runtime => probe_nvenc_av1_status(platform),
+        CapabilityProbeMode::Runtime => probe_nvenc_av1_status(platform, backends),
     }
 }
 
-fn probe_nvenc_av1_status(platform: &CapabilityPlatform) -> (CapabilityStatus, String) {
+fn probe_nvenc_av1_status(
+    platform: &CapabilityPlatform,
+    backends: &mrd_kernel::BackendSource,
+) -> (CapabilityStatus, String) {
+    let _ = backends;
     if !matches!(platform, CapabilityPlatform::Windows) {
         return unsupported_nvenc_status("NVENC AV1");
     }
@@ -1487,15 +1607,13 @@ fn probe_nvenc_av1_status(platform: &CapabilityPlatform) -> (CapabilityStatus, S
     #[cfg(windows)]
     {
         static RESULT: OnceLock<(CapabilityStatus, String)> = OnceLock::new();
-        RESULT
-            .get_or_init(|| {
-                classify_runtime_probe(
-                    "NVENC AV1",
-                    mrd_encode_nvenc_av1::NvencAv1Encoder::probe_av1_available()
-                        .map_err(|error| error.to_string()),
-                )
-            })
-            .clone()
+        cached_hardware_probe(backends, &RESULT, || {
+            classify_runtime_probe(
+                "NVENC AV1",
+                crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::NvencAv1)
+                    .map(drop),
+            )
+        })
     }
 
     #[cfg(not(windows))]
@@ -1511,7 +1629,11 @@ fn unsupported_nvenc_status(label: &str) -> (CapabilityStatus, String) {
     )
 }
 
-fn probe_nvdec_h264_status(platform: &CapabilityPlatform) -> (CapabilityStatus, String) {
+fn probe_nvdec_h264_status(
+    platform: &CapabilityPlatform,
+    backends: &mrd_kernel::BackendSource,
+) -> (CapabilityStatus, String) {
+    let _ = backends;
     if !matches!(platform, CapabilityPlatform::Windows) {
         return (
             CapabilityStatus::Unimplemented,
@@ -1523,14 +1645,13 @@ fn probe_nvdec_h264_status(platform: &CapabilityPlatform) -> (CapabilityStatus, 
     #[cfg(windows)]
     {
         static RESULT: OnceLock<(CapabilityStatus, String)> = OnceLock::new();
-        RESULT
-            .get_or_init(|| {
-                classify_runtime_probe(
-                    "NVDEC H.264",
-                    mrd_decode_nvdec::probe_h264_available().map_err(|error| error.to_string()),
-                )
-            })
-            .clone()
+        cached_hardware_probe(backends, &RESULT, || {
+            classify_runtime_probe(
+                "NVDEC H.264",
+                crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::NvdecH264)
+                    .map(drop),
+            )
+        })
     }
 
     #[cfg(not(windows))]
@@ -1542,7 +1663,11 @@ fn probe_nvdec_h264_status(platform: &CapabilityPlatform) -> (CapabilityStatus, 
     }
 }
 
-fn probe_nvdec_hevc_status(platform: &CapabilityPlatform) -> (CapabilityStatus, String) {
+fn probe_nvdec_hevc_status(
+    platform: &CapabilityPlatform,
+    backends: &mrd_kernel::BackendSource,
+) -> (CapabilityStatus, String) {
+    let _ = backends;
     if !matches!(platform, CapabilityPlatform::Windows) {
         return (
             CapabilityStatus::Unimplemented,
@@ -1554,14 +1679,13 @@ fn probe_nvdec_hevc_status(platform: &CapabilityPlatform) -> (CapabilityStatus, 
     #[cfg(windows)]
     {
         static RESULT: OnceLock<(CapabilityStatus, String)> = OnceLock::new();
-        RESULT
-            .get_or_init(|| {
-                classify_runtime_probe(
-                    "NVDEC HEVC",
-                    mrd_decode_nvdec::probe_hevc_available().map_err(|error| error.to_string()),
-                )
-            })
-            .clone()
+        cached_hardware_probe(backends, &RESULT, || {
+            classify_runtime_probe(
+                "NVDEC HEVC",
+                crate::hardware_codec::probe(backends, crate::hardware_codec::Probe::NvdecHevc)
+                    .map(drop),
+            )
+        })
     }
 
     #[cfg(not(windows))]
@@ -1573,7 +1697,11 @@ fn probe_nvdec_hevc_status(platform: &CapabilityPlatform) -> (CapabilityStatus, 
     }
 }
 
-fn probe_nvdec_hevc_main10_status(platform: &CapabilityPlatform) -> (CapabilityStatus, String) {
+fn probe_nvdec_hevc_main10_status(
+    platform: &CapabilityPlatform,
+    backends: &mrd_kernel::BackendSource,
+) -> (CapabilityStatus, String) {
+    let _ = backends;
     if !matches!(platform, CapabilityPlatform::Windows) {
         return (
             CapabilityStatus::Unimplemented,
@@ -1585,15 +1713,16 @@ fn probe_nvdec_hevc_main10_status(platform: &CapabilityPlatform) -> (CapabilityS
     #[cfg(windows)]
     {
         static RESULT: OnceLock<(CapabilityStatus, String)> = OnceLock::new();
-        RESULT
-            .get_or_init(|| {
-                classify_runtime_probe(
-                    "NVDEC HEVC Main10",
-                    mrd_decode_nvdec::probe_hevc_main10_available()
-                        .map_err(|error| error.to_string()),
+        cached_hardware_probe(backends, &RESULT, || {
+            classify_runtime_probe(
+                "NVDEC HEVC Main10",
+                crate::hardware_codec::probe(
+                    backends,
+                    crate::hardware_codec::Probe::NvdecHevcMain10,
                 )
-            })
-            .clone()
+                .map(drop),
+            )
+        })
     }
 
     #[cfg(not(windows))]
@@ -1636,6 +1765,17 @@ fn probe_d3d11_render_status(platform: &CapabilityPlatform) -> (CapabilityStatus
             CapabilityStatus::Unimplemented,
             "D3D11 rendering is only compiled on Windows.".to_string(),
         )
+    }
+}
+
+fn cached_hardware_probe(
+    backends: &mrd_kernel::BackendSource,
+    installed: &OnceLock<(CapabilityStatus, String)>,
+    probe: impl FnOnce() -> (CapabilityStatus, String),
+) -> (CapabilityStatus, String) {
+    match backends {
+        mrd_kernel::BackendSource::Installed => installed.get_or_init(probe).clone(),
+        mrd_kernel::BackendSource::Embedded(_) => probe(),
     }
 }
 
@@ -1698,7 +1838,8 @@ fn ffmpeg_tool_status(probe_mode: CapabilityProbeMode) -> (CapabilityStatus, Str
 
 fn software_vvc_combined_status(probe_mode: CapabilityProbeMode) -> (CapabilityStatus, String) {
     let (encode_status, encode_reason) = software_vvc_encode_status(probe_mode);
-    let (decode_status, decode_reason) = software_vvc_decode_status(probe_mode);
+    let (decode_status, decode_reason) =
+        software_vvc_decode_status(probe_mode, &mrd_kernel::BackendSource::Installed);
     if capability_status_runs(&encode_status) && capability_status_runs(&decode_status) {
         (
             CapabilityStatus::Supported,
@@ -1750,7 +1891,10 @@ fn software_vvc_encode_status(probe_mode: CapabilityProbeMode) -> (CapabilitySta
     }
 }
 
-fn software_vvc_decode_status(probe_mode: CapabilityProbeMode) -> (CapabilityStatus, String) {
+fn software_vvc_decode_status(
+    probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
+) -> (CapabilityStatus, String) {
     if !cfg!(feature = "production-vvc-software-codec") {
         return (
             CapabilityStatus::Unimplemented,
@@ -1765,16 +1909,18 @@ fn software_vvc_decode_status(probe_mode: CapabilityProbeMode) -> (CapabilitySta
             "H.266/VVC software decode is compiled through VVdeC; runtime probe is pending."
                 .to_string(),
         ),
-        CapabilityProbeMode::Runtime => match mrd_decode::create_decoder("software_vvc") {
-            Ok(_) => (
-                CapabilityStatus::Available,
-                "H.266/VVC software decode is available through VVdeC.".to_string(),
-            ),
-            Err(error) => (
-                CapabilityStatus::DriverMissing,
-                format!("H.266/VVC software decode requires a working VVdeC runtime: {error}"),
-            ),
-        },
+        CapabilityProbeMode::Runtime => {
+            match crate::hardware_codec::decoder(backends, "software_vvc") {
+                Ok(_) => (
+                    CapabilityStatus::Available,
+                    "H.266/VVC software decode is available through VVdeC.".to_string(),
+                ),
+                Err(error) => (
+                    CapabilityStatus::DriverMissing,
+                    format!("H.266/VVC software decode requires a working VVdeC runtime: {error}"),
+                ),
+            }
+        }
     }
 }
 
@@ -1801,6 +1947,7 @@ fn add_control_capabilities(
     items: &mut Vec<CapabilityItem>,
     platform: &CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
 ) {
     #[cfg(target_os = "macos")]
     if matches!(platform, CapabilityPlatform::Macos) {
@@ -1809,14 +1956,24 @@ fn add_control_capabilities(
                 CapabilityStatus::Supported,
                 "CoreGraphics input requires Accessibility permission for Rdesk Service.",
             ),
-            CapabilityProbeMode::Runtime if mrd_input::macos::is_accessibility_trusted() => (
-                CapabilityStatus::Available,
-                "CoreGraphics input posting permission is granted.",
-            ),
-            CapabilityProbeMode::Runtime => (
-                CapabilityStatus::PermissionMissing,
-                "Enable Accessibility for Rdesk Service in System Settings.",
-            ),
+            CapabilityProbeMode::Runtime => {
+                match backends
+                    .capability::<mrd_input::InputCapability>("input", mrd_plugin_api::INPUT)
+                {
+                    Ok(api) if (api.is_available)() => (
+                        CapabilityStatus::Available,
+                        "CoreGraphics input posting permission is granted.",
+                    ),
+                    Ok(_) => (
+                        CapabilityStatus::PermissionMissing,
+                        "Enable Accessibility for Rdesk Service in System Settings.",
+                    ),
+                    Err(_) => (
+                        CapabilityStatus::DriverMissing,
+                        "The signed input backend could not be loaded.",
+                    ),
+                }
+            }
         };
         push_item(
             items,
@@ -1828,16 +1985,35 @@ fn add_control_capabilities(
             Some(reason),
         );
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = probe_mode;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (probe_mode, backends);
     if matches!(platform, CapabilityPlatform::Windows) {
-        push_available(
-            items,
-            platform,
-            CapabilityDomain::Control,
-            "control.keyboard_mouse",
-            "Keyboard and mouse control",
-        );
+        #[cfg(windows)]
+        let missing_backend = matches!(probe_mode, CapabilityProbeMode::Runtime)
+            && backends
+                .capability::<mrd_input::InputCapability>("input", mrd_plugin_api::INPUT)
+                .is_err();
+        #[cfg(not(windows))]
+        let missing_backend = false;
+        if missing_backend {
+            push_item(
+                items,
+                platform,
+                CapabilityDomain::Control,
+                "control.keyboard_mouse",
+                "Keyboard and mouse control",
+                CapabilityStatus::DriverMissing,
+                Some("The signed input backend could not be loaded."),
+            );
+        } else {
+            push_available(
+                items,
+                platform,
+                CapabilityDomain::Control,
+                "control.keyboard_mouse",
+                "Keyboard and mouse control",
+            );
+        }
     } else if !matches!(platform, CapabilityPlatform::Macos) || !cfg!(target_os = "macos") {
         push_item(
             items,
@@ -1874,8 +2050,31 @@ where
     )
 }
 
-fn add_audio_capabilities(items: &mut Vec<CapabilityItem>, platform: &CapabilityPlatform) {
+fn add_audio_capabilities(
+    items: &mut Vec<CapabilityItem>,
+    platform: &CapabilityPlatform,
+    probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
+) {
     if matches!(platform, CapabilityPlatform::Macos) {
+        #[cfg(target_os = "macos")]
+        if matches!(probe_mode, CapabilityProbeMode::Runtime)
+            && !crate::session_audio::supported(backends)
+        {
+            push_item(
+                items,
+                platform,
+                CapabilityDomain::Audio,
+                "audio.system",
+                "System audio",
+                CapabilityStatus::DriverMissing,
+                Some("The signed system audio backend is unavailable."),
+            );
+            return;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (probe_mode, backends);
+
         push_supported(items, platform, CapabilityDomain::Audio, "audio.system", "System audio",
             "ScreenCaptureKit system capture and 48 kHz stereo playback over authorized LAN QUIC; runtime state and permission failures are reported per session.");
         return;
@@ -1895,6 +2094,7 @@ fn add_service_capabilities(
     items: &mut Vec<CapabilityItem>,
     platform: &CapabilityPlatform,
     probe_mode: CapabilityProbeMode,
+    backends: &mrd_kernel::BackendSource,
 ) {
     push_available(
         items,
@@ -1949,7 +2149,7 @@ fn add_service_capabilities(
         CapabilityPlatform::Windows | CapabilityPlatform::Linux | CapabilityPlatform::Macos
     ) {
         let (status, reason) = if matches!(platform, CapabilityPlatform::Macos) {
-            macos_hevc_main_media_profile_status(platform, probe_mode)
+            macos_hevc_main_media_profile_status(platform, probe_mode, backends)
         } else {
             (
                 CapabilityStatus::Supported,
@@ -2834,14 +3034,38 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing capability {id}"));
             capability_status_runs(&item.status)
         };
-        let h264_encode =
-            mrd_codec_videotoolbox::VideoToolboxH264Encoder::new(640, 480, 30).is_ok();
-        let hevc_encode =
-            mrd_codec_videotoolbox::VideoToolboxHevcEncoder::new(640, 480, 30).is_ok();
+        let h264_encode = crate::hardware_codec::encoder(
+            &mrd_kernel::BackendSource::Installed,
+            crate::hardware_codec::Encoder::VideoToolboxH264,
+            640,
+            480,
+            30,
+            12_000_000,
+            mrd_pipeline_core::ColorMode::Full,
+        )
+        .is_ok();
+        let hevc_encode = crate::hardware_codec::encoder(
+            &mrd_kernel::BackendSource::Installed,
+            crate::hardware_codec::Encoder::VideoToolboxHevc,
+            640,
+            480,
+            30,
+            12_000_000,
+            mrd_pipeline_core::ColorMode::Full,
+        )
+        .is_ok();
         let h264_decode = videotoolbox_decoder_enabled()
-            && mrd_codec_videotoolbox::VideoToolboxH264Decoder::new().is_ok();
+            && crate::hardware_codec::decoder(
+                &mrd_kernel::BackendSource::Installed,
+                "videotoolbox",
+            )
+            .is_ok();
         let hevc_decode = videotoolbox_decoder_enabled()
-            && mrd_codec_videotoolbox::VideoToolboxHevcDecoder::new().is_ok();
+            && crate::hardware_codec::decoder(
+                &mrd_kernel::BackendSource::Installed,
+                "videotoolbox_hevc",
+            )
+            .is_ok();
 
         assert_eq!(status_runs("encode.videotoolbox_h264"), h264_encode);
         assert_eq!(status_runs("encode.videotoolbox_hevc"), hevc_encode);
@@ -2949,7 +3173,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_control_capability_requires_native_permission_check() {
+    fn macos_control_capability_requires_a_macos_build_and_native_permission() {
         let mut snapshot = local_capability_snapshot_static();
         snapshot.platform = CapabilityPlatform::Macos;
         snapshot.capabilities =
@@ -2962,6 +3186,10 @@ mod tests {
                 .unwrap()
                 .clone()
         };
+        if !cfg!(target_os = "macos") {
+            assert_eq!(item(&snapshot).status, CapabilityStatus::Unsupported);
+            return;
+        }
         assert_eq!(item(&snapshot).status, CapabilityStatus::Supported);
         apply_control_input_capability_status(&mut snapshot, false);
         assert_eq!(item(&snapshot).status, CapabilityStatus::PermissionMissing);

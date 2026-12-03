@@ -573,6 +573,42 @@ impl PipelineError {
     }
 }
 
+/// Copy a strided 8-bit I420 image into contiguous Y, U and V planes.
+pub fn pack_i420_planes(
+    width: usize,
+    height: usize,
+    planes: [(&[u8], usize); 3],
+) -> Result<Vec<u8>, PipelineError> {
+    if width == 0 || height == 0 {
+        return Err(PipelineError::message("empty I420 dimensions"));
+    }
+    let chroma = (width.div_ceil(2), height.div_ceil(2));
+    let dimensions = [(width, height), chroma, chroma];
+    let mut length = 0usize;
+    for ((plane, pitch), (w, h)) in planes.iter().copied().zip(dimensions) {
+        let end = (h - 1).checked_mul(pitch).and_then(|n| n.checked_add(w));
+        if pitch < w || end.is_none_or(|end| end > plane.len()) {
+            return Err(PipelineError::message(
+                "invalid I420 plane length or stride",
+            ));
+        }
+        length = w
+            .checked_mul(h)
+            .and_then(|n| length.checked_add(n))
+            .ok_or_else(|| PipelineError::message("I420 frame size overflow"))?;
+    }
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(length)
+        .map_err(|_| PipelineError::message("I420 allocation failed"))?;
+    for ((plane, pitch), (w, h)) in planes.into_iter().zip(dimensions) {
+        for row in plane.chunks(pitch).take(h) {
+            output.extend_from_slice(&row[..w]);
+        }
+    }
+    Ok(output)
+}
+
 pub trait FrameCapture {
     fn output_memory_kind(&self) -> FrameMemoryKind {
         FrameMemoryKind::Cpu
@@ -606,6 +642,20 @@ pub trait VideoDecoder: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_i420_skips_padding_and_rounds_odd_chroma_dimensions_up() {
+        let y = [1, 2, 3, 0, 4, 5, 6, 0, 7, 8, 9];
+        let u = [10, 11, 0, 12, 13];
+        let v = [14, 15, 16, 17];
+        assert_eq!(
+            pack_i420_planes(3, 3, [(&y, 4), (&u, 3), (&v, 2)]).unwrap(),
+            (1..=17).collect::<Vec<_>>()
+        );
+        assert!(pack_i420_planes(3, 3, [(&y, 4), (&u[..4], 3), (&v, 2)]).is_err());
+        assert!(pack_i420_planes(3, 3, [(&y, 2), (&u, 3), (&v, 2)]).is_err());
+        assert!(pack_i420_planes(usize::MAX, 3, [(&y, usize::MAX), (&u, 3), (&v, 2)]).is_err());
+    }
 
     #[test]
     fn cpu_decoded_frames_are_not_shared_textures() {

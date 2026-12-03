@@ -1,0 +1,19 @@
+[package]
+name = "mrd-backend-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+mrd-audio = { path = "../mrd-audio" }
+mrd-plugin-api = { path = "../mrd-plugin-api" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cpal = "0.15.3"
+
+[build-dependencies]
+cc = "1"

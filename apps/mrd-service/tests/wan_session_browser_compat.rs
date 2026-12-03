@@ -3,7 +3,7 @@
 use mrd_application::ports::{
     TransportEnvelope, TransportLane, TransportMuxPort, TransportSendOutcome, VideoEnvelopeMetadata,
 };
-use mrd_encode_openh264::OpenH264Encoder;
+use mrd_kernel::{BackendDecoder, BackendEncoder};
 use mrd_pipeline_core::{CapturedFrame, FramePixelFormat, VideoDecoder, VideoEncoder};
 use mrd_proto::SessionId;
 use mrd_service::transports::webrtc::ServiceWebRtcTransportHost;
@@ -54,6 +54,9 @@ fn browser_control_frame(session: &SessionId, payload: &[u8]) -> Vec<u8> {
 
 #[tokio::test]
 async fn standard_recvonly_h264_peer_gets_remote_rtp_and_bidirectional_control() {
+    // The standard browser fixture owns its own Rustls instance. The dynamic
+    // transport's provider is initialized independently inside that library.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut media = MediaEngine::default();
     media.register_default_codecs().unwrap();
     let interceptors = register_default_interceptors(Registry::new(), &mut media).unwrap();
@@ -181,32 +184,47 @@ async fn standard_recvonly_h264_peer_gets_remote_rtp_and_bidirectional_control()
         .set_remote_description(RTCSessionDescription::answer(answer.sdp.clone()).unwrap())
         .await
         .unwrap();
-    let remote_candidate = tokio::time::timeout(Duration::from_secs(5), ice_rx.recv())
+    // Gathering runs independently in the host and the dynamically loaded adapter.
+    // On a dual-stack machine the first candidates can be from different interfaces.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                connected = host.wait_connected(&session) => {
+                    connected.expect("native peer connected");
+                    break;
+                }
+                remote = ice_rx.recv() => {
+                    let candidate = remote.expect("browser ICE candidate stream");
+                    host.add_ice_candidate(
+                        &session,
+                        mrd_transport_api::webrtc::IceCandidate::initial(
+                            candidate.candidate,
+                            candidate.sdp_mid,
+                            candidate.sdp_mline_index,
+                            candidate.username_fragment,
+                        ),
+                    ).await.expect("accept browser candidate");
+                }
+                local = host.next_local_candidate(&session) => {
+                    let candidate = local.expect("native ICE candidate result").expect("native ICE candidate stream");
+                    browser.add_ice_candidate(webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
+                        candidate: candidate.candidate.clone(),
+                        sdp_mid: candidate.sdp_mid.clone(),
+                        sdp_mline_index: candidate.sdp_mline_index,
+                        username_fragment: candidate.username_fragment.clone(),
+                    }).await.expect("accept native candidate");
+                }
+            }
+        }
+    })
+    .await
+    .expect("native and browser peers selected an ICE route");
+    let selected_pair = host
+        .selected_candidate_pair_stats(&session)
         .await
-        .unwrap()
-        .unwrap();
-    host.add_ice_candidate(&session, remote_candidate.into())
-        .await
-        .unwrap();
-    let local_candidate =
-        tokio::time::timeout(Duration::from_secs(5), host.next_local_candidate(&session))
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    browser
-        .add_ice_candidate(webrtc::ice_transport::ice_candidate::RTCIceCandidateInit {
-            candidate: local_candidate.candidate.clone(),
-            sdp_mid: local_candidate.sdp_mid.clone(),
-            sdp_mline_index: local_candidate.sdp_mline_index,
-            username_fragment: local_candidate.username_fragment.clone(),
-        })
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), host.wait_connected(&session))
-        .await
-        .unwrap()
-        .unwrap();
+        .expect("read ICE statistics")
+        .expect("selected ICE candidate pair");
+    assert!(selected_pair.nominated);
     tokio::time::timeout(Duration::from_secs(5), async {
         while rel.ready_state() != RTCDataChannelState::Open
             || rt.ready_state() != RTCDataChannelState::Open
@@ -258,7 +276,7 @@ async fn standard_recvonly_h264_peer_gets_remote_rtp_and_bidirectional_control()
         1_000_000,
         vec![73; 1920 * 1080 * 3],
     );
-    let mut encoder = OpenH264Encoder::new_with_bitrate(1920, 1080, 60, 8_000_000).unwrap();
+    let mut encoder = BackendEncoder::new_with_bitrate(1920, 1080, 60, 8_000_000).unwrap();
     for unit in encoder.encode(&frame).unwrap() {
         assert_eq!(
             mux.send(TransportEnvelope {
@@ -284,7 +302,7 @@ async fn standard_recvonly_h264_peer_gets_remote_rtp_and_bidirectional_control()
         .unwrap()
         .unwrap();
     assert!(unit.is_keyframe);
-    let mut decoder = mrd_decode::H264SoftwareDecoder::new().unwrap();
+    let mut decoder = BackendDecoder::new().unwrap();
     decoder.push_access_unit(&unit.bytes).unwrap();
     let frames = decoder.drain_decoded_frames();
     assert!(!frames.is_empty());

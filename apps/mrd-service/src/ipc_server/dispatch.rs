@@ -1,6 +1,6 @@
 use super::{
     audit::{audit_outcome, security_store_unavailable_response},
-    IpcServer,
+    Caller, IpcServer,
 };
 use crate::handlers::control;
 use crate::handlers::{
@@ -10,15 +10,19 @@ use crate::handlers::{
 use mrd_ipc::{IpcRequest, IpcResponse};
 
 pub(super) async fn dispatch_request(server: &IpcServer, request: IpcRequest) -> IpcResponse {
-    server.dispatch_request_inner(request).await
+    #[cfg(target_os = "macos")]
+    if let Some(response) = server.macos_sensitive_request_denial(&request) {
+        return response;
+    }
+    server.dispatch_request_inner(request, Caller::Ipc).await
 }
 
 impl IpcServer {
-    async fn dispatch_request_inner(&self, request: IpcRequest) -> IpcResponse {
-        #[cfg(target_os = "macos")]
-        if let Some(response) = self.macos_sensitive_request_denial(&request) {
-            return response;
-        }
+    pub(super) async fn dispatch_request_inner(
+        &self,
+        request: IpcRequest,
+        caller: Caller,
+    ) -> IpcResponse {
         #[cfg(windows)]
         if self.product_only {
             if let Some(denial) = self.product_request_denial(&request).await {
@@ -70,6 +74,15 @@ impl IpcServer {
             }
         }
         match request {
+            IpcRequest::GetKernelProtocol => IpcResponse::KernelProtocol {
+                major: 1,
+                minor: 0,
+                features: vec![
+                    "detachable_surfaces".into(),
+                    "display_view_lease".into(),
+                    "decoded_frame_proxy".into(),
+                ],
+            },
             IpcRequest::GetTemporaryAccessStatus => IpcResponse::TemporaryAccessStatus {
                 status: crate::public_connection::temporary::status(&self.app_state).await,
             },
@@ -220,6 +233,23 @@ impl IpcServer {
                 crate::lan_discovery::pairing_approval::list_candidates(&self.app_state).await
             }
 
+            IpcRequest::ApproveLanPairing { approval } if caller == Caller::EmbeddedHost => {
+                let state = self.app_state.clone();
+                crate::lan_discovery::pairing_approval::approve_candidate(
+                    &self.app_state,
+                    approval,
+                    move || {
+                        if state.security_is_healthy() && !state.shutdown.is_requested() {
+                            Ok(())
+                        } else {
+                            Err(mrd_store_sqlite::StoreError::TrustTransition(
+                                "embedded host unavailable".into(),
+                            ))
+                        }
+                    },
+                )
+                .await
+            }
             IpcRequest::ApproveLanPairing { approval } => {
                 #[cfg(windows)]
                 {
@@ -576,7 +606,11 @@ impl IpcServer {
             IpcRequest::ListLocalCaptureSources {
                 include_previews,
                 limit,
-            } => match crate::capture_source::list_capture_sources(include_previews, limit) {
+            } => match crate::capture_source::list_capture_sources_for(
+                &self.app_state.backends,
+                include_previews,
+                limit,
+            ) {
                 Ok(sources) => IpcResponse::LocalCaptureSourceList { sources },
                 Err(error) => IpcResponse::Error {
                     code: "CAPTURE_SOURCE_LIST_FAILED".to_string(),
@@ -627,6 +661,10 @@ impl IpcServer {
                 session::restore_remote_display_mode(&self.app_state, session_id).await
             }
 
+            IpcRequest::WatchDisplayView { .. } => IpcResponse::Error {
+                code: "E_DISPLAY_CONNECTION_REQUIRED".into(),
+                message: "A display view requires a dedicated local IPC connection".into(),
+            },
             IpcRequest::AttachRenderSurface {
                 session_id,
                 surface_id,
@@ -999,7 +1037,10 @@ impl IpcServer {
     }
 
     #[cfg(target_os = "macos")]
-    fn macos_sensitive_request_denial(&self, request: &IpcRequest) -> Option<IpcResponse> {
+    pub(super) fn macos_sensitive_request_denial(
+        &self,
+        request: &IpcRequest,
+    ) -> Option<IpcResponse> {
         // Classify first: missing kernel peer metadata is a denial for a sensitive request.
         if !macos_request_is_sensitive(request) {
             return None;
@@ -1078,6 +1119,7 @@ fn macos_request_is_sensitive(request: &IpcRequest) -> bool {
         request,
         IpcRequest::UiAttached { .. }
             | IpcRequest::UiDetached { .. }
+            | IpcRequest::WatchDisplayView { .. }
             | IpcRequest::RespondToConsent { .. }
             | IpcRequest::ReadTemporaryAccessPassword
             | IpcRequest::RotateTemporaryAccessPassword
@@ -1104,6 +1146,11 @@ fn macos_sensitive_request_policy_denial(
             verified && peer_pid == Some(*pid),
             "E_UI_CALLER_DENIED",
             "UI lifecycle updates require the signed macOS Rdesk process",
+        ),
+        IpcRequest::WatchDisplayView { .. } => (
+            verified && trusted_pid == peer_pid,
+            "E_UI_CALLER_DENIED",
+            "Display leases require the attached signed macOS Rdesk process",
         ),
         IpcRequest::RespondToConsent { .. } => (
             verified && trusted_pid == peer_pid,

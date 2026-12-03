@@ -45,7 +45,7 @@ pub(crate) fn create_platform_surface_renderer(
 
 #[cfg(target_os = "macos")]
 pub(crate) fn surface_backend_matches_platform(backend: &str) -> bool {
-    matches!(backend, "macos" | "metal")
+    matches!(backend, "macos" | "metal" | "macos_frames")
 }
 
 #[cfg(target_os = "macos")]
@@ -64,7 +64,10 @@ pub(crate) fn create_platform_surface_renderer(
             surface.surface_id
         )
     })?;
-    Ok(Box::new(MacosRenderProxyRenderer::new(endpoint)))
+    let mut renderer = MacosRenderProxyRenderer::new(endpoint);
+    // A final-frame presenter owns its NSView in the UI process.
+    renderer.snapshot.attached_to_target = surface.backend == "macos_frames";
+    Ok(Box::new(renderer))
 }
 
 #[cfg(target_os = "macos")]

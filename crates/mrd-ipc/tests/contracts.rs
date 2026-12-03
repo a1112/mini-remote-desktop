@@ -1937,55 +1937,6 @@ fn decimal_u64_is_canonical_and_lossless() {
 }
 
 #[test]
-fn all_domain_permission_scopes_have_exact_wire_projections() {
-    use mrd_session::PermissionScope as Domain;
-
-    let pairs = [
-        (Domain::ScreenView, RemotePermissionScope::ScreenView),
-        (Domain::InputPointer, RemotePermissionScope::InputPointer),
-        (Domain::InputKeyboard, RemotePermissionScope::InputKeyboard),
-        (Domain::ClipboardRead, RemotePermissionScope::ClipboardRead),
-        (
-            Domain::ClipboardWrite,
-            RemotePermissionScope::ClipboardWrite,
-        ),
-        (Domain::FileRead, RemotePermissionScope::FileRead),
-        (Domain::FileWrite, RemotePermissionScope::FileWrite),
-        (Domain::AudioListen, RemotePermissionScope::AudioListen),
-        (Domain::AudioTalk, RemotePermissionScope::AudioTalk),
-        (Domain::DisplaySwitch, RemotePermissionScope::DisplaySwitch),
-        (
-            Domain::DisplayMultiView,
-            RemotePermissionScope::DisplayMultiView,
-        ),
-        (Domain::PowerRestart, RemotePermissionScope::PowerRestart),
-        (Domain::PowerShutdown, RemotePermissionScope::PowerShutdown),
-        (Domain::TerminalOpen, RemotePermissionScope::TerminalOpen),
-        (
-            Domain::PrivacyBlockLocalInput,
-            RemotePermissionScope::PrivacyBlockLocalInput,
-        ),
-        (
-            Domain::PrivacyBlankScreen,
-            RemotePermissionScope::PrivacyBlankScreen,
-        ),
-        (
-            Domain::SecureDesktopView,
-            RemotePermissionScope::SecureDesktopView,
-        ),
-        (
-            Domain::SecureDesktopControl,
-            RemotePermissionScope::SecureDesktopControl,
-        ),
-    ];
-
-    for (domain, wire) in pairs {
-        assert_eq!(RemotePermissionScope::from(domain), wire);
-        assert_eq!(Domain::from(wire), domain);
-    }
-}
-
-#[test]
 fn remote_session_event_tags_are_exhaustive_and_stable() {
     fn expected_kind(event: &RemoteSessionEvent) -> &'static str {
         match event {

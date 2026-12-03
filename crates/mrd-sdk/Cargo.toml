@@ -1,0 +1,13 @@
+[package]
+name = "mrd-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mrd-kernel = { path = "../mrd-kernel" }
+mrd-plugin-api = { path = "../mrd-plugin-api" }
+serde_json.workspace = true

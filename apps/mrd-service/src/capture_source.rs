@@ -1,5 +1,11 @@
 use anyhow::Result;
+use mrd_capture_api::{capture_api, CaptureApi};
+#[cfg(target_os = "macos")]
+use mrd_capture_api::{MacosCapture, MacosCaptureBounds, MacosSource as MacosCaptureSourceRef};
+#[cfg(windows)]
+use mrd_capture_api::{WindowsCapture, WindowsSource};
 use mrd_ipc::CaptureSource;
+use mrd_kernel::BackendSource;
 
 const DEFAULT_CAPTURE_SOURCE_LIMIT: usize = 24;
 const MAX_CAPTURE_SOURCE_LIMIT: usize = 48;
@@ -9,10 +15,19 @@ pub const TEST_SYNTHETIC_CV_CAPTURE_SOURCE_ID: &str = "test:synthetic-cv";
 const TEST_SYNTHETIC_CV_CAPTURE_ENV: &str = "MRD_LAN_TEST_SYNTHETIC_CAPTURE";
 
 pub fn list_capture_sources(
+    include_previews: bool,
+    limit: Option<u32>,
+) -> Result<Vec<CaptureSource>> {
+    list_capture_sources_for(&BackendSource::Installed, include_previews, limit)
+}
+
+pub(crate) fn list_capture_sources_for(
+    backends: &BackendSource,
     _include_previews: bool,
     limit: Option<u32>,
 ) -> Result<Vec<CaptureSource>> {
-    let mut sources = list_capture_sources_impl()?;
+    let api = capture_api(backends)?;
+    let mut sources = list_capture_sources_impl(api)?;
     #[cfg(target_os = "macos")]
     if test_synthetic_cv_capture_enabled() {
         sources.push(test_synthetic_cv_capture_source());
@@ -27,6 +42,13 @@ pub fn list_capture_sources(
 }
 
 pub fn find_capture_source(source_id: &str) -> Result<CaptureSource> {
+    find_capture_source_for(&BackendSource::Installed, source_id)
+}
+
+pub(crate) fn find_capture_source_for(
+    backends: &BackendSource,
+    source_id: &str,
+) -> Result<CaptureSource> {
     let source_id = source_id.trim();
     if source_id.is_empty() {
         anyhow::bail!("capture source id is empty");
@@ -37,7 +59,7 @@ pub fn find_capture_source(source_id: &str) -> Result<CaptureSource> {
         return Ok(test_synthetic_cv_capture_source());
     }
 
-    list_capture_sources(false, Some(MAX_CAPTURE_SOURCE_LIMIT as u32))?
+    list_capture_sources_for(backends, false, Some(MAX_CAPTURE_SOURCE_LIMIT as u32))?
         .into_iter()
         .find(|source| {
             source.id.eq_ignore_ascii_case(source_id)
@@ -66,7 +88,18 @@ pub fn preferred_capture_source(sources: &[CaptureSource]) -> Option<CaptureSour
 
 #[allow(dead_code)]
 pub fn default_capture_source(include_previews: bool) -> Result<CaptureSource> {
-    let sources = list_capture_sources(include_previews, Some(MAX_CAPTURE_SOURCE_LIMIT as u32))?;
+    default_capture_source_for(&BackendSource::Installed, include_previews)
+}
+
+pub(crate) fn default_capture_source_for(
+    backends: &BackendSource,
+    include_previews: bool,
+) -> Result<CaptureSource> {
+    let sources = list_capture_sources_for(
+        backends,
+        include_previews,
+        Some(MAX_CAPTURE_SOURCE_LIMIT as u32),
+    )?;
     preferred_capture_source(&sources)
         .ok_or_else(|| anyhow::anyhow!("no capture sources are available"))
 }
@@ -113,92 +146,56 @@ fn test_synthetic_cv_capture_enabled_from_env_value(value: Option<&str>) -> bool
 }
 
 #[cfg(windows)]
-pub fn create_frame_capture(source_id: &str) -> Result<mrd_capture_winrt::WinrtCapture> {
+pub(crate) fn create_frame_capture(
+    backends: &BackendSource,
+    source_id: &str,
+) -> Result<Box<dyn WindowsCapture>> {
+    let api = capture_api(backends)?;
     let mut capture = match parse_windows_capture_source_ref(source_id)? {
-        WindowsCaptureSourceRef::Window(hwnd) => {
-            mrd_capture_winrt::WinrtCapture::from_window_handle(hwnd)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))?
-        }
+        WindowsCaptureSourceRef::Window(hwnd) => (api.open)(WindowsSource::Window(hwnd))?,
         WindowsCaptureSourceRef::Display { index }
         | WindowsCaptureSourceRef::DisplayShared { index } => {
-            create_windows_monitor_capture(source_id, index)?
+            create_windows_monitor_capture(api, source_id, index)?
         }
     };
-    capture
-        .start()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    capture.start()?;
     Ok(capture)
 }
 
 #[cfg(target_os = "macos")]
-pub fn create_frame_capture(source_id: &str) -> Result<mrd_capture_macos::MacosScreenCapture> {
-    let capture = match parse_macos_capture_source_ref(source_id)? {
-        MacosCaptureSourceRef::Display { display_id } => {
-            mrd_capture_macos::MacosScreenCapture::new_display_id(display_id)
-        }
-        MacosCaptureSourceRef::Window { window_id } => {
-            mrd_capture_macos::MacosScreenCapture::new_window(window_id)
-        }
-    }
-    .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    Ok(capture)
+pub(crate) fn create_frame_capture(
+    backends: &BackendSource,
+    source_id: &str,
+) -> Result<Box<dyn MacosCapture>> {
+    (capture_api(backends)?.open)(parse_macos_capture_source_ref(source_id)?)
 }
 
 #[cfg(target_os = "macos")]
-pub fn macos_input_bounds(source: &CaptureSource) -> Result<mrd_capture_macos::MacosCaptureBounds> {
+pub(crate) fn macos_input_bounds(
+    backends: &BackendSource,
+    source: &CaptureSource,
+) -> Result<MacosCaptureBounds> {
     if source.platform != "macos" {
         anyhow::bail!("selected capture source is not a macOS source");
     }
-    let bounds = match (
-        parse_macos_capture_source_ref(&source.id)?,
-        source.source_kind.as_str(),
-    ) {
-        (MacosCaptureSourceRef::Display { display_id }, "display") => {
-            mrd_capture_macos::display_input_bounds(display_id)
-        }
-        (MacosCaptureSourceRef::Window { window_id }, "window") => {
-            mrd_capture_macos::window_input_bounds(window_id)
+    let target = parse_macos_capture_source_ref(&source.id)?;
+    match (target, source.source_kind.as_str()) {
+        (MacosCaptureSourceRef::Display { .. }, "display")
+        | (MacosCaptureSourceRef::Window { .. }, "window") => {
+            (capture_api(backends)?.source_bounds)(target)
         }
         _ => anyhow::bail!("selected macOS capture source kind does not match its id"),
-    };
-    bounds.map_err(|error| anyhow::anyhow!(error.to_string()))
-}
-
-#[cfg(target_os = "linux")]
-pub fn create_frame_capture(
-    source_id: &str,
-) -> Result<mrd_capture_pipewire::PipewireScreenCapture> {
-    if tokio::runtime::Handle::try_current().is_ok() {
-        anyhow::bail!(
-            "Linux capture creation from an async runtime must use create_frame_capture_async"
-        )
     }
-
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| anyhow::anyhow!("create Linux capture runtime failed: {error}"))?;
-    runtime.block_on(create_frame_capture_async(source_id))
 }
 
 #[cfg(target_os = "linux")]
-pub async fn create_frame_capture_async(
+pub(crate) async fn create_frame_capture_async(
+    backends: &BackendSource,
     source_id: &str,
-) -> Result<mrd_capture_pipewire::PipewireScreenCapture> {
+) -> Result<Box<dyn mrd_pipeline_core::FrameCapture + Send>> {
     validate_linux_capture_source_ref(source_id)?;
-
-    let mut capture = mrd_capture_pipewire::PipewireScreenCapture::new()
-        .map_err(|error| anyhow::anyhow!("Linux capture init failed: {error}"))?;
-    capture
-        .start_session()
-        .await
-        .map_err(|error| anyhow::anyhow!("Linux capture session start failed: {error}"))?;
-    Ok(capture)
-}
-
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-pub fn create_frame_capture(_source_id: &str) -> Result<()> {
-    anyhow::bail!("remote desktop capture is currently only available on Windows, macOS, and Linux")
+    let api = capture_api(backends)?;
+    tokio::task::spawn_blocking(api.open).await?
 }
 
 #[cfg(windows)]
@@ -216,47 +213,22 @@ enum WindowsMonitorCaptureTarget {
     Index(u32),
 }
 
-#[cfg(target_os = "macos")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MacosCaptureSourceRef {
-    Display { display_id: u32 },
-    Window { window_id: u32 },
-}
-
 #[cfg(windows)]
-fn list_capture_sources_impl() -> Result<Vec<CaptureSource>> {
-    let mut sources = list_windows_display_capture_sources();
-    let targets = mrd_capture_winrt::enumerate_window_capture_targets()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-
-    sources.extend(targets.into_iter().map(|target| CaptureSource {
-        id: format!("windows:window:0x{:X}", target.hwnd as usize),
-        platform: "windows".to_string(),
-        source_kind: "window".to_string(),
-        title: target.title,
-        class_name: target.class_name,
-        width: target.width,
-        height: target.height,
-        process_id: target.process_id,
-        app_name: None,
-        bundle_identifier: None,
-        preview_data_url: None,
-        preview_width: None,
-        preview_height: None,
-    }));
-
+fn list_capture_sources_impl(api: CaptureApi) -> Result<Vec<CaptureSource>> {
+    let mut sources = list_windows_display_capture_sources(api);
+    sources.extend((api.list_sources)()?);
     Ok(sources)
 }
 
 #[cfg(windows)]
-fn list_windows_display_capture_sources() -> Vec<CaptureSource> {
+fn list_windows_display_capture_sources(api: CaptureApi) -> Vec<CaptureSource> {
     let current_modes = crate::display_mode::current_display_modes().unwrap_or_default();
     if !current_modes.is_empty() {
-        let dxgi_device_names = mrd_capture_dxgi::enumerate_dxgi_output_targets()
+        let dxgi_device_names = (api.dxgi_device_names)()
             .map(|targets| {
                 targets
                     .into_iter()
-                    .map(|target| target.device_name.to_ascii_lowercase())
+                    .map(|device_name| device_name.to_ascii_lowercase())
                     .collect::<std::collections::BTreeSet<_>>()
             })
             .unwrap_or_default();
@@ -322,28 +294,9 @@ fn list_windows_display_capture_sources() -> Vec<CaptureSource> {
         }
     }
 
-    list_windows_winrt_display_capture_sources()
-}
-
-#[cfg(windows)]
-fn list_windows_winrt_display_capture_sources() -> Vec<CaptureSource> {
-    let Ok(count) = mrd_capture_winrt::get_monitor_count() else {
-        return Vec::new();
-    };
-
-    let mut dimensions = Vec::with_capacity(count);
-    for index in 0..count {
-        let Ok(capture) = mrd_capture_winrt::WinrtCapture::from_monitor_index(index as u32) else {
-            continue;
-        };
-        dimensions.push((
-            index as u32,
-            capture.width() as u32,
-            capture.height() as u32,
-        ));
-    }
-
-    windows_winrt_display_sources_from_indexed_dimensions(dimensions)
+    windows_winrt_display_sources_from_indexed_dimensions(
+        (api.monitor_dimensions)().unwrap_or_default(),
+    )
 }
 
 #[cfg(windows)]
@@ -397,24 +350,14 @@ fn windows_display_index_from_source_id(source_id: &str) -> Option<usize> {
 
 #[cfg(windows)]
 fn create_windows_monitor_capture(
+    api: CaptureApi,
     source_id: &str,
     fallback_index: u32,
-) -> Result<mrd_capture_winrt::WinrtCapture> {
+) -> Result<Box<dyn WindowsCapture>> {
     let device_name = crate::display_mode::display_device_name_for_source_id(source_id).ok();
     match windows_monitor_capture_target(device_name, fallback_index) {
-        WindowsMonitorCaptureTarget::DeviceName(device_name) => {
-            mrd_capture_winrt::WinrtCapture::from_monitor_device_name(&device_name).map_err(
-                |error| {
-                    anyhow::anyhow!(
-                        "WinRT monitor capture by device name '{device_name}' failed: {error}"
-                    )
-                },
-            )
-        }
-        WindowsMonitorCaptureTarget::Index(index) => {
-            mrd_capture_winrt::WinrtCapture::from_monitor_index(index)
-                .map_err(|error| anyhow::anyhow!(error.to_string()))
-        }
+        WindowsMonitorCaptureTarget::DeviceName(name) => (api.open)(WindowsSource::Monitor(&name)),
+        WindowsMonitorCaptureTarget::Index(index) => (api.open)(WindowsSource::MonitorIndex(index)),
     }
 }
 
@@ -431,126 +374,9 @@ fn windows_monitor_capture_target(
     }
 }
 
-#[cfg(target_os = "macos")]
-fn list_capture_sources_impl() -> Result<Vec<CaptureSource>> {
-    let mut sources = list_macos_display_capture_sources()?;
-    match mrd_capture_macos::enumerate_window_capture_targets() {
-        Ok(targets) => {
-            sources.extend(targets.into_iter().map(|target| CaptureSource {
-                id: format!("macos:window:0x{:X}", target.window_id),
-                platform: "macos".to_string(),
-                source_kind: "window".to_string(),
-                title: target.title,
-                class_name: "ScreenCaptureKitWindow".to_string(),
-                width: target.width,
-                height: target.height,
-                process_id: target.process_id,
-                app_name: non_empty_string(target.app_name),
-                bundle_identifier: non_empty_string(target.bundle_identifier),
-                preview_data_url: None,
-                preview_width: None,
-                preview_height: None,
-            }));
-        }
-        Err(error) if sources.is_empty() => {
-            return Err(anyhow::anyhow!(error.to_string()));
-        }
-        Err(_) => {}
-    }
-
-    Ok(sources)
-}
-
-#[cfg(target_os = "macos")]
-fn list_macos_display_capture_sources() -> Result<Vec<CaptureSource>> {
-    let targets = mrd_capture_macos::enumerate_display_capture_targets()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    Ok(targets
-        .into_iter()
-        .map(|target| CaptureSource {
-            id: format!("macos:display:0x{:X}", target.display_id),
-            platform: "macos".to_string(),
-            source_kind: "display".to_string(),
-            title: target.title,
-            class_name: "ScreenCaptureKitDisplay".to_string(),
-            width: target.width,
-            height: target.height,
-            process_id: 0,
-            app_name: Some("Display".to_string()),
-            bundle_identifier: None,
-            preview_data_url: None,
-            preview_width: None,
-            preview_height: None,
-        })
-        .collect())
-}
-
-#[cfg(target_os = "macos")]
-fn non_empty_string(value: String) -> Option<String> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn list_capture_sources_impl() -> Result<Vec<CaptureSource>> {
-    let mut sources = Vec::new();
-    let display_targets = mrd_capture_pipewire::PipewireScreenCapture::get_display_targets()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-    sources.extend(display_targets.into_iter().map(|target| CaptureSource {
-        id: format!("linux:display:{}", target.id),
-        platform: "linux".to_string(),
-        source_kind: "display".to_string(),
-        title: target.name,
-        class_name: linux_capture_backend_label().to_string(),
-        width: target.width,
-        height: target.height,
-        process_id: 0,
-        app_name: Some("Display".to_string()),
-        bundle_identifier: None,
-        preview_data_url: None,
-        preview_width: None,
-        preview_height: None,
-    }));
-
-    if let Ok(window_targets) = mrd_capture_pipewire::PipewireScreenCapture::get_window_targets() {
-        sources.extend(window_targets.into_iter().map(|target| CaptureSource {
-            id: format!("linux:window:{}", target.id),
-            platform: "linux".to_string(),
-            source_kind: "window".to_string(),
-            title: target.title,
-            class_name: linux_capture_backend_label().to_string(),
-            width: target.width,
-            height: target.height,
-            process_id: 0,
-            app_name: Some(target.app_name),
-            bundle_identifier: None,
-            preview_data_url: None,
-            preview_width: None,
-            preview_height: None,
-        }));
-    }
-
-    Ok(sources)
-}
-
-#[cfg(target_os = "linux")]
-fn linux_capture_backend_label() -> &'static str {
-    if mrd_capture_pipewire::PipewireScreenCapture::is_wayland_available() {
-        "PipeWirePortal"
-    } else if mrd_capture_pipewire::PipewireScreenCapture::is_x11_available() {
-        "X11ScreenCapture"
-    } else {
-        "LinuxFallbackCapture"
-    }
-}
-
-#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-fn list_capture_sources_impl() -> Result<Vec<CaptureSource>> {
-    anyhow::bail!("remote window capture source enumeration is currently only available on Windows, macOS, and Linux")
+#[cfg(not(windows))]
+fn list_capture_sources_impl(api: CaptureApi) -> Result<Vec<CaptureSource>> {
+    (api.list_sources)()
 }
 
 #[cfg(windows)]

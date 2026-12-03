@@ -89,6 +89,10 @@ impl OpenH264Encoder {
 }
 
 impl VideoEncoder for OpenH264Encoder {
+    fn request_keyframe(&mut self) {
+        self.encoder.force_intra_frame();
+    }
+
     fn encode(&mut self, frame: &CapturedFrame) -> Result<Vec<EncodedAccessUnit>, PipelineError> {
         validate_even_dimensions(frame.width, frame.height)?;
 

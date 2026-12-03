@@ -119,7 +119,7 @@ pub(super) fn default_lan_receiver_decoder_candidates(
     codec: LanAccessUnitCodec,
 ) -> &'static [&'static str] {
     match codec {
-        LanAccessUnitCodec::H264 => &["videotoolbox", "ffmpeg_h264", "h264_software"],
+        LanAccessUnitCodec::H264 => &["videotoolbox", "h264_software", "ffmpeg_h264"],
         LanAccessUnitCodec::Hevc => &["videotoolbox_hevc", "ffmpeg_hevc"],
         LanAccessUnitCodec::Av1 => &["software_av1"],
     }

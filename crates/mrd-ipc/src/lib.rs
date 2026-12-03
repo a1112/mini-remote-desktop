@@ -12,6 +12,7 @@ pub mod client;
 pub mod render_proxy;
 /// Transport abstractions used by IPC client/server implementations.
 pub mod transport;
+pub mod workbench;
 
 use mrd_proto::{DeviceId, SessionId};
 use serde::{Deserialize, Serialize};
@@ -1566,58 +1567,6 @@ mod wire {
         SecureDesktopControl,
     }
 
-    impl From<mrd_session::PermissionScope> for RemotePermissionScope {
-        fn from(scope: mrd_session::PermissionScope) -> Self {
-            use mrd_session::PermissionScope as Domain;
-
-            match scope {
-                Domain::ScreenView => Self::ScreenView,
-                Domain::InputPointer => Self::InputPointer,
-                Domain::InputKeyboard => Self::InputKeyboard,
-                Domain::ClipboardRead => Self::ClipboardRead,
-                Domain::ClipboardWrite => Self::ClipboardWrite,
-                Domain::FileRead => Self::FileRead,
-                Domain::FileWrite => Self::FileWrite,
-                Domain::AudioListen => Self::AudioListen,
-                Domain::AudioTalk => Self::AudioTalk,
-                Domain::DisplaySwitch => Self::DisplaySwitch,
-                Domain::DisplayMultiView => Self::DisplayMultiView,
-                Domain::PowerRestart => Self::PowerRestart,
-                Domain::PowerShutdown => Self::PowerShutdown,
-                Domain::TerminalOpen => Self::TerminalOpen,
-                Domain::PrivacyBlockLocalInput => Self::PrivacyBlockLocalInput,
-                Domain::PrivacyBlankScreen => Self::PrivacyBlankScreen,
-                Domain::SecureDesktopView => Self::SecureDesktopView,
-                Domain::SecureDesktopControl => Self::SecureDesktopControl,
-            }
-        }
-    }
-
-    impl From<RemotePermissionScope> for mrd_session::PermissionScope {
-        fn from(scope: RemotePermissionScope) -> Self {
-            match scope {
-                RemotePermissionScope::ScreenView => Self::ScreenView,
-                RemotePermissionScope::InputPointer => Self::InputPointer,
-                RemotePermissionScope::InputKeyboard => Self::InputKeyboard,
-                RemotePermissionScope::ClipboardRead => Self::ClipboardRead,
-                RemotePermissionScope::ClipboardWrite => Self::ClipboardWrite,
-                RemotePermissionScope::FileRead => Self::FileRead,
-                RemotePermissionScope::FileWrite => Self::FileWrite,
-                RemotePermissionScope::AudioListen => Self::AudioListen,
-                RemotePermissionScope::AudioTalk => Self::AudioTalk,
-                RemotePermissionScope::DisplaySwitch => Self::DisplaySwitch,
-                RemotePermissionScope::DisplayMultiView => Self::DisplayMultiView,
-                RemotePermissionScope::PowerRestart => Self::PowerRestart,
-                RemotePermissionScope::PowerShutdown => Self::PowerShutdown,
-                RemotePermissionScope::TerminalOpen => Self::TerminalOpen,
-                RemotePermissionScope::PrivacyBlockLocalInput => Self::PrivacyBlockLocalInput,
-                RemotePermissionScope::PrivacyBlankScreen => Self::PrivacyBlankScreen,
-                RemotePermissionScope::SecureDesktopView => Self::SecureDesktopView,
-                RemotePermissionScope::SecureDesktopControl => Self::SecureDesktopControl,
-            }
-        }
-    }
-
     /// Stable machine-readable remote-session reason codes.
     #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(rename_all = "snake_case")]
@@ -1689,17 +1638,6 @@ mod wire {
         PolicyChanged,
     }
 
-    impl From<&mrd_session::AuthorizationState> for RemoteAuthorizationState {
-        fn from(state: &mrd_session::AuthorizationState) -> Self {
-            match state {
-                mrd_session::AuthorizationState::Pending => Self::Authorizing,
-                mrd_session::AuthorizationState::Granted { .. } => Self::Granted,
-                mrd_session::AuthorizationState::Denied { .. } => Self::Denied,
-                mrd_session::AuthorizationState::Revoked { .. } => Self::Revoked,
-            }
-        }
-    }
-
     /// Transport route selected or attempted by a remote session.
     #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
     pub enum RemoteRouteKind {
@@ -1709,16 +1647,6 @@ mod wire {
         WebRtcDirect,
         #[serde(rename = "webrtc_relay")]
         WebRtcRelay,
-    }
-
-    impl From<mrd_session::RouteKind> for RemoteRouteKind {
-        fn from(kind: mrd_session::RouteKind) -> Self {
-            match kind {
-                mrd_session::RouteKind::LanQuic => Self::LanQuic,
-                mrd_session::RouteKind::WebRtcDirect => Self::WebRtcDirect,
-                mrd_session::RouteKind::WebRtcRelay => Self::WebRtcRelay,
-            }
-        }
     }
 
     /// Caller preference for selecting the initial remote-session route.
@@ -1745,17 +1673,6 @@ mod wire {
         Closed,
     }
 
-    impl From<&mrd_session::RouteState> for RemoteRouteState {
-        fn from(state: &mrd_session::RouteState) -> Self {
-            match state {
-                mrd_session::RouteState::Idle => Self::Idle,
-                mrd_session::RouteState::Establishing(_) => Self::Connecting,
-                mrd_session::RouteState::Active(_) => Self::Connected,
-                mrd_session::RouteState::Failed { .. } => Self::Failed,
-            }
-        }
-    }
-
     /// Explicit media lifecycle projection.
     #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(rename_all = "snake_case")]
@@ -1767,18 +1684,6 @@ mod wire {
         Paused,
         Stopped,
         Failed,
-    }
-
-    impl From<&mrd_session::MediaState> for RemoteMediaState {
-        fn from(state: &mrd_session::MediaState) -> Self {
-            match state {
-                mrd_session::MediaState::Idle => Self::Idle,
-                mrd_session::MediaState::Starting => Self::Starting,
-                mrd_session::MediaState::Streaming => Self::Streaming,
-                mrd_session::MediaState::Stopped => Self::Stopped,
-                mrd_session::MediaState::Failed { .. } => Self::Failed,
-            }
-        }
     }
 
     /// Truthful UI-facing state derived from authorization, route, and media state.
@@ -2145,6 +2050,8 @@ mod wire {
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
     #[serde(tag = "type")]
     pub enum IpcRequest {
+        /// Negotiate optional kernel features before using a newer UI operation.
+        GetKernelProtocol,
         /// Secret-free public registration and authenticated signaling health.
         GetPublicServerStatus,
         /// Secret-free temporary-password availability for this machine.
@@ -2333,6 +2240,11 @@ mod wire {
         /// Restore the display mode saved for a session.
         RestoreRemoteDisplayMode { session_id: SessionId },
         /// Attach a native render surface to a session media pipeline.
+        WatchDisplayView {
+            session_id: SessionId,
+            surface_id: String,
+        },
+        /// Bind the native presentation target for this session.
         AttachRenderSurface {
             session_id: SessionId,
             surface_id: String,
@@ -2520,6 +2432,11 @@ mod wire {
     #[allow(clippy::large_enum_variant)]
     #[serde(tag = "type")]
     pub enum IpcResponse {
+        KernelProtocol {
+            major: u16,
+            minor: u16,
+            features: Vec<String>,
+        },
         /// Public server state without device credentials or privileged session data.
         PublicServerStatus { status: PublicServerStatus },
         /// Temporary password state without any cleartext credential.

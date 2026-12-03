@@ -1,4 +1,4 @@
-use mrd_input::{InputButton, InputError, InputEvent, InputInjector, InputKey};
+use mrd_input::{InputButton, InputCapability, InputError, InputEvent, InputInjector, InputKey};
 use mrd_ipc::{
     ControlChannelLaneSnapshot, ControlChannelReliability, ControlChannelSnapshot,
     ControlInputButton, ControlInputEvent, ControlInputKey, ControlInputLane,
@@ -64,29 +64,25 @@ pub struct ControlInputRegistry {
 }
 
 impl ControlInputRegistry {
-    pub fn default_for_platform() -> Self {
-        #[cfg(windows)]
-        let injector: Box<dyn InputInjector> =
-            Box::new(mrd_input::windows::WindowsSendInputInjector::new());
-
-        #[cfg(target_os = "macos")]
-        let injector: Box<dyn InputInjector> =
-            Box::new(mrd_input::macos::MacosInputInjector::new());
-
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let injector: Box<dyn InputInjector> = Box::new(mrd_input::UnsupportedInputInjector::new(
-            "input injection is not implemented for this platform",
-        ));
-
-        Self::with_injector(injector)
+    pub(crate) fn for_backend(backends: &mrd_kernel::BackendSource) -> Self {
+        match backends.capability::<InputCapability>("input", mrd_plugin_api::INPUT) {
+            Ok(api) => Self::with_boxed_injector((api.open)()),
+            Err(error) => Self::with_injector(mrd_input::UnsupportedInputInjector::new(format!(
+                "input backend unavailable: {error}"
+            ))),
+        }
     }
 
     pub fn with_injector<I>(injector: I) -> Self
     where
         I: InputInjector + 'static,
     {
+        Self::with_boxed_injector(Box::new(injector))
+    }
+
+    fn with_boxed_injector(injector: Box<dyn InputInjector>) -> Self {
         Self {
-            injector: Box::new(injector),
+            injector,
             reliable: ControlLaneCounters::default(),
             realtime: ControlLaneCounters::default(),
             last_realtime_mouse_move_by_session: HashMap::new(),
@@ -516,7 +512,7 @@ impl ControlInputRegistry {
 
 impl Default for ControlInputRegistry {
     fn default() -> Self {
-        Self::default_for_platform()
+        Self::for_backend(&mrd_kernel::BackendSource::Installed)
     }
 }
 
@@ -639,8 +635,9 @@ async fn map_authenticated_macos_input(
         (source, profile)
     };
     let query_source = source.clone();
+    let backends = state.backends.clone();
     let bounds = tokio::task::spawn_blocking(move || {
-        crate::capture_source::macos_input_bounds(&query_source)
+        crate::capture_source::macos_input_bounds(&backends, &query_source)
     })
     .await
     .map_err(|_| InputError::Unavailable("macOS capture bounds query failed".into()))?

@@ -1,4 +1,4 @@
-use mrd_transport_quic_quinn::{QuicAuFrame, QuicMediaFrame};
+use mrd_transport_api::quic::{QuicAuFrame, QuicMediaFrame};
 use std::collections::BTreeMap;
 
 pub(crate) trait LanOrderedMediaFrame {

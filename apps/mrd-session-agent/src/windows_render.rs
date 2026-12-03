@@ -221,7 +221,21 @@ impl SelectedDecoder {
 /// Create the production H.264 decoder, preferring shared-texture NVDEC and
 /// falling back to the always-built software decoder.
 pub fn create_hybrid_h264_decoder() -> Result<SelectedDecoder, PipelineError> {
-    select_h264_decoder(mrd_decode::create_decoder)
+    select_h264_decoder(|id| create_installed_decoder(id))
+}
+
+fn create_installed_decoder(id: &str) -> Result<Box<dyn VideoDecoder>, PipelineError> {
+    use mrd_media_codec_api::HardwareCodecApi;
+    use mrd_plugin_api::CapabilityTable;
+    static CODEC: mrd_kernel::CapabilityCache<HardwareCodecApi> =
+        mrd_kernel::CapabilityCache::new(HardwareCodecApi::ID, HardwareCodecApi::ROLE);
+    if id == "h264_software" {
+        return Ok(Box::new(mrd_kernel::BackendDecoder::new()?));
+    }
+    let api = CODEC
+        .get()
+        .map_err(|e| PipelineError::message(format!("{e:#}")))?;
+    (api.decoder)(id)
 }
 
 impl fmt::Debug for SelectedDecoder {
@@ -307,7 +321,7 @@ impl RenderDecoderFactory for ProductionDecoderFactory {
         failed_backend: &str,
     ) -> Result<Option<SelectedDecoder>, PipelineError> {
         let create = |backend| {
-            mrd_decode::create_decoder(backend).map(|decoder| SelectedDecoder { backend, decoder })
+            create_installed_decoder(backend).map(|decoder| SelectedDecoder { backend, decoder })
         };
         match failed_backend {
             "nvdec_d3d11_shared" => create("nvdec")

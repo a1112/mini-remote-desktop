@@ -1,4 +1,7 @@
 use mrd_pipeline_core::{EncodedAccessUnit, VideoCodec};
+pub use mrd_transport_api::webrtc_wire::{
+    H264Profile, TransportError, DEFAULT_MAX_H264_ACCESS_UNIT_BYTES,
+};
 use rtp::{
     packet::Packet,
     packetizer::{new_packetizer, Packetizer, Payloader},
@@ -6,7 +9,6 @@ use rtp::{
 };
 use std::sync::Arc;
 use std::time::Duration;
-use thiserror::Error;
 use webrtc::{
     media::Sample,
     rtp_transceiver::rtp_codec::RTCRtpCodecCapability,
@@ -32,20 +34,13 @@ pub use config::{
 pub use control::{
     ControlChannelInfo, ControlChannels, ControlLane, BULK_LABEL, CTRL_REL_LABEL, CTRL_RT_LABEL,
 };
-pub use peer::{
+pub use mrd_transport_api::webrtc_wire::{
     IceCandidate, RestartRouteEvidence, RestartRouteToken, SessionDescription,
-    SessionDescriptionType, WebRtcPeerConnection,
+    SessionDescriptionType,
 };
+pub use peer::WebRtcPeerConnection;
 pub use probe::{probe_turn_relay, TurnRelayProbeConfig, TurnRelayProbeEvidence};
 pub use stats::{CandidateKind, SelectedCandidatePairStats};
-
-pub const DEFAULT_MAX_H264_ACCESS_UNIT_BYTES: usize = 4 * 1024 * 1024;
-
-#[derive(Debug, Error)]
-pub enum TransportError {
-    #[error("{0}")]
-    Message(String),
-}
 
 pub struct H264RtpSender {
     track: Arc<TrackLocalStaticRTP>,
@@ -97,12 +92,6 @@ pub struct Av1RtpSender {
     track: Arc<TrackLocalStaticRTP>,
     packetizer: Box<dyn Packetizer + Send + Sync>,
     frame_samples: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum H264Profile {
-    Baseline,
-    High,
 }
 
 #[derive(Debug, Clone)]

@@ -6,8 +6,9 @@
 mod app_settings;
 #[cfg(test)]
 mod benchmark;
-mod device_info;
-mod frame_sink;
+use mrd_device_registration::hardware as device_info;
+#[cfg(test)]
+use mrd_workbench::frame_sink;
 mod ipc_client;
 mod platform;
 #[cfg(test)]
@@ -17,15 +18,14 @@ mod quic_transport_harness;
 mod remote_display_surface;
 #[cfg(test)]
 mod render_host;
-mod render_probe;
 mod render_proxy;
 mod render_window_registry;
 mod resource_monitor;
 mod service_manager;
-mod test_harness;
-mod test_orchestrator;
-mod webrtc_host;
-mod webrtc_media;
+mod system_permissions;
+mod workbench_client;
+#[cfg(test)]
+use mrd_workbench::test_harness;
 
 #[cfg(test)]
 use app_settings::save_settings;
@@ -35,7 +35,6 @@ use app_settings::{
 };
 use device_info::HardwareInfo;
 use mrd_device_registration::{DeviceRegistrationRequest, DeviceRegistrationResponse};
-use mrd_pipeline_core::VideoCodec;
 use mrd_proto::SessionId;
 use remote_display_surface::{
     NativeRenderSurfaceSnapshot, NativeSurfaceControlFrameSize, NativeSurfaceRect,
@@ -113,18 +112,13 @@ struct AppState {
     ui_preferences: std::sync::Arc<UiPreferencesCache>,
     // Service lifecycle manager - controls mrd-service
     service_manager: std::sync::Arc<service_manager::ServiceManager>,
-    // Test harness for end-to-end pipeline visualization
-    test_harness: std::sync::Arc<std::sync::Mutex<test_harness::TestHarness>>,
-    // Test orchestrator - unified test execution and management
-    test_orchestrator: std::sync::Arc<test_orchestrator::TestOrchestrator>,
+    workbench: std::sync::Arc<workbench_client::WorkbenchClient>,
     // Lightweight resource sampler for the test workbench title bar
     resource_monitor: std::sync::Arc<std::sync::Mutex<ResourceMonitor>>,
     // Remote display windows: frameless web chrome plus optional native DX11 surface.
     render_window_registry: std::sync::Arc<std::sync::Mutex<RenderWindowRegistry>>,
     remote_display_surfaces: std::sync::Arc<std::sync::Mutex<RemoteDisplaySurfaceManager>>,
     render_proxy: std::sync::Arc<render_proxy::RenderProxyRegistry>,
-    // Local browser WebRTC preview host for the remote display window Web mode.
-    webrtc_host: std::sync::Arc<tokio::sync::Mutex<webrtc_host::WebrtcHost>>,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -164,19 +158,6 @@ struct ClientDiagnostics {
     service_stderr_log: String,
 }
 
-#[derive(Debug, Serialize)]
-struct BrowserWebrtcPreviewAnswer {
-    session_id: String,
-    answer_sdp: String,
-}
-
-fn ensure_rustls_crypto_provider() {
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
 /// Tauri 命令：获取硬件信息
 #[tauri::command]
 fn get_hardware_info() -> Result<HardwareInfo, String> {
@@ -193,12 +174,12 @@ async fn get_system_resource_snapshot(
     target: Option<String>,
 ) -> Result<SystemResourceSnapshot, String> {
     let service_pid = query_service_pid().await;
-    let harness_running = state.test_harness.lock().unwrap().get_metrics().is_running;
+    let workbench_pid = state.workbench.pid();
     let target_kind = target.as_deref().unwrap_or("auto");
     let (target_pid, target_name) = match target_kind {
         "display" | "rdesk" | "rdesk-display" => (Some(std::process::id()), "Rdesk display"),
         "mrd-service" | "service" => (service_pid, "mrd-service"),
-        _ if harness_running => (Some(std::process::id()), "Rdesk Workbench"),
+        _ if workbench_pid.is_some() => (workbench_pid, "Rdesk Workbench"),
         _ if service_pid.is_some() => (service_pid, "mrd-service"),
         _ => (Some(std::process::id()), "Rdesk Workbench"),
     };
@@ -474,7 +455,6 @@ fn build_remote_display_window(
     avoid_capture_source_id: Option<String>,
 ) -> Result<(), String> {
     let label = spec.label.clone();
-    let session_id = spec.session_id.0.clone();
     let (window_width, window_height) = render_window_registry::render_window_initial_inner_size();
     let window = WebviewWindowBuilder::new(app, spec.label.clone(), spec.url)
         .title(format!("Rdesk Display {}", spec.session_id.0))
@@ -493,20 +473,28 @@ fn build_remote_display_window(
         avoid_capture_source_id.as_deref(),
     ))?;
 
+    if !is_local_pipeline_preview_session(&spec.session_id.0) {
+        let registry = state.render_window_registry.clone();
+        let view_label = label.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut lease = mrd_ipc::client::IpcClient::new();
+            let request = mrd_ipc::IpcRequest::WatchDisplayView {
+                session_id: spec.session_id,
+                surface_id: spec.surface_id,
+            };
+            if matches!(
+                lease.send_request(request).await,
+                Ok(mrd_ipc::IpcResponse::Ack)
+            ) {
+                registry.lock().unwrap().hold_view_lease(view_label, lease);
+            }
+        });
+    }
     let cleanup_app = app.clone();
     let cleanup_state = state.clone();
     window.on_window_event(move |event| {
-        if matches!(
-            event,
-            tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
-        ) {
-            cleanup_remote_display_window(
-                &cleanup_app,
-                &cleanup_state,
-                &label,
-                Some(session_id.clone()),
-                "window_close",
-            );
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            cleanup_remote_display_window(&cleanup_app, &cleanup_state, &label);
         }
     });
 
@@ -727,13 +715,7 @@ fn normalize_display_name(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn cleanup_remote_display_window(
-    app: &AppHandle,
-    state: &AppState,
-    label: &str,
-    _session_id_hint: Option<String>,
-    reason: &'static str,
-) {
+fn cleanup_remote_display_window(app: &AppHandle, state: &AppState, label: &str) {
     let window = app.get_webview_window(label);
     if let Err(error) = state
         .remote_display_surfaces
@@ -750,93 +732,47 @@ fn cleanup_remote_display_window(
         .unwrap()
         .remove_window_entry(label);
 
-    let Some((session_id, remaining_windows)) = removed else {
-        return;
-    };
-    let session_id = session_id.0;
-
-    if remaining_windows == 0 {
-        if is_local_pipeline_preview_session(&session_id) {
-            stop_test_harness_async(state.test_harness.clone(), label.to_string());
+    let Some(removed) = removed else { return };
+    let session = removed.session_id.0;
+    if removed.detach_service_surface {
+        state
+            .render_proxy
+            .detach_surface(&session, &removed.surface_id);
+        if !removed.service_watches_view {
+            let session = session.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = send_detach_render_surface(session, removed.surface_id).await {
+                    eprintln!("release closed render surface: {error}");
+                }
+            });
         }
-        stop_browser_webrtc_preview_async(state.webrtc_host.clone(), session_id.clone());
-        stop_session_async(session_id, reason);
+    }
+    if removed.remaining_windows == 0
+        && !removed.service_watches_view
+        && !is_local_pipeline_preview_session(&session)
+    {
+        let session = session.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = release_native_surface_control_binding(&session).await {
+                tracing::debug!(%error, "release input on final display detach");
+            }
+        });
+    }
+    if removed.remaining_windows == 0 && state.workbench.pid().is_some() {
+        let workbench = state.workbench.clone();
+        tauri::async_runtime::spawn(async move {
+            if is_local_pipeline_preview_session(&session) {
+                let _ = workbench
+                    .call_if_running(serde_json::json!({"command":"test_harness_stop"}))
+                    .await;
+            }
+            let _ = workbench.call_if_running(serde_json::json!({"command":"browser_webrtc_preview_stop","session_id":session})).await;
+        });
     }
 }
 
 fn is_local_pipeline_preview_session(session_id: &str) -> bool {
     session_id == "local-preview" || session_id.starts_with("local-display-test")
-}
-
-fn stop_test_harness_async(
-    harness: std::sync::Arc<std::sync::Mutex<test_harness::TestHarness>>,
-    label: String,
-) {
-    std::thread::spawn(move || {
-        if let Err(error) = harness.lock().unwrap().stop() {
-            eprintln!("test harness cleanup failed for {label}: {error}");
-        }
-    });
-}
-
-fn stop_browser_webrtc_preview_async(
-    host: std::sync::Arc<tokio::sync::Mutex<webrtc_host::WebrtcHost>>,
-    session_id: String,
-) {
-    std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Runtime::new() else {
-            eprintln!("create runtime for browser webrtc preview cleanup failed: {session_id}");
-            return;
-        };
-
-        rt.block_on(async move {
-            let session_id = SessionId(session_id);
-            let mut host = host.lock().await;
-            if host.snapshot(&session_id).is_some() {
-                if let Err(error) = host.close_session(&session_id).await {
-                    eprintln!(
-                        "browser webrtc preview cleanup failed for {}: {error}",
-                        session_id.0
-                    );
-                }
-            }
-        });
-    });
-}
-
-fn stop_session_async(session_id: String, reason: &'static str) {
-    std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Runtime::new() else {
-            eprintln!("create runtime for session cleanup failed: {session_id}");
-            return;
-        };
-
-        rt.block_on(async move {
-            use mrd_ipc::{IpcRequest, IpcResponse};
-            let mut client = mrd_ipc::client::IpcClient::new();
-            match client
-                .send_request(IpcRequest::StopSession {
-                    session_id: SessionId(session_id.clone()),
-                })
-                .await
-            {
-                Ok(IpcResponse::SessionStopped { .. }) => {}
-                Ok(IpcResponse::Error { code, message }) => {
-                    eprintln!(
-                        "stop session on {reason} failed for {session_id}: {code}: {message}"
-                    );
-                }
-                Ok(_) => {
-                    eprintln!(
-                        "stop session on {reason} returned unexpected response for {session_id}"
-                    );
-                }
-                Err(error) => {
-                    eprintln!("stop session on {reason} failed for {session_id}: {error}");
-                }
-            }
-        });
-    });
 }
 
 #[tauri::command]
@@ -865,15 +801,10 @@ fn current_remote_display_window_context(
 }
 
 #[tauri::command]
-fn close_remote_display_window(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    label: String,
-) -> Result<(), String> {
+fn close_remote_display_window(app: AppHandle, label: String) -> Result<(), String> {
     let window = app
         .get_webview_window(&label)
         .ok_or_else(|| format!("remote display window not found: {label}"))?;
-    cleanup_remote_display_window(&app, state.inner(), &label, None, "window_close_command");
     window
         .close()
         .map_err(|error| format!("close remote display window failed: {error}"))
@@ -892,128 +823,21 @@ async fn browser_webrtc_preview_start(
     h264_profile: Option<String>,
     bitrate_mbps: Option<u32>,
     source_id: Option<String>,
-) -> Result<BrowserWebrtcPreviewAnswer, String> {
-    ensure_rustls_crypto_provider();
-
-    // The Tauri preview sender consumes encoded access units from the already
-    // running local test harness. Width/height/bitrate/source are applied when
-    // that harness run is started from the frontend.
-    let _ = (width, height, bitrate_mbps, source_id);
-    let session_id = SessionId(session_id);
-    let fps = fps.unwrap_or(60).clamp(1, 144);
-    let h264_profile = h264_profile.unwrap_or_else(|| "baseline".to_string());
-    let codec = browser_webrtc_preview_codec_from_label(codec.as_deref())?;
-    let encoded_access_units = state
-        .test_harness
-        .lock()
-        .unwrap()
-        .subscribe_encoded_access_units();
-    let mut host = state.webrtc_host.lock().await;
-    match codec {
-        VideoCodec::H264 => {
-            host.prepare_browser_h264_sender(session_id.clone(), fps, &h264_profile)
-                .await?;
-        }
-        VideoCodec::Hevc => {
-            host.prepare_browser_hevc_sender(session_id.clone(), fps)
-                .await?;
-        }
-        VideoCodec::Av1 => {
-            host.prepare_browser_av1_sender(session_id.clone(), fps)
-                .await?;
-        }
-        VideoCodec::Vvc => {
-            return Err(
-                "browser WebRTC preview does not support H.266/VVC in current browsers".to_string(),
-            );
-        }
-    }
-    host.apply_remote_offer(session_id.clone(), offer_sdp)
-        .await?;
-    let answer = host.create_answer(session_id.clone()).await?;
-    host.start_encoded_access_unit_sender_with_codec(
-        session_id,
-        fps,
-        codec,
-        &h264_profile,
-        encoded_access_units,
-    )
-    .await?;
-
-    Ok(BrowserWebrtcPreviewAnswer {
-        session_id: answer.session_id.0,
-        answer_sdp: answer.sdp,
-    })
-}
-
-fn browser_webrtc_preview_codec_from_label(codec: Option<&str>) -> Result<VideoCodec, String> {
-    match codec
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        None | Some("h264" | "h.264" | "avc" | "avc1") => Ok(VideoCodec::H264),
-        Some("hevc" | "h265" | "h.265" | "hev1" | "hvc1") => Ok(VideoCodec::Hevc),
-        Some("av1") => Ok(VideoCodec::Av1),
-        Some("vvc" | "h266" | "h.266") => {
-            Err("browser WebRTC preview does not support H.266/VVC in current browsers".to_string())
-        }
-        Some(other) => Err(format!("unsupported browser WebRTC preview codec: {other}")),
-    }
-}
-
-#[cfg(test)]
-mod browser_webrtc_preview_tests {
-    use super::*;
-
-    #[test]
-    fn browser_webrtc_preview_codec_labels_parse_h264_and_hevc() {
-        assert_eq!(
-            browser_webrtc_preview_codec_from_label(None).unwrap(),
-            VideoCodec::H264
-        );
-        assert_eq!(
-            browser_webrtc_preview_codec_from_label(Some("h265")).unwrap(),
-            VideoCodec::Hevc
-        );
-        assert_eq!(
-            browser_webrtc_preview_codec_from_label(Some("h.265")).unwrap(),
-            VideoCodec::Hevc
-        );
-        assert_eq!(
-            browser_webrtc_preview_codec_from_label(Some("hevc")).unwrap(),
-            VideoCodec::Hevc
-        );
-    }
-
-    #[test]
-    fn browser_webrtc_preview_codec_labels_parse_av1() {
-        assert_eq!(
-            browser_webrtc_preview_codec_from_label(Some("av1")).unwrap(),
-            VideoCodec::Av1
-        );
-    }
-
-    #[test]
-    fn browser_webrtc_preview_codec_rejects_vvc() {
-        let error = browser_webrtc_preview_codec_from_label(Some("h266")).unwrap_err();
-
-        assert!(error.contains("H.266/VVC"));
-    }
+) -> Result<serde_json::Value, String> {
+    state.workbench.call(serde_json::json!({"command": "browser_webrtc_preview_start", "session_id": session_id, "offer_sdp": offer_sdp, "fps": fps, "width": width, "height": height, "codec": codec, "h264_profile": h264_profile, "bitrate_mbps": bitrate_mbps, "source_id": source_id})).await
 }
 
 #[tauri::command]
 async fn browser_webrtc_preview_stop(
     state: tauri::State<'_, AppState>,
     session_id: String,
-) -> Result<(), String> {
-    let session_id = SessionId(session_id);
-    let mut host = state.webrtc_host.lock().await;
-    if host.snapshot(&session_id).is_some() {
-        host.close_session(&session_id).await?;
-    }
-    Ok(())
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(
+            serde_json::json!({"command": "browser_webrtc_preview_stop", "session_id": session_id}),
+        )
+        .await
 }
 
 // Tauri derives the stable IPC field names from this command signature.
@@ -1420,12 +1244,13 @@ fn native_surface_control_binding_for_label(
         .map_err(|error| format!("native surface input binding read failed: {error}"))
 }
 
-#[cfg(windows)]
 async fn release_native_surface_control_binding(session_id: &str) -> Result<(), String> {
     use mrd_ipc::{ControlInputEvent, IpcRequest, IpcResponse, RemoteReasonCode};
 
-    let endpoint = mrd_ipc::transport::IpcEndpoint::service_from_env_or_default();
-    let mut client = mrd_ipc::client::IpcClient::with_endpoint(endpoint);
+    #[cfg(windows)]
+    let mut client = mrd_ipc::client::IpcClient::product();
+    #[cfg(not(windows))]
+    let mut client = mrd_ipc::client::IpcClient::new();
     let response = client
         .send_request(IpcRequest::SendControlInput {
             session_id: SessionId(session_id.to_string()),
@@ -1500,6 +1325,20 @@ async fn send_attach_render_surface(
     use mrd_ipc::{IpcRequest, IpcResponse};
 
     let mut client = mrd_ipc::client::IpcClient::new();
+    let (backend, window_handle) = if backend == "macos" {
+        let version = client
+            .send_request(IpcRequest::GetKernelProtocol)
+            .await
+            .map_err(|error| error.to_string())?;
+        if !matches!(version, IpcResponse::KernelProtocol { major: 1, features, .. }
+            if features.iter().any(|feature| feature == "decoded_frame_proxy"))
+        {
+            return Err("后台服务需要升级才能连接原生显示窗口".into());
+        }
+        ("macos_frames".to_owned(), None)
+    } else {
+        (backend, window_handle)
+    };
     let response = client
         .send_request(IpcRequest::AttachRenderSurface {
             session_id: SessionId(session_id),
@@ -3615,141 +3454,72 @@ fn reset_ffmpeg_settings_at_path(settings_path: &std::path::Path) -> Result<AppS
 // ============================================================================
 
 #[tauri::command]
-async fn test_harness_start(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let test_harness = state.test_harness.clone();
-    tokio::task::spawn_blocking(move || {
-        test_harness
-            .lock()
-            .unwrap()
-            .start_replacing_existing()
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+async fn test_harness_start(
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_harness_start"}))
+        .await
 }
 
 #[tauri::command]
-async fn test_harness_stop(state: tauri::State<'_, AppState>) -> Result<(), String> {
-    let test_harness = state.test_harness.clone();
-    tokio::task::spawn_blocking(move || {
-        test_harness
-            .lock()
-            .unwrap()
-            .stop()
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+async fn test_harness_stop(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_harness_stop"}))
+        .await
 }
 
 #[tauri::command]
-fn test_harness_set_chain(state: tauri::State<'_, AppState>, chain: String) -> Result<(), String> {
-    use test_harness::TestChain;
-    let parsed = match chain.as_str() {
-        "capture_only" => TestChain::CaptureOnly,
-        "nvenc_nvdec" => TestChain::NvencNvdec,
-        "nvenc_only" => TestChain::NvencOnly,
-        "openh264" => TestChain::OpenH264,
-        _ => return Err(format!("未知的测试链路: {}", chain)),
-    };
-    state.test_harness.lock().unwrap().set_chain(parsed);
-    Ok(())
+async fn test_harness_set_chain(
+    state: tauri::State<'_, AppState>,
+    chain: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_harness_set_chain", "chain": chain}))
+        .await
 }
 
 #[tauri::command]
-fn test_harness_set_custom(
+async fn test_harness_set_custom(
     state: tauri::State<'_, AppState>,
     capture: String,
     encoder: String,
     decoder: String,
-) -> Result<(), String> {
-    use test_harness::{CaptureType, DecoderType, EncoderType, TestChain};
-
-    let capture = match capture.as_str() {
-        "dxgi" => CaptureType::Dxgi,
-        "winrt" => CaptureType::Winrt,
-        "macos" => CaptureType::Macos,
-        #[cfg(target_os = "linux")]
-        "linux" => CaptureType::Linux,
-        "synthetic" => CaptureType::Synthetic,
-        _ => return Err(format!("Unsupported capture type: {}", capture)),
-    };
-    let encoder = match encoder.as_str() {
-        "none" => EncoderType::None,
-        "nvenc_h264" => EncoderType::NvencH264,
-        "nvenc_av1" => EncoderType::NvencAv1,
-        "nvenc_hevc" | "hevc" => EncoderType::NvencHevc,
-        "nvenc_hevc_main10" | "hevc_main10" | "hevc-main10" => EncoderType::NvencHevcMain10,
-        "openh264" | "software_h264" | "h264_software" | "software-h264" | "h264-software"
-        | "sw_h264" => EncoderType::OpenH264,
-        "videotoolbox_h264" | "videotoolbox" => EncoderType::VideoToolboxH264,
-        "videotoolbox_hevc" => EncoderType::VideoToolboxHevc,
-        _ => return Err(format!("Unsupported encoder type: {}", encoder)),
-    };
-    let decoder = match decoder.as_str() {
-        "none" => DecoderType::None,
-        "nvdec" => DecoderType::Nvdec,
-        "software" | "software_h264" | "h264_software" | "software-h264" | "h264-software"
-        | "openh264" => DecoderType::Software,
-        "ffmpeg_vvc" | "vvc_ffmpeg" | "ffmpeg_h266" | "h266_ffmpeg" => DecoderType::FfmpegVvc,
-        "linux_h264" | "gstreamer_h264" | "vaapi_h264" => DecoderType::LinuxH264,
-        "linux_hevc" | "gstreamer_hevc" | "vaapi_hevc" => DecoderType::LinuxHevc,
-        "linux_hevc_main10" | "gstreamer_hevc_main10" | "vaapi_hevc_main10" => {
-            DecoderType::LinuxHevcMain10
-        }
-        "videotoolbox" => DecoderType::VideoToolbox,
-        _ => return Err(format!("Unsupported decoder type: {}", decoder)),
-    };
-
-    state
-        .test_harness
-        .lock()
-        .unwrap()
-        .set_chain(TestChain::Custom {
-            capture,
-            encoder,
-            decoder,
-        });
-    Ok(())
+) -> Result<serde_json::Value, String> {
+    state.workbench.call(serde_json::json!({"command": "test_harness_set_custom", "capture": capture, "encoder": encoder, "decoder": decoder})).await
 }
 
 #[tauri::command]
-fn test_harness_get_chain(state: tauri::State<'_, AppState>) -> String {
-    use test_harness::TestChain;
-    match state.test_harness.lock().unwrap().get_chain() {
-        TestChain::CaptureOnly => "capture_only".to_string(),
-        TestChain::NvencNvdec => "nvenc_nvdec".to_string(),
-        TestChain::NvencOnly => "nvenc_only".to_string(),
-        TestChain::OpenH264 => "openh264".to_string(),
-        #[cfg(target_os = "linux")]
-        TestChain::LinuxOpenh264 => "linux_openh264".to_string(),
-        TestChain::Custom { .. } => "custom".to_string(),
-    }
+async fn test_harness_get_chain(
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_harness_get_chain"}))
+        .await
 }
 
 #[tauri::command]
 async fn test_harness_get_metrics(
     state: tauri::State<'_, AppState>,
-) -> Result<test_harness::HarnessMetrics, String> {
-    let test_harness = state.test_harness.clone();
-    tokio::task::spawn_blocking(move || Ok(test_harness.lock().unwrap().get_metrics()))
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_harness_get_metrics"}))
         .await
-        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 async fn test_harness_get_comparison_result(
     state: tauri::State<'_, AppState>,
-) -> Result<mrd_observability::PipelineComparisonResult, String> {
-    let test_harness = state.test_harness.clone();
-    tokio::task::spawn_blocking(move || {
-        Ok(test_harness
-            .lock()
-            .unwrap()
-            .get_pipeline_comparison_result())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_harness_get_comparison_result"}))
+        .await
 }
 
 #[cfg(test)]
@@ -3773,49 +3543,64 @@ mod frame_encoding_tests {
 
 /// List all available test scenarios
 #[tauri::command]
-fn test_list_scenarios(state: tauri::State<'_, AppState>) -> Vec<test_orchestrator::TestScenario> {
-    state.test_orchestrator.list_scenarios()
+async fn test_list_scenarios(
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_list_scenarios"}))
+        .await
 }
 
 /// Get environment capabilities
 #[tauri::command]
 async fn test_get_capabilities(
     state: tauri::State<'_, AppState>,
-) -> Result<test_orchestrator::EnvironmentSnapshot, String> {
-    let orchestrator = state.test_orchestrator.clone();
-    tokio::task::spawn_blocking(move || orchestrator.get_capabilities().map_err(|e| e.to_string()))
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_get_capabilities"}))
         .await
-        .map_err(|e| e.to_string())?
 }
 
 /// List visible top-level windows that can be used as platform capture targets.
 #[tauri::command]
-fn test_list_window_capture_targets() -> Result<Vec<test_orchestrator::WindowCaptureTarget>, String>
-{
-    test_orchestrator::list_window_capture_targets().map_err(|e| e.to_string())
+async fn test_list_window_capture_targets(
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_list_window_capture_targets"}))
+        .await
 }
 
 /// Legacy preview command. Image payloads are disabled; returns target metadata only.
 #[tauri::command]
-fn test_list_window_capture_targets_with_previews(
+async fn test_list_window_capture_targets_with_previews(
+    state: tauri::State<'_, AppState>,
     limit: Option<usize>,
-) -> Result<Vec<test_orchestrator::WindowCaptureTarget>, String> {
-    test_orchestrator::list_window_capture_targets_with_previews(limit).map_err(|e| e.to_string())
+) -> Result<serde_json::Value, String> {
+    state.workbench.call(serde_json::json!({"command": "test_list_window_capture_targets_with_previews", "limit": limit})).await
 }
 
 /// List cross-platform screen sharing sources.
 #[tauri::command]
-fn test_list_capture_share_sources(
-) -> Result<Vec<test_orchestrator::CaptureShareSourceTarget>, String> {
-    test_orchestrator::list_capture_share_sources().map_err(|e| e.to_string())
+async fn test_list_capture_share_sources(
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_list_capture_share_sources"}))
+        .await
 }
 
 /// List cross-platform screen sharing sources and attach best-effort window previews.
 #[tauri::command]
-fn test_list_capture_share_sources_with_previews(
+async fn test_list_capture_share_sources_with_previews(
+    state: tauri::State<'_, AppState>,
     limit: Option<usize>,
-) -> Result<Vec<test_orchestrator::CaptureShareSourceTarget>, String> {
-    test_orchestrator::list_capture_share_sources_with_previews(limit).map_err(|e| e.to_string())
+) -> Result<serde_json::Value, String> {
+    state.workbench.call(serde_json::json!({"command": "test_list_capture_share_sources_with_previews", "limit": limit})).await
 }
 
 /// Start a test run
@@ -3823,131 +3608,134 @@ fn test_list_capture_share_sources_with_previews(
 async fn test_start_run(
     state: tauri::State<'_, AppState>,
     scenario_id: String,
-    config: test_orchestrator::TestConfigData,
-) -> Result<String, String> {
-    let orchestrator = state.test_orchestrator.clone();
-    tokio::task::spawn_blocking(move || {
-        orchestrator
-            .start_run(scenario_id, config)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    config: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    state.workbench.call(serde_json::json!({"command": "test_start_run", "scenario_id": scenario_id, "config": config})).await
 }
 
 #[tauri::command]
 async fn test_record_external_run(
     state: tauri::State<'_, AppState>,
-    record: test_orchestrator::ExternalTestRunRecord,
-) -> Result<String, String> {
-    let orchestrator = state.test_orchestrator.clone();
-    tokio::task::spawn_blocking(move || {
-        orchestrator
-            .record_external_run(record)
-            .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    record: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_record_external_run", "record": record}))
+        .await
 }
 
 /// Stop a test run
 #[tauri::command]
-async fn test_stop_run(state: tauri::State<'_, AppState>, run_id: String) -> Result<(), String> {
-    let orchestrator = state.test_orchestrator.clone();
-    tokio::task::spawn_blocking(move || orchestrator.stop_run(&run_id).map_err(|e| e.to_string()))
+async fn test_stop_run(
+    state: tauri::State<'_, AppState>,
+    run_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_stop_run", "run_id": run_id}))
         .await
-        .map_err(|e| e.to_string())?
 }
 
 /// List test runs
 #[tauri::command]
-fn test_list_runs(
+async fn test_list_runs(
     state: tauri::State<'_, AppState>,
     scenario_id: Option<String>,
     status: Option<String>,
     limit: Option<usize>,
-) -> Vec<test_orchestrator::TestRun> {
-    state
-        .test_orchestrator
-        .list_runs(scenario_id, status, limit)
+) -> Result<serde_json::Value, String> {
+    state.workbench.call(serde_json::json!({"command": "test_list_runs", "scenario_id": scenario_id, "status": status, "limit": limit})).await
 }
 
 /// Get a test run
 #[tauri::command]
-fn test_get_run(
+async fn test_get_run(
     state: tauri::State<'_, AppState>,
     run_id: String,
-) -> Option<test_orchestrator::TestRun> {
-    state.test_orchestrator.get_run(&run_id)
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_get_run", "run_id": run_id}))
+        .await
 }
 
 /// Get run events
 #[tauri::command]
-fn test_get_run_events(
+async fn test_get_run_events(
     state: tauri::State<'_, AppState>,
     run_id: String,
-) -> Vec<test_orchestrator::TestStageEvent> {
-    state.test_orchestrator.get_run_events(&run_id)
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_get_run_events", "run_id": run_id}))
+        .await
 }
 
 /// Get run metrics
 #[tauri::command]
-fn test_get_run_metrics(
+async fn test_get_run_metrics(
     state: tauri::State<'_, AppState>,
     run_id: String,
-) -> std::collections::HashMap<String, test_orchestrator::MetricSeries> {
-    state.test_orchestrator.get_run_metrics(&run_id)
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_get_run_metrics", "run_id": run_id}))
+        .await
 }
 
 /// Get run artifacts
 #[tauri::command]
-fn test_get_run_artifacts(
+async fn test_get_run_artifacts(
     state: tauri::State<'_, AppState>,
     run_id: String,
-) -> Vec<test_orchestrator::Artifact> {
-    state.test_orchestrator.get_run_artifacts(&run_id)
+) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_get_run_artifacts", "run_id": run_id}))
+        .await
 }
 
 /// Get a test run with persisted telemetry.
 #[tauri::command]
-fn test_get_run_telemetry(
+async fn test_get_run_telemetry(
     state: tauri::State<'_, AppState>,
     run_id: String,
-    query: Option<mrd_test_telemetry::TelemetryQuery>,
-) -> Result<mrd_test_telemetry::TelemetryBundle, String> {
-    state
-        .test_orchestrator
-        .get_run_telemetry(&run_id, query.unwrap_or_default())
-        .map_err(|error| error.to_string())
+    query: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+    state.workbench.call(serde_json::json!({"command": "test_get_run_telemetry", "run_id": run_id, "query": query})).await
 }
 
 /// List test presets
 #[tauri::command]
-fn test_list_presets(state: tauri::State<'_, AppState>) -> Vec<test_orchestrator::TestPreset> {
-    state.test_orchestrator.list_presets()
+async fn test_list_presets(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    state
+        .workbench
+        .call(serde_json::json!({"command": "test_list_presets"}))
+        .await
 }
 
 /// Save a test preset
 #[tauri::command]
-fn test_save_preset(
+async fn test_save_preset(
     state: tauri::State<'_, AppState>,
     name: String,
     description: String,
     scenario_id: String,
-    config: test_orchestrator::TestConfigData,
-) -> String {
-    state
-        .test_orchestrator
-        .save_preset(name, description, scenario_id, config)
+    config: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    state.workbench.call(serde_json::json!({"command": "test_save_preset", "name": name, "description": description, "scenario_id": scenario_id, "config": config})).await
 }
 
 /// Delete a test preset
 #[tauri::command]
-fn test_delete_preset(state: tauri::State<'_, AppState>, preset_id: String) -> Result<(), String> {
+async fn test_delete_preset(
+    state: tauri::State<'_, AppState>,
+    preset_id: String,
+) -> Result<serde_json::Value, String> {
     state
-        .test_orchestrator
-        .delete_preset(&preset_id)
-        .map_err(|e| e.to_string())
+        .workbench
+        .call(serde_json::json!({"command": "test_delete_preset", "preset_id": preset_id}))
+        .await
 }
 
 fn main_window(app: &AppHandle) -> Result<WebviewWindow, String> {
@@ -4887,12 +4675,6 @@ fn main() {
         service_manager::ServiceManager::new().expect("failed to create ServiceManager"),
     );
 
-    // Create test harness for end-to-end pipeline visualization
-    let test_harness = std::sync::Arc::new(std::sync::Mutex::new(
-        test_harness::TestHarness::new().expect("failed to create TestHarness"),
-    ));
-
-    // Create test orchestrator
     let telemetry_root = settings_path
         .parent()
         .map(|path| path.join("test-telemetry"))
@@ -4901,20 +4683,18 @@ fn main() {
                 .join("mini-remote-desktop")
                 .join("test-telemetry")
         });
-    let test_orchestrator = std::sync::Arc::new(
-        test_orchestrator::TestOrchestrator::new_with_telemetry_store(
-            test_harness.clone(),
-            mrd_test_telemetry::TelemetryStore::from_env_or_dir(telemetry_root),
-        ),
-    );
+    let workbench = std::sync::Arc::new(workbench_client::WorkbenchClient::new(
+        service_manager
+            .service_exe_path()
+            .with_file_name(format!("mrd-workbench{}", std::env::consts::EXE_SUFFIX)),
+        telemetry_root,
+    ));
     let resource_monitor = std::sync::Arc::new(std::sync::Mutex::new(ResourceMonitor::new()));
     let render_window_registry =
         std::sync::Arc::new(std::sync::Mutex::new(RenderWindowRegistry::default()));
     let remote_display_surfaces =
         std::sync::Arc::new(std::sync::Mutex::new(RemoteDisplaySurfaceManager::default()));
     let render_proxy = std::sync::Arc::new(render_proxy::RenderProxyRegistry::default());
-    let webrtc_host =
-        std::sync::Arc::new(tokio::sync::Mutex::new(webrtc_host::WebrtcHost::default()));
 
     let Some(single_instance_listener) = claim_single_instance() else {
         return;
@@ -4932,13 +4712,11 @@ fn main() {
             settings_path,
             ui_preferences: std::sync::Arc::new(UiPreferencesCache::from_settings(&settings)),
             service_manager,
-            test_harness,
-            test_orchestrator,
+            workbench,
             resource_monitor,
             render_window_registry,
             remote_display_surfaces,
             render_proxy,
-            webrtc_host,
         })
         .on_menu_event(|app, event| {
             if let Some(action) = tray_action_from_menu_id(event.id().as_ref()) {
@@ -4986,7 +4764,21 @@ fn main() {
                 }
 
                 let app_handle_for_close = app.handle().clone();
+                #[cfg(target_os = "macos")]
+                let window_for_corners = main_window.clone();
                 main_window.on_window_event(move |event| {
+                    #[cfg(target_os = "macos")]
+                    if matches!(
+                        event,
+                        tauri::WindowEvent::Resized(_)
+                            | tauri::WindowEvent::ScaleFactorChanged { .. }
+                    ) {
+                        if let Err(error) =
+                            platform::update_macos_window_corners(&window_for_corners)
+                        {
+                            eprintln!("failed to update main window corners: {error}");
+                        }
+                    }
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         if APP_IS_QUITTING.load(Ordering::SeqCst) {
                             return;
@@ -5056,6 +4848,7 @@ fn main() {
             close_window,
             set_window_decorations,
             apply_native_chrome,
+            system_permissions::open_system_permission_settings,
             open_remote_display_window,
             list_remote_display_windows,
             current_remote_display_window_context,

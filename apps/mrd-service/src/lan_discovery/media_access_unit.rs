@@ -1,6 +1,6 @@
 use anyhow::Result;
 use mrd_ipc::MediaProfile;
-use mrd_transport_quic_quinn::QuicMediaCodec;
+use mrd_transport_api::quic::QuicMediaCodec;
 
 use super::{
     normalize_lan_codec_name, LAN_MEDIA_CODEC_AV1, LAN_MEDIA_CODEC_H264, LAN_MEDIA_CODEC_HEVC,

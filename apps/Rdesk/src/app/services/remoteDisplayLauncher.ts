@@ -38,56 +38,6 @@ export type RemoteApplicationCatalogResult = {
 
 const randomToken = () => Math.random().toString(36).slice(2, 8);
 
-const DEFAULT_REMOTE_MEDIA_PROFILE: MediaProfile = {
-  width: 1920,
-  height: 1080,
-  fps: 60,
-  bitrate_mbps: 20,
-  codec: "hevc",
-  codec_profile: "main",
-  bit_depth: 8,
-  chroma_subsampling: "4:2:0",
-  pixel_format: "nv12",
-  hdr_enabled: false,
-  color_mode: "full",
-  color_pipeline: "sdr8",
-};
-
-const DEFAULT_REMOTE_MACOS_HEVC_MEDIA_PROFILE: MediaProfile = {
-  width: 2560,
-  height: 1440,
-  fps: 144,
-  bitrate_mbps: 40,
-  codec: "hevc",
-  codec_profile: "main",
-  bit_depth: 8,
-  chroma_subsampling: "4:2:0",
-  pixel_format: "nv12",
-  hdr_enabled: false,
-  color_mode: "full",
-  color_pipeline: "sdr8",
-};
-
-function defaultRemoteMediaProfileForTarget(targetOs?: string): MediaProfile {
-  return isMacOsTarget(targetOs)
-    ? { ...DEFAULT_REMOTE_MACOS_HEVC_MEDIA_PROFILE }
-    : { ...DEFAULT_REMOTE_MEDIA_PROFILE };
-}
-
-function isMacOsTarget(targetOs?: string): boolean {
-  const normalized = (targetOs ?? "").trim().toLowerCase();
-  return (
-    normalized === "mac" ||
-    normalized.includes("macos") ||
-    normalized.includes("mac os") ||
-    normalized.includes("macintel") ||
-    normalized.includes("macintosh") ||
-    normalized.includes("darwin") ||
-    normalized.includes("osx") ||
-    normalized.includes("os x")
-  );
-}
-
 export type RemoteDisplayLaunchOptions = {
   transportKind?: TransportKind;
   sessionId?: string;
@@ -142,11 +92,7 @@ export async function launchRemoteDisplayForDevice(
   const sessionId =
     options?.sessionId ??
     createSessionId(targetIsLocal ? "local-display-test" : `p2p-${transportKind}`);
-  const lanRequestedProfile =
-    !targetIsLocal && options?.lanP2P
-      ? (options?.requestedProfile ??
-        defaultRemoteMediaProfileForTarget(options?.targetOs))
-      : undefined;
+  const lanRequestedProfile = options?.lanP2P ? options?.requestedProfile : undefined;
 
   if (!tauriRuntime) {
     if (!options?.localTest) {
@@ -221,9 +167,6 @@ export async function launchRemoteDisplayForDevice(
   };
   if (captureSourceSelection) {
     windowParams.captureSourceId = captureSourceSelection.source.id;
-  }
-  if (lanRequestedProfile) {
-    windowParams.requestedProfile = lanRequestedProfile;
   }
   const windowResult = await openRemoteDisplayWindow(windowParams);
   if (!windowResult.ok) {
@@ -313,14 +256,12 @@ export async function launchRemoteApplicationForDevice(
     const streaming = await waitForRemoteSessionStreaming(sessionId);
     assertRemoteApplicationSession(streaming, targetDeviceId);
     captureSourceSelection = await selectRemoteCaptureSource(sessionId, sourceId);
-    const requestedProfile =
-      options?.requestedProfile ?? defaultRemoteMediaProfileForTarget(options?.targetOs);
     const windowParams: Parameters<typeof openRemoteDisplayWindow>[0] = {
       sessionId,
       captureSourceId: captureSourceSelection.source.id,
     };
-    if (requestedProfile) {
-      windowParams.requestedProfile = requestedProfile;
+    if (options?.requestedProfile) {
+      windowParams.requestedProfile = options.requestedProfile;
     }
     windowResult = await openRemoteDisplayWindow(windowParams);
     if (!windowResult.ok) {

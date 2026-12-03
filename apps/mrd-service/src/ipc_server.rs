@@ -16,6 +16,13 @@ mod accept_loop;
 mod audit;
 mod connection;
 mod dispatch;
+pub(crate) mod display_views;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    Ipc,
+    EmbeddedHost,
+}
 #[cfg(windows)]
 mod product;
 
@@ -142,6 +149,47 @@ impl IpcServer {
     /// Handle an IPC request and return a response
     pub async fn handle_request(&self, request: IpcRequest) -> IpcResponse {
         dispatch::dispatch_request(self, request).await
+    }
+
+    /// Dispatch from the owner of a private embedded runtime. There is no listener on this path.
+    /// The host owns consent presentation. The shared dispatcher still enforces durable audit,
+    /// session grants, exact scopes, policy revisions and admission.
+    pub(crate) async fn handle_embedded(&self, request: IpcRequest) -> IpcResponse {
+        match request {
+            IpcRequest::GetKernelProtocol
+            | IpcRequest::ListDevices
+            | IpcRequest::LanDiscoverySnapshot
+            | IpcRequest::RefreshLanDiscovery
+            | IpcRequest::CapabilitySnapshot
+            | IpcRequest::ListLanPairingCandidates
+            | IpcRequest::ApproveLanPairing { .. }
+            | IpcRequest::RequestRemoteSession { .. }
+            | IpcRequest::RespondToConsent { .. }
+            | IpcRequest::SubscribeSessionEvents { .. }
+            | IpcRequest::GetRemoteSession { .. }
+            | IpcRequest::GetRouteEvidence { .. }
+            | IpcRequest::ListTrustedDevices { .. }
+            | IpcRequest::ChangeSessionPermissions { .. }
+            | IpcRequest::StopSession { .. } => {
+                self.dispatch_request_inner(request, Caller::EmbeddedHost)
+                    .await
+            }
+            IpcRequest::SendControlInput { ref session_id, .. }
+                if self
+                    .app_state
+                    .session_authorizations
+                    .snapshot(session_id)
+                    .await
+                    .is_some() =>
+            {
+                self.dispatch_request_inner(request, Caller::EmbeddedHost)
+                    .await
+            }
+            _ => IpcResponse::Error {
+                code: "E_SDK_COMMAND_DENIED".into(),
+                message: "This command is outside the embedded session API".into(),
+            },
+        }
     }
 
     /// Get access to the app state (for testing/integration)

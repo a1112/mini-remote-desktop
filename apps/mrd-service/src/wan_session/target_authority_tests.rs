@@ -317,14 +317,13 @@ async fn run_flow(
     let approve_app = app.clone();
     let approve_session = request.session_id.clone();
     let approval = if matches!(
-            case,
-            "same_account"
-                | "same_account_changed"
-                | "same_account_extra_scope"
-                | "same_account_revoked"
-                | "trust_unavailable"
-        )
-        || case == "expired"
+        case,
+        "same_account"
+            | "same_account_changed"
+            | "same_account_extra_scope"
+            | "same_account_revoked"
+            | "trust_unavailable"
+    ) || case == "expired"
         || case == "metadata_key"
         || case == "wrong_target"
     {
@@ -370,14 +369,8 @@ async fn run_flow(
         }))
     };
     let replay_event = event.clone();
-    let result = handle_target_intent(
-        &app,
-        &coordinator,
-        event,
-        &target,
-        target_key.as_ref(),
-    )
-    .await;
+    let result =
+        handle_target_intent(&app, &coordinator, event, &target, target_key.as_ref()).await;
     if let Some(approval) = approval {
         approval.await.unwrap();
     }

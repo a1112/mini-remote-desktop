@@ -14,6 +14,7 @@ export type TemporaryAccessStatus = {
   refresh_mode?: 'manual' | 'automatic';
 };
 export type TemporaryAccessSecret = { status: TemporaryAccessStatus; password: string | null };
+export type SystemPermission = 'screen_recording' | 'accessibility';
 
 // ============================================================================
 // Test Workbench Unified Domain Model

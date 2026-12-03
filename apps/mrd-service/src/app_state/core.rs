@@ -32,6 +32,9 @@ use tokio::sync::Mutex;
 /// - Shell/UI lifecycle state
 /// - Tray port (Phase 4)
 pub struct AppState {
+    pub(crate) display_views: Arc<Mutex<crate::ipc_server::display_views::DisplayViews>>,
+    pub backends: mrd_kernel::BackendSource,
+    pub(crate) lan_backend_capabilities: std::sync::OnceLock<Vec<String>>,
     /// Runtime shutdown owner and admission fence, independent of UI lifetime.
     pub shutdown: Arc<crate::shutdown::ShutdownCoordinator>,
     /// Authenticated interactive-session agent registrations.
@@ -456,6 +459,7 @@ impl AppState {
             lan_discovery_config,
             AuditLogRegistry::default(),
             DeviceIdentityRegistry::default(),
+            mrd_kernel::BackendSource::Installed,
         )
     }
 
@@ -479,6 +483,22 @@ impl AppState {
         store_path: impl AsRef<Path>,
         protector: Arc<dyn SecretProtector>,
     ) -> Result<Self, StoreError> {
+        Self::open_persistent_with_backends(
+            tray,
+            lan_discovery_config,
+            store_path,
+            protector,
+            mrd_kernel::BackendSource::Installed,
+        )
+    }
+
+    pub(crate) fn open_persistent_with_backends(
+        tray: TrayPortRef,
+        lan_discovery_config: crate::lan_discovery::LanDiscoveryConfig,
+        store_path: impl AsRef<Path>,
+        protector: Arc<dyn SecretProtector>,
+        backends: mrd_kernel::BackendSource,
+    ) -> Result<Self, StoreError> {
         let store = Arc::new(PersistentStore::open(store_path, protector)?);
         let machine_identity = store.load_or_create_identity(|| {
             DeviceIdentity::generate(&SystemRandom::new()).map_err(|_| StoreError::InvalidIdentity)
@@ -489,6 +509,7 @@ impl AppState {
             lan_discovery_config,
             AuditLogRegistry::persistent(store.clone()),
             DeviceIdentityRegistry::persistent(store, machine_identity, machine_epoch),
+            backends,
         ))
     }
 
@@ -497,8 +518,12 @@ impl AppState {
         lan_discovery_config: crate::lan_discovery::LanDiscoveryConfig,
         audit_log: AuditLogRegistry,
         device_identities: DeviceIdentityRegistry,
+        backends: mrd_kernel::BackendSource,
     ) -> Self {
         Self {
+            backends: backends.clone(),
+            lan_backend_capabilities: std::sync::OnceLock::new(),
+            display_views: Default::default(),
             agent_registry: Arc::new(crate::agent_runtime::AgentRegistry::default()),
             shutdown: Arc::new(crate::shutdown::ShutdownCoordinator::default()),
             sessions: Arc::new(Mutex::new(SessionRegistry::default())),
@@ -507,7 +532,11 @@ impl AppState {
             public_connection: Arc::new(crate::public_connection::PublicConnectionState::default()),
             relay_signaling: Arc::new(crate::signaling::RelaySignalingBus::default()),
             signaling_mapper: Arc::new(RwLock::new(None)),
-            webrtc_host: Arc::new(crate::transports::webrtc::ServiceWebRtcTransportHost::new()),
+            webrtc_host: Arc::new(
+                crate::transports::webrtc::ServiceWebRtcTransportHost::with_backends(
+                    backends.clone(),
+                ),
+            ),
             relay_directory_client: Arc::new(RwLock::new(None)),
             wan_session_backend: Arc::new(RwLock::new(None)),
             wan_session_coordinator: Arc::new(RwLock::new(None)),
@@ -533,7 +562,7 @@ impl AppState {
                 SessionPeerMediaCapabilityRegistry::default(),
             )),
             capability_snapshot: Arc::new(Mutex::new(CapabilitySnapshotRegistry::default())),
-            control_input: Arc::new(Mutex::new(ControlInputRegistry::default())),
+            control_input: Arc::new(Mutex::new(ControlInputRegistry::for_backend(&backends))),
             session_audio: Arc::new(Mutex::new(crate::session_audio::AudioRegistry::default())),
             wan_control_inputs: Arc::new(Mutex::new(
                 crate::wan_session::control_input::WanControlInputRegistry::default(),
@@ -819,14 +848,16 @@ impl AppState {
                 return;
             }
 
-            let snapshot =
-                tokio::task::spawn_blocking(crate::capabilities::local_capability_snapshot)
-                    .await
-                    .map_err(|error| {
-                        tracing::warn!("capability snapshot refresh task failed: {}", error);
-                        error
-                    })
-                    .ok();
+            let backends = app_state.backends.clone();
+            let snapshot = tokio::task::spawn_blocking(move || {
+                crate::capabilities::local_capability_snapshot_for(&backends)
+            })
+            .await
+            .map_err(|error| {
+                tracing::warn!("capability snapshot refresh task failed: {}", error);
+                error
+            })
+            .ok();
             app_state
                 .capability_snapshot
                 .lock()

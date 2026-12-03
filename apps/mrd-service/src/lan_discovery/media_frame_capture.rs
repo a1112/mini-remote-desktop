@@ -22,16 +22,19 @@ use crate::app_state::AppState;
 #[cfg(any(not(test), windows, target_os = "macos"))]
 use anyhow::Context;
 use anyhow::Result;
+#[cfg(any(windows, target_os = "macos"))]
+use mrd_capture_api::capture_api;
+#[cfg(windows)]
+use mrd_capture_api::WindowsSource;
 #[cfg(test)]
 use mrd_ipc::CaptureSource;
 #[cfg(not(test))]
 use mrd_ipc::CaptureSourceSelection;
 use mrd_ipc::MediaProfile;
+use mrd_kernel::BackendSource;
 use mrd_pipeline_core::CapturedFrame;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use mrd_pipeline_core::FrameCapture;
-#[cfg(any(test, target_os = "macos"))]
-use mrd_pipeline_core::FramePixelFormat;
+#[cfg(test)]
+use mrd_pipeline_core::{FrameCapture, FramePixelFormat};
 use mrd_proto::SessionId;
 #[cfg(target_os = "macos")]
 use std::collections::VecDeque;
@@ -51,51 +54,30 @@ use std::time::Instant as StdInstant;
 
 pub(crate) enum LanFrameCapture {
     #[cfg(windows)]
-    DxgiShared(mrd_capture_dxgi::DxgiSharedTextureCapture),
-    #[cfg(windows)]
-    Winrt(mrd_capture_winrt::WinrtCapture),
+    Windows(Box<dyn mrd_capture_api::WindowsCapture>),
     #[cfg(target_os = "macos")]
-    Macos(mrd_capture_macos::MacosScreenCapture),
-    #[cfg(target_os = "macos")]
-    MacosSyntheticCv(MacosSyntheticCvPixelBufferCapture),
-    #[cfg(target_os = "linux")]
-    Pipewire(mrd_capture_pipewire::PipewireScreenCapture),
+    Macos(Box<dyn mrd_capture_api::MacosCapture>),
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Direct(Box<dyn mrd_pipeline_core::FrameCapture + Send>),
     #[cfg(test)]
     Synthetic(SyntheticFrameCapture),
 }
 
-#[cfg(windows)]
-unsafe impl Send for LanFrameCapture {}
-
 impl LanFrameCapture {
     pub(crate) fn capture_frame(&mut self) -> Result<CapturedFrame> {
-        match self {
+        let frame = match self {
             #[cfg(windows)]
-            LanFrameCapture::DxgiShared(capture) => {
-                mrd_pipeline_core::FrameCapture::capture_frame(capture)
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))
-            }
-            #[cfg(windows)]
-            LanFrameCapture::Winrt(capture) => capture
-                .capture_frame()
-                .map_err(|error| anyhow::anyhow!(error.to_string())),
+            LanFrameCapture::Windows(capture) => capture.capture_frame(),
             #[cfg(target_os = "macos")]
-            LanFrameCapture::Macos(capture) => capture
-                .capture_frame()
-                .map_err(|error| anyhow::anyhow!(error.to_string())),
-            #[cfg(target_os = "macos")]
-            LanFrameCapture::MacosSyntheticCv(capture) => capture.capture_frame(),
-            #[cfg(target_os = "linux")]
-            LanFrameCapture::Pipewire(capture) => capture
-                .capture_frame()
-                .map_err(|error| anyhow::anyhow!(error.to_string())),
+            LanFrameCapture::Macos(capture) => capture.capture_frame(),
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            LanFrameCapture::Direct(capture) => capture.capture_frame(),
             #[cfg(test)]
-            LanFrameCapture::Synthetic(capture) => {
-                Ok(mrd_pipeline_core::FrameCapture::capture_frame(capture)?)
-            }
+            LanFrameCapture::Synthetic(capture) => capture.capture_frame(),
             #[cfg(not(any(windows, target_os = "macos", target_os = "linux", test)))]
             _ => anyhow::bail!("Frame capture not supported on this platform"),
-        }
+        }?;
+        Ok(frame)
     }
 }
 
@@ -299,180 +281,6 @@ impl Drop for MacosPumpedLanFrameCapture {
     }
 }
 
-#[cfg(target_os = "macos")]
-#[link(name = "CoreVideo", kind = "framework")]
-unsafe extern "C" {
-    fn CVPixelBufferCreate(
-        allocator: *const std::ffi::c_void,
-        width: usize,
-        height: usize,
-        pixel_format_type: u32,
-        pixel_buffer_attributes: *const std::ffi::c_void,
-        pixel_buffer_out: *mut *mut std::ffi::c_void,
-    ) -> i32;
-    fn CVPixelBufferLockBaseAddress(pixel_buffer: *mut std::ffi::c_void, lock_flags: u64) -> i32;
-    fn CVPixelBufferUnlockBaseAddress(pixel_buffer: *mut std::ffi::c_void, lock_flags: u64) -> i32;
-    fn CVPixelBufferGetBaseAddressOfPlane(
-        pixel_buffer: *mut std::ffi::c_void,
-        plane_index: usize,
-    ) -> *mut std::ffi::c_void;
-    fn CVPixelBufferGetBytesPerRowOfPlane(
-        pixel_buffer: *mut std::ffi::c_void,
-        plane_index: usize,
-    ) -> usize;
-    fn CVPixelBufferGetHeightOfPlane(
-        pixel_buffer: *mut std::ffi::c_void,
-        plane_index: usize,
-    ) -> usize;
-}
-
-#[cfg(target_os = "macos")]
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFRelease(cf: *const std::ffi::c_void);
-}
-
-#[cfg(target_os = "macos")]
-const MACOS_SYNTHETIC_CV_SUCCESS: i32 = 0;
-#[cfg(target_os = "macos")]
-const MACOS_SYNTHETIC_CV_PIXEL_FORMAT_NV12_VIDEO_RANGE: u32 = u32::from_be_bytes(*b"420v");
-#[cfg(target_os = "macos")]
-const MACOS_SYNTHETIC_CV_BUFFER_POOL_CAPACITY: usize = 16;
-
-#[cfg(target_os = "macos")]
-struct MacosSyntheticCvPixelBuffer {
-    ptr: *mut std::ffi::c_void,
-}
-
-#[cfg(target_os = "macos")]
-unsafe impl Send for MacosSyntheticCvPixelBuffer {}
-
-#[cfg(target_os = "macos")]
-impl MacosSyntheticCvPixelBuffer {
-    fn new_nv12(width: usize, height: usize) -> Result<Self> {
-        let mut pixel_buffer = std::ptr::null_mut();
-        let status = unsafe {
-            CVPixelBufferCreate(
-                std::ptr::null(),
-                width,
-                height,
-                MACOS_SYNTHETIC_CV_PIXEL_FORMAT_NV12_VIDEO_RANGE,
-                std::ptr::null(),
-                &mut pixel_buffer,
-            )
-        };
-        if status != MACOS_SYNTHETIC_CV_SUCCESS || pixel_buffer.is_null() {
-            anyhow::bail!("CVPixelBufferCreate(NV12 synthetic capture) failed: status={status}");
-        }
-        Ok(Self { ptr: pixel_buffer })
-    }
-
-    fn as_ptr(&self) -> *mut std::ffi::c_void {
-        self.ptr
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for MacosSyntheticCvPixelBuffer {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                CFRelease(self.ptr.cast_const());
-            }
-            self.ptr = std::ptr::null_mut();
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-struct MacosSyntheticCvPixelBufferCapture {
-    width: usize,
-    height: usize,
-    frame_index: u64,
-    buffers: Vec<MacosSyntheticCvPixelBuffer>,
-}
-
-#[cfg(target_os = "macos")]
-impl MacosSyntheticCvPixelBufferCapture {
-    fn new(profile: &MediaProfile) -> Result<Self> {
-        let width = even_dimension(profile.width as usize).max(2);
-        let height = even_dimension(profile.height as usize).max(2);
-        let mut buffers = Vec::with_capacity(MACOS_SYNTHETIC_CV_BUFFER_POOL_CAPACITY);
-        for _ in 0..MACOS_SYNTHETIC_CV_BUFFER_POOL_CAPACITY {
-            buffers.push(MacosSyntheticCvPixelBuffer::new_nv12(width, height)?);
-        }
-        tracing::info!(
-            source_id = crate::capture_source::TEST_SYNTHETIC_CV_CAPTURE_SOURCE_ID,
-            width,
-            height,
-            pool_capacity = buffers.len(),
-            "created macOS synthetic CVPixelBuffer LAN capture"
-        );
-        Ok(Self {
-            width,
-            height,
-            frame_index: 0,
-            buffers,
-        })
-    }
-
-    fn capture_frame(&mut self) -> Result<CapturedFrame> {
-        let buffer_index = (self.frame_index as usize) % self.buffers.len();
-        let pixel_buffer = self.buffers[buffer_index].as_ptr();
-        self.fill_pixel_buffer(pixel_buffer)?;
-        let timestamp_us = now_us();
-        self.frame_index = self.frame_index.wrapping_add(1);
-        CapturedFrame::from_macos_cv_pixel_buffer(
-            self.width,
-            self.height,
-            FramePixelFormat::Nv12,
-            timestamp_us,
-            pixel_buffer,
-        )
-        .ok_or_else(|| anyhow::anyhow!("failed to retain synthetic macOS CVPixelBuffer frame"))
-    }
-
-    fn fill_pixel_buffer(&self, pixel_buffer: *mut std::ffi::c_void) -> Result<()> {
-        let status = unsafe { CVPixelBufferLockBaseAddress(pixel_buffer, 0) };
-        if status != MACOS_SYNTHETIC_CV_SUCCESS {
-            anyhow::bail!("CVPixelBufferLockBaseAddress(synthetic) failed: status={status}");
-        }
-
-        let y_value = 16_u8.saturating_add((self.frame_index % 220) as u8);
-        let fill_result = Self::fill_plane(pixel_buffer, 0, y_value)
-            .and_then(|_| Self::fill_plane(pixel_buffer, 1, 128));
-        let unlock_status = unsafe { CVPixelBufferUnlockBaseAddress(pixel_buffer, 0) };
-        if let Err(error) = fill_result {
-            return Err(error);
-        }
-        if unlock_status != MACOS_SYNTHETIC_CV_SUCCESS {
-            anyhow::bail!(
-                "CVPixelBufferUnlockBaseAddress(synthetic) failed: status={unlock_status}"
-            );
-        }
-        Ok(())
-    }
-
-    fn fill_plane(
-        pixel_buffer: *mut std::ffi::c_void,
-        plane_index: usize,
-        value: u8,
-    ) -> Result<()> {
-        let base = unsafe { CVPixelBufferGetBaseAddressOfPlane(pixel_buffer, plane_index) };
-        if base.is_null() {
-            anyhow::bail!("synthetic CVPixelBuffer plane {plane_index} base address is null");
-        }
-        let stride = unsafe { CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer, plane_index) };
-        let rows = unsafe { CVPixelBufferGetHeightOfPlane(pixel_buffer, plane_index) };
-        let len = stride
-            .checked_mul(rows)
-            .ok_or_else(|| anyhow::anyhow!("synthetic CVPixelBuffer plane size overflow"))?;
-        let plane = unsafe { std::slice::from_raw_parts_mut(base.cast::<u8>(), len) };
-        plane.fill(value);
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct SyntheticFrameCapture {
@@ -554,7 +362,7 @@ pub(crate) async fn selected_capture_source_id(
 
     #[cfg(not(test))]
     {
-        let source = crate::capture_source::default_capture_source(false)
+        let source = crate::capture_source::default_capture_source_for(&app_state.backends, false)
             .context("no default capture source is available for LAN media sender")?;
         app_state.capture_sources.lock().await.set(
             session_id.clone(),
@@ -570,6 +378,7 @@ pub(crate) async fn selected_capture_source_id(
 }
 
 pub(super) async fn create_lan_frame_capture(
+    _backends: &BackendSource,
     source_id: &str,
     _profile: &MediaProfile,
 ) -> Result<LanFrameCapture> {
@@ -582,25 +391,28 @@ pub(super) async fn create_lan_frame_capture(
 
     #[cfg(windows)]
     {
-        create_windows_lan_frame_capture(source_id, _profile)
+        create_windows_lan_frame_capture(_backends, source_id, _profile)
     }
 
     #[cfg(target_os = "macos")]
     {
-        if crate::capture_source::test_synthetic_cv_capture_enabled()
-            && crate::capture_source::is_test_synthetic_cv_capture_source_id(source_id)
+        if crate::capture_source::is_test_synthetic_cv_capture_source_id(source_id)
+            && (cfg!(test) || crate::capture_source::test_synthetic_cv_capture_enabled())
         {
-            return Ok(LanFrameCapture::MacosSyntheticCv(
-                MacosSyntheticCvPixelBufferCapture::new(_profile)?,
-            ));
+            let width = even_dimension(_profile.width as usize).max(2);
+            let height = even_dimension(_profile.height as usize).max(2);
+            return Ok(LanFrameCapture::Direct((capture_api(_backends)?
+                .open_synthetic_cv)(
+                width, height
+            )?));
         }
-        return create_macos_lan_frame_capture(source_id, _profile);
+        return create_macos_lan_frame_capture(_backends, source_id, _profile);
     }
 
     #[cfg(target_os = "linux")]
     {
-        return Ok(LanFrameCapture::Pipewire(
-            crate::capture_source::create_frame_capture_async(source_id).await?,
+        return Ok(LanFrameCapture::Direct(
+            crate::capture_source::create_frame_capture_async(_backends, source_id).await?,
         ));
     }
 
@@ -615,18 +427,19 @@ pub(super) async fn create_lan_frame_capture(
 /// Build a CPU-backed capture path for software encoders. This deliberately
 /// bypasses platform shared-texture selection used by the LAN hardware path.
 pub(crate) async fn create_software_frame_capture(
+    _backends: &BackendSource,
     source_id: &str,
     profile: &MediaProfile,
 ) -> Result<LanFrameCapture> {
     #[cfg(windows)]
     {
         let _ = profile;
-        create_windows_lan_winrt_capture(source_id)
+        create_windows_lan_winrt_capture(_backends, source_id)
     }
 
     #[cfg(target_os = "macos")]
     {
-        let mut capture = create_macos_lan_frame_capture(source_id, profile)?;
+        let mut capture = create_macos_lan_frame_capture(_backends, source_id, profile)?;
         if let LanFrameCapture::Macos(capture) = &mut capture {
             capture.force_cpu_output();
         }
@@ -636,8 +449,8 @@ pub(crate) async fn create_software_frame_capture(
     #[cfg(target_os = "linux")]
     {
         let _ = profile;
-        Ok(LanFrameCapture::Pipewire(
-            crate::capture_source::create_frame_capture_async(source_id).await?,
+        Ok(LanFrameCapture::Direct(
+            crate::capture_source::create_frame_capture_async(_backends, source_id).await?,
         ))
     }
 
@@ -652,12 +465,13 @@ pub(crate) async fn create_software_frame_capture(
 
 #[cfg(target_os = "macos")]
 fn create_macos_lan_frame_capture(
+    backends: &BackendSource,
     source_id: &str,
     profile: &MediaProfile,
 ) -> Result<LanFrameCapture> {
-    let mut capture = crate::capture_source::create_frame_capture(source_id)?;
-    let (target_width, target_height) =
-        h264_target_dimensions(capture.width(), capture.height(), profile);
+    let mut capture = crate::capture_source::create_frame_capture(backends, source_id)?;
+    let (width, height) = capture.dimensions();
+    let (target_width, target_height) = h264_target_dimensions(width, height, profile);
     capture.set_target_dimensions(target_width, target_height);
     if std::env::var("MRD_MACOS_CAPTURE_FPS").is_err() {
         capture.set_target_fps(macos_lan_capture_stream_fps(profile));
@@ -677,22 +491,20 @@ pub(super) fn macos_lan_capture_stream_fps(profile: &MediaProfile) -> u32 {
 
 #[cfg(windows)]
 fn create_windows_lan_frame_capture(
+    backends: &BackendSource,
     source_id: &str,
     profile: &MediaProfile,
 ) -> Result<LanFrameCapture> {
     let nvenc_h264_available = windows_lan_nvenc_h264_available();
+    let api = capture_api(backends)?;
     match windows_lan_capture_backend(source_id, nvenc_h264_available) {
         WindowsLanCaptureBackend::DxgiShared => {
             let device_name = crate::display_mode::display_device_name_for_source_id(source_id)
                 .with_context(|| format!("failed to resolve Windows display for {source_id}"))?;
             let mut capture =
-                mrd_capture_dxgi::DxgiSharedTextureCapture::new_for_device_name(&device_name)
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))
-                    .with_context(|| {
-                        format!(
-                            "failed to create DXGI shared capture for {source_id} ({device_name})"
-                        )
-                    })?;
+                (api.open)(WindowsSource::DxgiDisplay(&device_name)).with_context(|| {
+                    format!("failed to create DXGI shared capture for {source_id} ({device_name})")
+                })?;
             if windows_lan_capture_backend_for_profile(
                 source_id,
                 capture.width(),
@@ -701,19 +513,16 @@ fn create_windows_lan_frame_capture(
                 nvenc_h264_available,
             ) != WindowsLanCaptureBackend::DxgiShared
             {
-                return create_windows_lan_winrt_capture(source_id);
+                return create_windows_lan_winrt_capture(backends, source_id);
             }
             capture.set_target_dimensions(profile.width as usize, profile.height as usize);
-            Ok(LanFrameCapture::DxgiShared(capture))
+            Ok(LanFrameCapture::Windows(capture))
         }
         WindowsLanCaptureBackend::WinrtWindowShared => {
             let hwnd = parse_windows_window_source_id(source_id)?;
-            let mut capture =
-                mrd_capture_winrt::WinrtCapture::from_window_handle_shared_texture(hwnd)
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))
-                    .with_context(|| {
-                        format!("failed to create WinRT shared window capture for {source_id}")
-                    })?;
+            let mut capture = (api.open)(WindowsSource::WindowShared(hwnd)).with_context(|| {
+                format!("failed to create WinRT shared window capture for {source_id}")
+            })?;
             if windows_lan_capture_backend_for_profile(
                 source_id,
                 capture.width(),
@@ -722,29 +531,29 @@ fn create_windows_lan_frame_capture(
                 nvenc_h264_available,
             ) != WindowsLanCaptureBackend::WinrtWindowShared
             {
-                return create_windows_lan_winrt_capture(source_id);
+                return create_windows_lan_winrt_capture(backends, source_id);
             }
             let (target_width, target_height) =
                 window_h264_capture_dimensions(profile.width as usize, profile.height as usize);
             capture.set_target_dimensions(target_width, target_height);
-            capture
-                .start()
-                .map_err(|error| anyhow::anyhow!(error.to_string()))
-                .with_context(|| {
+            capture.start().with_context(|| {
                     format!(
                         "failed to start WinRT shared window capture for {source_id} (WinrtWindowShared, hwnd=0x{hwnd:x})"
                     )
                 })?;
-            Ok(LanFrameCapture::Winrt(capture))
+            Ok(LanFrameCapture::Windows(capture))
         }
-        WindowsLanCaptureBackend::Winrt => create_windows_lan_winrt_capture(source_id),
+        WindowsLanCaptureBackend::Winrt => create_windows_lan_winrt_capture(backends, source_id),
     }
 }
 
 #[cfg(windows)]
-fn create_windows_lan_winrt_capture(source_id: &str) -> Result<LanFrameCapture> {
-    Ok(LanFrameCapture::Winrt(
-        crate::capture_source::create_frame_capture(source_id)?,
+fn create_windows_lan_winrt_capture(
+    backends: &BackendSource,
+    source_id: &str,
+) -> Result<LanFrameCapture> {
+    Ok(LanFrameCapture::Windows(
+        crate::capture_source::create_frame_capture(backends, source_id)?,
     ))
 }
 

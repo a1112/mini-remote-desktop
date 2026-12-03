@@ -4,12 +4,12 @@ use std::{
     time::Duration,
 };
 
+use crate::windows_service::MRD_WINDOWS_SERVICE_NAME;
 use anyhow::{bail, ensure, Context, Result};
 use mrd_ipc::{
     transport::{IpcClient, IpcEndpoint, IpcStream},
     IpcRequest, IpcResponse,
 };
-use mrd_service::windows_service::MRD_WINDOWS_SERVICE_NAME;
 use windows::Win32::{
     Foundation::HANDLE,
     System::Console::{
@@ -57,7 +57,7 @@ impl PublicDeviceCommand {
 
     pub(crate) fn run(self) -> Result<()> {
         ensure!(
-            mrd_service::agent_runtime::current_process_is_administrator()?,
+            crate::agent_runtime::current_process_is_administrator()?,
             "Run this command from an elevated Windows terminal"
         );
         running_service_pid()?;

@@ -1,4 +1,4 @@
-use crate::{InputButton, InputError, InputEvent, InputInjector, InputKey};
+use mrd_input::{InputButton, InputError, InputEvent, InputInjector, InputKey};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowsMouseButton {
@@ -323,7 +323,7 @@ fn is_extended_keyboard_scan_code(scan_code: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{InputButton, InputError, InputEvent, InputInjector, InputKey};
+    use mrd_input::{InputButton, InputError, InputEvent, InputInjector, InputKey};
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 

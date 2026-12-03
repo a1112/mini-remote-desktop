@@ -20,12 +20,24 @@ async function bundleFixture(t, executable = 'app') {
   await mkdir(serviceDirectory, { recursive: true });
   await writeFile(join(clientDirectory, executable), 'client');
   await writeFile(join(serviceDirectory, 'mrd-service'), 'service');
+  await writeFile(join(serviceDirectory, 'mrd-workbench'), 'workbench');
   return { bundle, clientDirectory, serviceDirectory, executable };
 }
 
-test('accepts only the declared client and resident service executable', async (t) => {
+test('accepts the declared UI, resident launcher and private diagnostic helper', async (t) => {
   const fixture = await bundleFixture(t, 'Rdesk-client');
   await verifyMacOSBundleLayout(fixture.bundle, fixture.executable);
+});
+
+test('remote-control bundle requires the resident launcher alone', async (t) => {
+  const fixture = await bundleFixture(t);
+  const verifyRemoteControl = () => verifyMacOSBundleLayout(
+    fixture.bundle, fixture.executable, { remoteControl: true },
+  );
+  await assert.rejects(verifyRemoteControl(), /unexpected|only/i);
+  await rm(join(fixture.serviceDirectory, 'mrd-workbench'));
+  await verifyRemoteControl();
+  await assert.rejects(verifyMacOSBundleLayout(fixture.bundle, fixture.executable), /missing|only/i);
 });
 
 test('rejects the accidentally bundled macos_metal_present_probe', async (t) => {

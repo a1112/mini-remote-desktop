@@ -1,11 +1,10 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CapabilitySnapshot, CapabilityStatus } from '../adapters/tauri/types';
 import { PermissionStatus } from './PermissionStatus';
 
-const mocks = vi.hoisted(() => ({ snapshot: vi.fn() }));
-vi.mock('../adapters/tauri/commands', () => ({ ipcCapabilitySnapshot: mocks.snapshot }));
-vi.mock('./ThemeContext', () => ({ useTheme: () => ({ isDark: false }) }));
+const mocks = vi.hoisted(() => ({ snapshot: vi.fn(), openSettings: vi.fn() }));
+vi.mock('../adapters/tauri/commands', () => ({ ipcCapabilitySnapshot: mocks.snapshot, openSystemPermissionSettings: mocks.openSettings }));
 
 function snapshot(capture: CapabilityStatus = 'available', input: CapabilityStatus = 'available'): CapabilitySnapshot {
   return { schema_version: 1, platform: 'macos', service_version: 'test', updated_at_ms: Date.now(),
@@ -24,9 +23,11 @@ function trigger() { return screen.getByRole('button', { name: /^本机系统权
 describe('local system permission status', () => {
   beforeEach(() => {
     vi.useFakeTimers(); vi.setSystemTime(new Date('2026-10-11T08:00:00Z')); native();
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+    mocks.openSettings.mockReset().mockResolvedValue({ ok: true, value: undefined });
     mocks.snapshot.mockReset().mockImplementation(async () => ({ ok: true, value: snapshot() }));
   });
-  afterEach(() => { cleanup(); native(false); vi.useRealTimers(); });
+  afterEach(() => { cleanup(); native(false); vi.restoreAllMocks(); vi.useRealTimers(); });
 
   it('hides completely in a browser without issuing native IPC', async () => {
     native(false);
@@ -42,9 +43,61 @@ describe('local system permission status', () => {
     render(<PermissionStatus />); await tick();
     expect(trigger()).toHaveAccessibleName('本机系统权限：录屏待授权，键鼠待授权');
     fireEvent.click(trigger()); await tick();
-    expect(screen.getByText('录屏权限缺失')).toBeInTheDocument();
-    expect(screen.getByText('辅助功能或事件控制权限缺失')).toBeInTheDocument();
-    expect(screen.getByText(/每次连接的应用授权仍需单独确认/)).toBeInTheDocument();
+    const details = within(screen.getByRole('dialog', { name: '本机系统权限详情' }));
+    expect(details.getAllByText('待授权')).toHaveLength(2);
+    expect(details.getByText(/在系统设置中允许 Rdesk Service（mrd-service）。远程连接仍遵循本机的授权策略。/)).toBeInTheDocument();
+    fireEvent.click(details.getByRole('button', { name: '打开屏幕与系统音频录制设置' })); await tick();
+    expect(mocks.openSettings).toHaveBeenCalledExactlyOnceWith('screen_recording');
+  });
+
+  it('opens the missing keyboard permission from the title bar and rechecks on return', async () => {
+    mocks.snapshot.mockImplementation(async () => ({ ok: true, value: snapshot('available', 'permission_missing') }));
+    render(<PermissionStatus />); await tick(3_000);
+    expect(screen.queryByRole('button', { name: /授权录屏/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '授权键鼠，打开系统设置中的辅助功能' })); await tick();
+    expect(mocks.openSettings).toHaveBeenCalledExactlyOnceWith('accessibility');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(trigger()).toHaveAccessibleName('本机系统权限：录屏可用，键鼠待授权');
+
+    mocks.snapshot.mockImplementation(async () => ({ ok: true, value: snapshot() }));
+    fireEvent.focus(window); await tick(3_000);
+    expect(trigger()).toHaveAccessibleName('本机系统权限：录屏可用，键鼠可用');
+    expect(screen.queryByRole('button', { name: /授权键鼠/ })).not.toBeInTheDocument();
+  });
+
+  it('exposes separate direct controls for two missing permissions and prevents duplicate launches', async () => {
+    mocks.snapshot.mockResolvedValue({ ok: true, value: snapshot('permission_missing', 'permission_missing') });
+    let finish!: (value: unknown) => void;
+    mocks.openSettings.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    render(<PermissionStatus />); await tick();
+    const capture = screen.getByRole('button', { name: /授权录屏/ });
+    const control = screen.getByRole('button', { name: /授权键鼠/ });
+    fireEvent.click(capture); fireEvent.click(control); await tick();
+    expect(mocks.openSettings).toHaveBeenCalledExactlyOnceWith('screen_recording');
+    expect(control).toBeDisabled();
+    await act(async () => { finish({ ok: true }); });
+    fireEvent.click(control); await tick();
+    expect(mocks.openSettings).toHaveBeenLastCalledWith('accessibility');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('keeps direct settings actions after expiry without assuming a grant', async () => {
+    render(<PermissionStatus />); await tick(33_000);
+    fireEvent.click(screen.getByRole('button', { name: /键鼠设置，打开系统设置/ })); await tick();
+    expect(mocks.openSettings).toHaveBeenCalledExactlyOnceWith('accessibility');
+    expect(trigger()).toHaveAccessibleName('本机系统权限：录屏未能确认，键鼠未能确认');
+  });
+
+  it('gives the manual settings path after a launch error and restores focus on Escape', async () => {
+    mocks.snapshot.mockResolvedValue({ ok: false });
+    mocks.openSettings.mockRejectedValue(new Error('private-secret'));
+    render(<PermissionStatus />); await tick();
+    fireEvent.click(screen.getByRole('button', { name: /键鼠设置，打开系统设置/ })); await tick();
+    expect(screen.getByRole('alert')).toHaveTextContent('「系统设置」→「隐私与安全性」→「辅助功能」');
+    expect(screen.queryByText(/private-secret/)).not.toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole('button', { name: '关闭权限详情' }), { key: 'Escape' }); await tick();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(trigger()).toHaveFocus();
   });
 
   it('keeps static support pending until a later runtime snapshot is returned', async () => {
@@ -71,12 +124,15 @@ describe('local system permission status', () => {
   });
 
   it('uses the native Windows capture entry rather than an unrelated available backend', async () => {
+    vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32');
     const value = snapshot('permission_missing'); value.platform = 'windows';
     value.capabilities[0] = { ...value.capabilities[0]!, id: 'capture.dxgi', platform: 'windows' };
     value.capabilities[1]!.platform = 'windows';
     value.capabilities.push({ ...value.capabilities[0]!, id: 'capture.synthetic', status: 'available' });
     mocks.snapshot.mockResolvedValue({ ok: true, value }); render(<PermissionStatus />); await tick();
     expect(trigger()).toHaveAccessibleName('本机系统权限：录屏待授权，键鼠可用');
+    fireEvent.click(trigger()); await tick();
+    expect(screen.queryByRole('button', { name: /系统设置|授权录屏|打开.*设置/ })).not.toBeInTheDocument();
   });
 
   it('clears previously usable status after a failed recheck and sanitizes the error', async () => {
@@ -131,7 +187,7 @@ describe('local system permission status', () => {
     mocks.snapshot.mockImplementation(async () => ({ ok: true, value: snapshot() }));
     fireEvent.click(screen.getByRole('button', { name: '重新检查本机权限' })); await tick(3_000);
     expect(trigger()).toHaveAccessibleName('本机系统权限：录屏可用，键鼠可用');
-    expect(screen.getByText(/^快照更新时间：/)).toBeInTheDocument();
+    expect(screen.getByText(/^更新于 /)).toBeInTheDocument();
     expect(screen.queryByText(/最近成功检查/)).not.toBeInTheDocument();
   });
 

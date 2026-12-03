@@ -6,7 +6,6 @@
 //! keyboard layout supplies characters; Unicode text and unsupported system
 //! keys are not part of this protocol.
 
-use crate::{InputButton, InputError, InputEvent, InputInjector, InputKey};
 use core_graphics::{
     event::{
         CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField, KeyCode,
@@ -15,6 +14,7 @@ use core_graphics::{
     event_source::{CGEventSource, CGEventSourceStateID},
     geometry::CGPoint,
 };
+use mrd_input::{InputButton, InputError, InputEvent, InputInjector, InputKey};
 use objc2_app_kit::NSEvent;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -223,6 +223,8 @@ impl MacosInputInjector {
         }
         next.apply(command);
         let native_event = create_native_event(source, command, &self.pressed, &mut next, None)?;
+        // Distinguish Rdesk's synthetic events from local input in event observers.
+        native_event.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, 0x4D524449);
         // Do not post an event if permission was revoked while it was built.
         require_permission(permission_check())?;
         native_event.post(CGEventTapLocation::HID);

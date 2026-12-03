@@ -16,6 +16,7 @@ tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+mrd-backend-input = { path = "../mrd-backend-input" }
 mrd-capture-dxgi = { path = "../mrd-capture-dxgi" }
 mrd-encode-nvenc = { path = "../mrd-encode-nvenc" }
 windows = { version = "0.62", features = ["Win32_UI_Input_KeyboardAndMouse"] }

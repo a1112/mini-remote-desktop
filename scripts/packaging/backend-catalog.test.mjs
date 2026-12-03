@@ -1,0 +1,36 @@
+import assert from 'node:assert/strict';
+import { generateKeyPairSync } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { copyInstalledBackend, installBackend, nativeTarget, rollbackBackend } from './backend-catalog.mjs';
+
+test('pinned images survive activation, rollback and distribution', t => {
+  const root = mkdtempSync(join(tmpdir(), 'mrd-catalog-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const binary = join(root, 'codec.so');
+  const output = join(root, 'build');
+  const options = { binary, output, ...nativeTarget() };
+  writeFileSync(binary, 'first');
+  const first = installBackend(options);
+  const active = join(first.root, 'active.json');
+  const original = readFileSync(active);
+  writeFileSync(binary, 'second');
+  const second = installBackend(options);
+  assert.notEqual(first.file, second.file);
+  assert.equal(readFileSync(join(first.root, first.file), 'utf8'), 'first');
+  installBackend(options);
+  rollbackBackend(output);
+  assert.deepEqual(readFileSync(active), original);
+  const bundle = join(root, 'bundle');
+  copyInstalledBackend(output, bundle);
+  assert.deepEqual(readFileSync(join(bundle,'mrd-plugins','active.json')), original);
+  assert.equal(existsSync(join(bundle,'.mrd-signing')), false);
+  const keyFile = join(root, 'other.pem');
+  writeFileSync(keyFile, generateKeyPairSync('ed25519').privateKey.export({ format:'pem', type:'pkcs8' }));
+  assert.throws(() => installBackend({ ...options, keyFile }), /different publisher/);
+  writeFileSync(join(first.root,first.file), 'changed');
+  assert.throws(() => copyInstalledBackend(output,bundle), /digest/);
+  assert.throws(() => rollbackBackend(output), /Corrupt/);
+});

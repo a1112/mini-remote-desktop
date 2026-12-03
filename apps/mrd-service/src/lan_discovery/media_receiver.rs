@@ -8,7 +8,7 @@ use mrd_proto::SessionId;
 #[cfg(any(test, windows, target_os = "macos"))]
 use mrd_render::RendererSnapshot;
 #[cfg(any(test, target_os = "macos"))]
-use mrd_transport_quic_quinn::{QuicMediaCodec, QuicMediaPayloadType};
+use mrd_transport_api::quic::{QuicMediaCodec, QuicMediaPayloadType};
 
 #[cfg(target_os = "macos")]
 const COMPRESSED_MEDIA_ENV: &str = "MRD_MACOS_RENDER_PROXY_COMPRESSED_MEDIA";

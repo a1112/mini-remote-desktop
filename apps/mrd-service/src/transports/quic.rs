@@ -13,7 +13,7 @@ use mrd_application::ports::{
     TransportSendOutcome, VideoEnvelopeMetadata,
 };
 use mrd_proto::SessionId;
-use mrd_transport_quic_quinn::{
+use mrd_transport_api::quic::{
     fragment_media_payload_v3, is_quic_media_v3_datagram, QuicAuReassemblerConfig, QuicMediaCodec,
     QuicMediaPayloadType, QuicMediaReassembler, QuinnDatagramEndpoint, QuinnDatagramPair,
     QuinnReliableLane,

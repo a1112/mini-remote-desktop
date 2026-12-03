@@ -17,8 +17,6 @@ use mrd_ipc::render_proxy::{
     FRAME_HEADER_LEN,
 };
 #[cfg(target_os = "macos")]
-use mrd_pipeline_core::{DecodedFrame, DecodedFrameData, VideoDecoder};
-#[cfg(target_os = "macos")]
 use mrd_render::{RenderFrame, RenderTarget, RendererInstance, RendererSnapshot};
 #[cfg(target_os = "macos")]
 use nix::sys::socket::{setsockopt, sockopt};
@@ -28,11 +26,6 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
-#[cfg(target_os = "macos")]
-const MACOS_RENDER_PROXY_CVPIXELBUFFER_DECODE_ENV: &str =
-    "MRD_MACOS_RENDER_PROXY_CVPIXELBUFFER_DECODE";
-#[cfg(target_os = "macos")]
-const MACOS_RENDER_PROXY_DECODE_ENV: &str = "MRD_MACOS_RENDER_PROXY_DECODE";
 #[cfg(target_os = "macos")]
 const MACOS_RENDER_PROXY_ASYNC_PRESENT_ENV: &str = "MRD_MACOS_RENDER_PROXY_ASYNC_PRESENT";
 #[cfg(target_os = "macos")]
@@ -99,10 +92,6 @@ struct RenderProxySurface {
 #[cfg(target_os = "macos")]
 struct RenderProxyState {
     render_queue: RenderProxyRenderQueue,
-    h264_pixel_buffer_decoder: Option<mrd_codec_videotoolbox::VideoToolboxH264PixelBufferDecoder>,
-    hevc_pixel_buffer_decoder: Option<mrd_codec_videotoolbox::VideoToolboxHevcPixelBufferDecoder>,
-    h264_decoder: Option<Box<dyn VideoDecoder>>,
-    hevc_decoder: Option<Box<dyn VideoDecoder>>,
 }
 
 #[cfg(target_os = "macos")]
@@ -127,7 +116,7 @@ struct RenderProxyRenderQueueInner {
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct RenderProxyRenderQueueState {
-    pending: VecDeque<RenderProxyQueuedFrame>,
+    pending: VecDeque<RenderFrame>,
     stats: RenderProxyRenderStats,
     shutdown: bool,
 }
@@ -185,12 +174,6 @@ impl RenderProxyRenderStats {
     }
 }
 
-#[cfg(target_os = "macos")]
-enum RenderProxyQueuedFrame {
-    RenderFrame(RenderFrame),
-    CvPixelBufferNv12(mrd_codec_videotoolbox::VideoToolboxPixelBufferFrame),
-}
-
 impl RenderProxyRegistry {
     #[cfg(target_os = "macos")]
     pub fn attach_surface(
@@ -218,10 +201,6 @@ impl RenderProxyRegistry {
             .map_err(|error| format!("start macOS render proxy queue failed: {error}"))?;
         let state = Arc::new(Mutex::new(RenderProxyState {
             render_queue: render_queue.clone(),
-            h264_pixel_buffer_decoder: None,
-            hevc_pixel_buffer_decoder: None,
-            h264_decoder: None,
-            hevc_decoder: None,
         }));
         let task_path = path.clone();
         let task = tokio::spawn(async move {
@@ -317,10 +296,7 @@ impl RenderProxyRenderQueue {
         Ok(Self { inner })
     }
 
-    fn enqueue_latest(
-        &self,
-        frame: RenderProxyQueuedFrame,
-    ) -> Result<RenderProxyRenderStats, String> {
+    fn enqueue_latest(&self, frame: RenderFrame) -> Result<RenderProxyRenderStats, String> {
         if !self.inner.present_enabled {
             let mut stats = self.take_stats()?;
             stats.present_skips = stats.present_skips.saturating_add(1);
@@ -333,10 +309,7 @@ impl RenderProxyRenderQueue {
         self.enqueue_latest_async(frame)
     }
 
-    fn enqueue_latest_async(
-        &self,
-        frame: RenderProxyQueuedFrame,
-    ) -> Result<RenderProxyRenderStats, String> {
+    fn enqueue_latest_async(&self, frame: RenderFrame) -> Result<RenderProxyRenderStats, String> {
         let mut state = self
             .inner
             .state
@@ -358,10 +331,7 @@ impl RenderProxyRenderQueue {
         Ok(stats)
     }
 
-    fn render_immediately(
-        &self,
-        frame: RenderProxyQueuedFrame,
-    ) -> Result<RenderProxyRenderStats, String> {
+    fn render_immediately(&self, frame: RenderFrame) -> Result<RenderProxyRenderStats, String> {
         let mut stats = self.take_stats()?;
         let mut renderer = self
             .inner
@@ -431,9 +401,7 @@ fn configure_render_proxy_render_thread() {
 }
 
 #[cfg(target_os = "macos")]
-fn take_next_render_proxy_frame(
-    inner: &RenderProxyRenderQueueInner,
-) -> Option<RenderProxyQueuedFrame> {
+fn take_next_render_proxy_frame(inner: &RenderProxyRenderQueueInner) -> Option<RenderFrame> {
     let mut state = inner.state.lock().ok()?;
     loop {
         if state.shutdown {
@@ -466,26 +434,13 @@ fn push_render_proxy_frame_bounded<T>(
 #[cfg(target_os = "macos")]
 fn render_proxy_frame_once(
     renderer: &mut mrd_render_macos::MacosMetalRenderer,
-    frame: RenderProxyQueuedFrame,
+    frame: RenderFrame,
 ) -> Result<RenderProxyRenderStats, String> {
     let draw_started = std::time::Instant::now();
     let before = renderer.snapshot();
-    match frame {
-        RenderProxyQueuedFrame::RenderFrame(frame) => renderer
-            .upload_frame(frame)
-            .map_err(|error| format!("macOS render proxy upload failed: {error}"))?,
-        RenderProxyQueuedFrame::CvPixelBufferNv12(frame) => unsafe {
-            renderer
-                .upload_cv_pixel_buffer_nv12(
-                    frame.width(),
-                    frame.height(),
-                    frame.pixel_buffer_ptr(),
-                )
-                .map_err(|error| {
-                    format!("macOS render proxy CVPixelBuffer upload failed: {error}")
-                })?;
-        },
-    }
+    renderer
+        .upload_frame(frame)
+        .map_err(|error| format!("macOS render proxy upload failed: {error}"))?;
     let after = renderer.snapshot();
     Ok(RenderProxyRenderStats {
         presented_frames: renderer_snapshot_presented_delta(&before, &after),
@@ -730,22 +685,7 @@ async fn handle_macos_render_proxy_connection(
             break;
         }
         let ack = match header.pixel_format {
-            RenderProxyPixelFormat::H264 => {
-                let Ok(payload) = read_render_proxy_payload_vec(&mut stream, expected_len).await
-                else {
-                    break;
-                };
-                upload_render_proxy_h264_access_unit(&state, payload)
-                    .unwrap_or_else(|error| render_proxy_upload_error_ack(&header, error))
-            }
-            RenderProxyPixelFormat::Hevc => {
-                let Ok(payload) = read_render_proxy_payload_vec(&mut stream, expected_len).await
-                else {
-                    break;
-                };
-                upload_render_proxy_hevc_access_unit(&state, payload)
-                    .unwrap_or_else(|error| render_proxy_upload_error_ack(&header, error))
-            }
+            RenderProxyPixelFormat::H264 | RenderProxyPixelFormat::Hevc => break,
             RenderProxyPixelFormat::Rgb24 | RenderProxyPixelFormat::Bgra32 => {
                 let Ok(payload) = read_render_proxy_payload_vec(&mut stream, expected_len).await
                 else {
@@ -857,9 +797,7 @@ fn upload_render_proxy_frame(
     let state = state
         .lock()
         .map_err(|_| "macOS render proxy state lock was poisoned".to_string())?;
-    let render_stats = state
-        .render_queue
-        .enqueue_latest(RenderProxyQueuedFrame::RenderFrame(frame))?;
+    let render_stats = state.render_queue.enqueue_latest(frame)?;
     let mut render_stats = render_stats;
     flush_render_proxy_queue_stats(&state.render_queue, &mut render_stats)?;
     Ok(RenderProxyAck {
@@ -877,258 +815,12 @@ fn upload_render_proxy_frame(
 }
 
 #[cfg(target_os = "macos")]
-fn upload_render_proxy_h264_access_unit(
-    state: &Arc<Mutex<RenderProxyState>>,
-    payload: Vec<u8>,
-) -> Result<RenderProxyAck, String> {
-    let started = std::time::Instant::now();
-    if !macos_render_proxy_decode_enabled() {
-        return Ok(render_proxy_decode_disabled_ack(started));
-    }
-    let mut state = state
-        .lock()
-        .map_err(|_| "macOS render proxy state lock was poisoned".to_string())?;
-    if macos_render_proxy_cv_pixel_buffer_decode_enabled() {
-        match upload_render_proxy_h264_pixel_buffer_locked(&mut state, &payload, started) {
-            Ok(ack) => return Ok(ack),
-            Err(_) => {
-                state.h264_pixel_buffer_decoder = None;
-            }
-        }
-    }
-    upload_render_proxy_h264_cpu_locked(&mut state, &payload, started)
-}
-
-#[cfg(target_os = "macos")]
-fn upload_render_proxy_h264_pixel_buffer_locked(
-    state: &mut RenderProxyState,
-    payload: &[u8],
-    started: std::time::Instant,
-) -> Result<RenderProxyAck, String> {
-    if state.h264_pixel_buffer_decoder.is_none() {
-        let decoder =
-            mrd_codec_videotoolbox::VideoToolboxH264PixelBufferDecoder::new().map_err(|error| {
-                format!("create VideoToolbox CVPixelBuffer H.264 decoder failed: {error}")
-            })?;
-        state.h264_pixel_buffer_decoder = Some(decoder);
-    }
-    let decode_started = std::time::Instant::now();
-    let decoded_frames = {
-        let decoder = state
-            .h264_pixel_buffer_decoder
-            .as_mut()
-            .ok_or_else(|| "VideoToolbox CVPixelBuffer H.264 decoder missing".to_string())?;
-        decoder
-            .push_access_unit(payload)
-            .map_err(|error| format!("VideoToolbox CVPixelBuffer H.264 decode failed: {error}"))?;
-        decoder.drain_decoded_frames()
-    };
-    let decode_duration_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-    let mut render_stats = RenderProxyRenderStats::default();
-    for decoded_frame in decoded_frames {
-        let stats = state
-            .render_queue
-            .enqueue_latest(RenderProxyQueuedFrame::CvPixelBufferNv12(decoded_frame))?;
-        render_stats.add(stats);
-    }
-    flush_render_proxy_queue_stats(&state.render_queue, &mut render_stats)?;
-    Ok(RenderProxyAck {
-        presented_frames: render_stats.presented_frames,
-        present_skips: render_stats.present_skips,
-        queue_replacements: render_stats.queue_replacements,
-        upload_duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-        decode_duration_ms,
-        draw_present_duration_ms: render_stats.draw_present_duration_ms,
-        next_drawable_duration_ms: render_stats.next_drawable_duration_ms,
-        encode_commit_duration_ms: render_stats.encode_commit_duration_ms,
-        max_drawable_count: render_stats.max_drawable_count,
-        display_sync_enabled: render_stats.display_sync_enabled,
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn upload_render_proxy_hevc_access_unit(
-    state: &Arc<Mutex<RenderProxyState>>,
-    payload: Vec<u8>,
-) -> Result<RenderProxyAck, String> {
-    let started = std::time::Instant::now();
-    if !macos_render_proxy_decode_enabled() {
-        return Ok(render_proxy_decode_disabled_ack(started));
-    }
-    let mut state = state
-        .lock()
-        .map_err(|_| "macOS render proxy state lock was poisoned".to_string())?;
-    if macos_render_proxy_cv_pixel_buffer_decode_enabled() {
-        match upload_render_proxy_hevc_pixel_buffer_locked(&mut state, &payload, started) {
-            Ok(ack) => return Ok(ack),
-            Err(_) => {
-                state.hevc_pixel_buffer_decoder = None;
-            }
-        }
-    }
-    upload_render_proxy_hevc_cpu_locked(&mut state, &payload, started)
-}
-
-#[cfg(target_os = "macos")]
-fn upload_render_proxy_hevc_pixel_buffer_locked(
-    state: &mut RenderProxyState,
-    payload: &[u8],
-    started: std::time::Instant,
-) -> Result<RenderProxyAck, String> {
-    if state.hevc_pixel_buffer_decoder.is_none() {
-        let decoder =
-            mrd_codec_videotoolbox::VideoToolboxHevcPixelBufferDecoder::new().map_err(|error| {
-                format!("create VideoToolbox CVPixelBuffer HEVC decoder failed: {error}")
-            })?;
-        state.hevc_pixel_buffer_decoder = Some(decoder);
-    }
-    let decode_started = std::time::Instant::now();
-    let decoded_frames = {
-        let decoder = state
-            .hevc_pixel_buffer_decoder
-            .as_mut()
-            .ok_or_else(|| "VideoToolbox CVPixelBuffer HEVC decoder missing".to_string())?;
-        decoder
-            .push_access_unit(&payload)
-            .map_err(|error| format!("VideoToolbox CVPixelBuffer HEVC decode failed: {error}"))?;
-        decoder.drain_decoded_frames()
-    };
-    let decode_duration_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-    let mut render_stats = RenderProxyRenderStats::default();
-    for decoded_frame in decoded_frames {
-        let stats = state
-            .render_queue
-            .enqueue_latest(RenderProxyQueuedFrame::CvPixelBufferNv12(decoded_frame))?;
-        render_stats.add(stats);
-    }
-    flush_render_proxy_queue_stats(&state.render_queue, &mut render_stats)?;
-    Ok(RenderProxyAck {
-        presented_frames: render_stats.presented_frames,
-        present_skips: render_stats.present_skips,
-        queue_replacements: render_stats.queue_replacements,
-        upload_duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-        decode_duration_ms,
-        draw_present_duration_ms: render_stats.draw_present_duration_ms,
-        next_drawable_duration_ms: render_stats.next_drawable_duration_ms,
-        encode_commit_duration_ms: render_stats.encode_commit_duration_ms,
-        max_drawable_count: render_stats.max_drawable_count,
-        display_sync_enabled: render_stats.display_sync_enabled,
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn upload_render_proxy_hevc_cpu_locked(
-    state: &mut RenderProxyState,
-    payload: &[u8],
-    started: std::time::Instant,
-) -> Result<RenderProxyAck, String> {
-    if state.hevc_decoder.is_none() {
-        let decoder = mrd_codec_videotoolbox::VideoToolboxHevcDecoder::new()
-            .map_err(|error| format!("create VideoToolbox HEVC decoder failed: {error}"))?;
-        state.hevc_decoder = Some(Box::new(decoder));
-    }
-    let decoder = state
-        .hevc_decoder
-        .as_mut()
-        .ok_or_else(|| "VideoToolbox HEVC decoder missing".to_string())?;
-    let decode_started = std::time::Instant::now();
-    decoder
-        .push_access_unit(payload)
-        .map_err(|error| format!("VideoToolbox HEVC decode failed: {error}"))?;
-    let decoded_frames = decoder.drain_decoded_frames();
-    let decode_duration_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-    let mut render_stats = RenderProxyRenderStats::default();
-    for decoded_frame in decoded_frames {
-        let frame = decoded_frame_to_render_frame(decoded_frame)?;
-        let stats = state
-            .render_queue
-            .enqueue_latest(RenderProxyQueuedFrame::RenderFrame(frame))?;
-        render_stats.add(stats);
-    }
-    flush_render_proxy_queue_stats(&state.render_queue, &mut render_stats)?;
-    Ok(RenderProxyAck {
-        presented_frames: render_stats.presented_frames,
-        present_skips: render_stats.present_skips,
-        queue_replacements: render_stats.queue_replacements,
-        upload_duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-        decode_duration_ms,
-        draw_present_duration_ms: render_stats.draw_present_duration_ms,
-        next_drawable_duration_ms: render_stats.next_drawable_duration_ms,
-        encode_commit_duration_ms: render_stats.encode_commit_duration_ms,
-        max_drawable_count: render_stats.max_drawable_count,
-        display_sync_enabled: render_stats.display_sync_enabled,
-    })
-}
-
-#[cfg(target_os = "macos")]
-fn upload_render_proxy_h264_cpu_locked(
-    state: &mut RenderProxyState,
-    payload: &[u8],
-    started: std::time::Instant,
-) -> Result<RenderProxyAck, String> {
-    if state.h264_decoder.is_none() {
-        let decoder = mrd_codec_videotoolbox::VideoToolboxH264Decoder::new()
-            .map_err(|error| format!("create VideoToolbox H.264 decoder failed: {error}"))?;
-        state.h264_decoder = Some(Box::new(decoder));
-    }
-    let decoder = state
-        .h264_decoder
-        .as_mut()
-        .ok_or_else(|| "VideoToolbox H.264 decoder missing".to_string())?;
-    let decode_started = std::time::Instant::now();
-    decoder
-        .push_access_unit(&payload)
-        .map_err(|error| format!("VideoToolbox H.264 decode failed: {error}"))?;
-    let decoded_frames = decoder.drain_decoded_frames();
-    let decode_duration_ms = decode_started.elapsed().as_secs_f64() * 1000.0;
-    let mut render_stats = RenderProxyRenderStats::default();
-    for decoded_frame in decoded_frames {
-        let frame = decoded_frame_to_render_frame(decoded_frame)?;
-        let stats = state
-            .render_queue
-            .enqueue_latest(RenderProxyQueuedFrame::RenderFrame(frame))?;
-        render_stats.add(stats);
-    }
-    flush_render_proxy_queue_stats(&state.render_queue, &mut render_stats)?;
-    Ok(RenderProxyAck {
-        presented_frames: render_stats.presented_frames,
-        present_skips: render_stats.present_skips,
-        queue_replacements: render_stats.queue_replacements,
-        upload_duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-        decode_duration_ms,
-        draw_present_duration_ms: render_stats.draw_present_duration_ms,
-        next_drawable_duration_ms: render_stats.next_drawable_duration_ms,
-        encode_commit_duration_ms: render_stats.encode_commit_duration_ms,
-        max_drawable_count: render_stats.max_drawable_count,
-        display_sync_enabled: render_stats.display_sync_enabled,
-    })
-}
-
-#[cfg(target_os = "macos")]
 fn flush_render_proxy_queue_stats(
     render_queue: &RenderProxyRenderQueue,
     render_stats: &mut RenderProxyRenderStats,
 ) -> Result<(), String> {
     render_stats.add(render_queue.take_stats()?);
     Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn macos_render_proxy_cv_pixel_buffer_decode_enabled() -> bool {
-    match std::env::var(MACOS_RENDER_PROXY_CVPIXELBUFFER_DECODE_ENV)
-        .ok()
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-    {
-        Some(value) if matches!(value.as_str(), "0" | "false" | "no" | "off") => false,
-        _ => true,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn macos_render_proxy_decode_enabled() -> bool {
-    macos_env_bool(MACOS_RENDER_PROXY_DECODE_ENV, true)
 }
 
 #[cfg(target_os = "macos")]
@@ -1261,50 +953,6 @@ fn empty_render_proxy_ack() -> RenderProxyAck {
         encode_commit_duration_ms: 0.0,
         max_drawable_count: None,
         display_sync_enabled: None,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn render_proxy_decode_disabled_ack(started: std::time::Instant) -> RenderProxyAck {
-    RenderProxyAck {
-        presented_frames: 0,
-        present_skips: 1,
-        queue_replacements: 0,
-        upload_duration_ms: started.elapsed().as_secs_f64() * 1000.0,
-        decode_duration_ms: 0.0,
-        draw_present_duration_ms: 0.0,
-        next_drawable_duration_ms: 0.0,
-        encode_commit_duration_ms: 0.0,
-        max_drawable_count: None,
-        display_sync_enabled: None,
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn decoded_frame_to_render_frame(frame: DecodedFrame) -> Result<RenderFrame, String> {
-    match frame.data {
-        DecodedFrameData::CpuRgb24(data) => {
-            Ok(RenderFrame::from_rgb24(frame.width, frame.height, data))
-        }
-        DecodedFrameData::CpuBgra32(data) => {
-            Ok(RenderFrame::from_bgra32(frame.width, frame.height, data))
-        }
-        DecodedFrameData::CpuNv12 { data, pitch } => Ok(RenderFrame::from_nv12(
-            frame.width,
-            frame.height,
-            data,
-            pitch,
-        )),
-        DecodedFrameData::CpuI420 { .. } => {
-            Err("VideoToolbox proxy decode returned unsupported I420 frame".to_string())
-        }
-        DecodedFrameData::CpuP010 { .. } => {
-            Err("VideoToolbox proxy decode returned unsupported P010 frame".to_string())
-        }
-        #[cfg(windows)]
-        DecodedFrameData::D3D11SharedNv12 { .. } | DecodedFrameData::D3D11SharedP010 { .. } => {
-            Err("macOS render proxy cannot render D3D11 shared decoded frames".to_string())
-        }
     }
 }
 
@@ -1445,32 +1093,6 @@ mod tests {
         std::env::set_var(MACOS_RENDER_PROXY_MAX_DRAWABLE_COUNT_ENV, "4");
         assert_eq!(macos_render_proxy_max_drawable_count(), 2);
         std::env::remove_var(MACOS_RENDER_PROXY_MAX_DRAWABLE_COUNT_ENV);
-    }
-
-    #[test]
-    fn decode_env_defaults_on_and_accepts_falsey_override() {
-        std::env::remove_var(MACOS_RENDER_PROXY_DECODE_ENV);
-        assert!(macos_render_proxy_decode_enabled());
-
-        std::env::set_var(MACOS_RENDER_PROXY_DECODE_ENV, "no");
-        assert!(!macos_render_proxy_decode_enabled());
-
-        std::env::set_var(MACOS_RENDER_PROXY_DECODE_ENV, "true");
-        assert!(macos_render_proxy_decode_enabled());
-        std::env::remove_var(MACOS_RENDER_PROXY_DECODE_ENV);
-    }
-
-    #[test]
-    fn cv_pixel_buffer_decode_env_defaults_on_and_accepts_falsey_override() {
-        std::env::remove_var(MACOS_RENDER_PROXY_CVPIXELBUFFER_DECODE_ENV);
-        assert!(macos_render_proxy_cv_pixel_buffer_decode_enabled());
-
-        std::env::set_var(MACOS_RENDER_PROXY_CVPIXELBUFFER_DECODE_ENV, "off");
-        assert!(!macos_render_proxy_cv_pixel_buffer_decode_enabled());
-
-        std::env::set_var(MACOS_RENDER_PROXY_CVPIXELBUFFER_DECODE_ENV, "1");
-        assert!(macos_render_proxy_cv_pixel_buffer_decode_enabled());
-        std::env::remove_var(MACOS_RENDER_PROXY_CVPIXELBUFFER_DECODE_ENV);
     }
 
     #[tokio::test]

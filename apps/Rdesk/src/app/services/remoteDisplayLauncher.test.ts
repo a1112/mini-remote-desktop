@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { MediaProfile } from "../adapters/tauri/types";
 import {
   launchRemoteApplicationForDevice,
   launchRemoteDisplayForDevice,
@@ -20,26 +21,11 @@ const mocks = vi.hoisted(() => ({
   createBrowserRemoteSession: vi.fn(),
 }));
 
-const DEFAULT_HEVC_1080P60_PROFILE = {
+const DEFAULT_HEVC_1080P60_PROFILE: MediaProfile = {
   width: 1920,
   height: 1080,
   fps: 60,
   bitrate_mbps: 20,
-  codec: "hevc",
-  codec_profile: "main",
-  bit_depth: 8,
-  chroma_subsampling: "4:2:0",
-  pixel_format: "nv12",
-  hdr_enabled: false,
-  color_mode: "full",
-  color_pipeline: "sdr8",
-};
-
-const MACOS_HEVC_2K144_PROFILE = {
-  width: 2560,
-  height: 1440,
-  fps: 144,
-  bitrate_mbps: 40,
   codec: "hevc",
   codec_profile: "main",
   bit_depth: 8,
@@ -163,7 +149,7 @@ describe("launchRemoteDisplayForDevice", () => {
     });
   });
 
-  it("requests the default HEVC 1080p60 QUIC media profile for LAN P2P remote display", async () => {
+  it("allows the service to negotiate the default QUIC media profile for LAN P2P", async () => {
     const result = await launchRemoteDisplayForDevice("remote-device", {
       sessionId: "p2p-quic-session",
       transportKind: "quic",
@@ -174,7 +160,7 @@ describe("launchRemoteDisplayForDevice", () => {
       "p2p-quic-session",
       "remote-device",
       "quic",
-      DEFAULT_HEVC_1080P60_PROFILE,
+      undefined,
       "lan",
     );
     expect(mocks.openRemoteDisplayWindow).not.toHaveBeenCalled();
@@ -229,7 +215,7 @@ describe("launchRemoteDisplayForDevice", () => {
         "p2p-quic-session",
         "remote-device",
         "quic",
-        DEFAULT_HEVC_1080P60_PROFILE,
+        undefined,
         routePreference,
       );
     },
@@ -258,7 +244,7 @@ describe("launchRemoteDisplayForDevice", () => {
     },
   );
 
-  it("requests the macOS VideoToolbox HEVC 2K144 profile for macOS LAN P2P remote display", async () => {
+  it("lets the native service choose the LAN media profile from device capabilities", async () => {
     await launchRemoteDisplayForDevice("remote-mac", {
       sessionId: "p2p-quic-mac-session",
       transportKind: "quic",
@@ -270,25 +256,26 @@ describe("launchRemoteDisplayForDevice", () => {
       "p2p-quic-mac-session",
       "remote-mac",
       "quic",
-      MACOS_HEVC_2K144_PROFILE,
+      undefined,
       "lan",
     );
     expect(mocks.openRemoteDisplayWindow).not.toHaveBeenCalled();
   });
 
-  it("recognizes browser-style MacIntel target labels as macOS LAN P2P devices", async () => {
+  it("passes through an explicitly requested LAN media profile", async () => {
     await launchRemoteDisplayForDevice("remote-mac", {
       sessionId: "p2p-quic-macintel-session",
       transportKind: "quic",
       targetOs: "MacIntel / quic",
       lanP2P: true,
+      requestedProfile: DEFAULT_HEVC_1080P60_PROFILE,
     });
 
     expect(mocks.requestRemoteSession).toHaveBeenCalledWith(
       "p2p-quic-macintel-session",
       "remote-mac",
       "quic",
-      MACOS_HEVC_2K144_PROFILE,
+      DEFAULT_HEVC_1080P60_PROFILE,
       "lan",
     );
     expect(mocks.openRemoteDisplayWindow).not.toHaveBeenCalled();
@@ -409,7 +396,7 @@ describe("launchRemoteDisplayForDevice", () => {
       "remote-app-session",
       "remote-device",
       "quic",
-      DEFAULT_HEVC_1080P60_PROFILE,
+      undefined,
       "lan",
     );
     expect(mocks.listRemoteCaptureSources).toHaveBeenCalledWith(
@@ -428,7 +415,7 @@ describe("launchRemoteDisplayForDevice", () => {
     expect(catalog.displays.map((source) => source.id)).toEqual(["windows:display:0"]);
   });
 
-  it("uses the macOS VideoToolbox HEVC profile for LAN remote application catalog sessions", async () => {
+  it("lets the service choose the profile for macOS LAN remote application catalog sessions", async () => {
     mocks.waitForRemoteSessionStreaming.mockResolvedValueOnce({
       session_id: "p2p-quic-session",
       peer_device_id: "remote-mac",
@@ -449,7 +436,7 @@ describe("launchRemoteDisplayForDevice", () => {
       "remote-mac-app-session",
       "remote-mac",
       "quic",
-      MACOS_HEVC_2K144_PROFILE,
+      undefined,
       "lan",
     );
     expect(mocks.listRemoteCaptureSources).toHaveBeenCalledWith(
@@ -486,12 +473,11 @@ describe("launchRemoteDisplayForDevice", () => {
     expect(mocks.openRemoteDisplayWindow).toHaveBeenCalledWith({
       sessionId: "remote-app-session",
       captureSourceId: "windows:window:0x1234",
-      requestedProfile: DEFAULT_HEVC_1080P60_PROFILE,
     });
     expect(result.sessionId).toBe("remote-app-session");
   });
 
-  it("keeps the macOS VideoToolbox profile when opening an app from an existing catalog session", async () => {
+  it("keeps the negotiated profile when opening an app from an existing catalog session", async () => {
     const result = await launchRemoteApplicationForDevice(
       "remote-mac",
       "macos:window:0x1234",
@@ -512,7 +498,6 @@ describe("launchRemoteDisplayForDevice", () => {
     expect(mocks.openRemoteDisplayWindow).toHaveBeenCalledWith({
       sessionId: "remote-mac-app-session",
       captureSourceId: "windows:window:0x1234",
-      requestedProfile: MACOS_HEVC_2K144_PROFILE,
     });
     expect(result.sessionId).toBe("remote-mac-app-session");
   });

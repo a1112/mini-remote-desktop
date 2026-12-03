@@ -7,6 +7,18 @@ use std::{collections::HashMap, sync::Arc};
 
 pub const CAPABILITY: &str = "audio.system.pcm16.v1";
 
+#[cfg(target_os = "macos")]
+pub fn supported(backends: &mrd_kernel::BackendSource) -> bool {
+    backends
+        .capability::<mrd_audio::AudioCapability>("audio", mrd_plugin_api::AUDIO)
+        .is_ok_and(|api| api.system_audio_supported)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn supported(_: &mrd_kernel::BackendSource) -> bool {
+    false
+}
+
 #[derive(Default)]
 pub struct AudioRegistry {
     sessions: HashMap<SessionId, AudioEntry>,
@@ -14,7 +26,7 @@ pub struct AudioRegistry {
 struct AudioEntry {
     snapshot: SessionAudioSnapshot,
     #[cfg(target_os = "macos")]
-    playback: Option<mrd_audio::macos::AudioPlayback>,
+    playback: Option<mrd_audio::AudioPlayback>,
 }
 impl AudioRegistry {
     fn start(&mut self, session: &SessionId) {
@@ -119,7 +131,7 @@ pub async fn snapshot(
 pub async fn spawn_sender(
     state: Arc<AppState>,
     session: SessionId,
-    endpoint: mrd_transport_quic_quinn::QuinnDatagramEndpoint,
+    endpoint: mrd_transport_api::quic::QuinnDatagramEndpoint,
 ) -> Option<tokio::task::JoinHandle<()>> {
     use anyhow::{Context, Result};
     use mrd_ipc::RemotePermissionScope;
@@ -136,10 +148,11 @@ pub async fn spawn_sender(
                 endpoint.max_datagram_size().unwrap_or(0) >= mrd_audio::PACKET_BYTES,
                 "QUIC MTU cannot carry system audio"
             );
-            let capture = tokio::task::spawn_blocking(move || {
-                mrd_audio::macos::SystemAudioCapture::start(binding.0)
-            })
-            .await??;
+            let audio = state
+                .backends
+                .capability::<mrd_audio::AudioCapability>("audio", mrd_plugin_api::AUDIO)?;
+            let capture =
+                tokio::task::spawn_blocking(move || (audio.start_capture)(binding.0)).await??;
             if let Some(entry) = state.session_audio.lock().await.sessions.get_mut(&session) {
                 entry.snapshot.status = "capturing".into();
             }
@@ -217,10 +230,11 @@ pub async fn spawn_receiver(
         let run = async {
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis() as u64;
             let deadline = Instant::now() + Duration::from_millis(binding.1.saturating_sub(now));
-            let playback = tokio::task::spawn_blocking(move || {
-                mrd_audio::macos::AudioPlayback::start(deadline)
-            })
-            .await??;
+            let audio = state
+                .backends
+                .capability::<mrd_audio::AudioCapability>("audio", mrd_plugin_api::AUDIO)?;
+            let playback =
+                tokio::task::spawn_blocking(move || (audio.start_playback)(deadline)).await??;
             let buffer = playback.buffer.clone();
             {
                 let mut registry = state.session_audio.lock().await;
@@ -506,7 +520,7 @@ mod tests {
             .await
             .unwrap()
             .0;
-        let pair = mrd_transport_quic_quinn::QuinnDatagramPair::loopback()
+        let pair = mrd_transport_api::quic::QuinnDatagramPair::loopback()
             .await
             .unwrap();
         let mux =

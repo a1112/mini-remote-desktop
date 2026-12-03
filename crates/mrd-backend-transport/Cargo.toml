@@ -1,0 +1,20 @@
+[package]
+name = "mrd-backend-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+bytes.workspace = true
+mrd-pipeline-core = { path = "../mrd-pipeline-core" }
+mrd-plugin-api = { path = "../mrd-plugin-api" }
+mrd-transport-api = { path = "../mrd-transport-api" }
+mrd-transport-quic-quinn = { path = "../mrd-transport-quic-quinn" }
+mrd-transport-webrtc = { path = "../mrd-transport-webrtc" }
+tokio.workspace = true
+rustls.workspace = true
+tracing.workspace = true
+webrtc = "0.12"

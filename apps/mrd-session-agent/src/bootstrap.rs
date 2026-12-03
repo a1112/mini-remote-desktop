@@ -202,7 +202,14 @@ async fn run_windows_launcher() -> Result<AgentExit, AgentLauncherError> {
         Box::new(build_windows_media_executor()),
     )?
     .with_input_backend(Box::new(InputResourceManager::new(
-        mrd_input::windows::WindowsSendInputInjector::new(),
+        mrd_kernel::BackendSource::Installed
+            .capability::<mrd_input::InputCapability>("input", mrd_plugin_api::INPUT)
+            .map(|api| (api.open)())
+            .unwrap_or_else(|error| {
+                Box::new(mrd_input::UnsupportedInputInjector::new(format!(
+                    "input backend unavailable: {error}"
+                )))
+            }),
     )));
     let result = runtime.run(control_stream).await;
     drop(control_service);

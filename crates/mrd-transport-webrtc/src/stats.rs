@@ -7,28 +7,7 @@ use webrtc::{
 
 use crate::control::CTRL_REL_LABEL;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CandidateKind {
-    Unknown,
-    Host,
-    ServerReflexive,
-    PeerReflexive,
-    Relay,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct SelectedCandidatePairStats {
-    pub local_candidate_id: String,
-    pub remote_candidate_id: String,
-    pub local_candidate_kind: CandidateKind,
-    pub remote_candidate_kind: CandidateKind,
-    pub nominated: bool,
-    pub packets_sent: u32,
-    pub packets_received: u32,
-    pub bytes_sent: u64,
-    pub bytes_received: u64,
-    pub current_round_trip_time: f64,
-}
+pub use mrd_transport_api::webrtc_wire::{CandidateKind, SelectedCandidatePairStats};
 
 pub(crate) fn selected_candidate_pair(report: StatsReport) -> Option<SelectedCandidatePairStats> {
     let mut candidates = HashMap::new();

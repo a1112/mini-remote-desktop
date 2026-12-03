@@ -1,11 +1,9 @@
 #![allow(dead_code)]
 
+#[cfg(feature = "builtin-openh264")]
+pub use mrd_decode_openh264::H264SoftwareDecoder;
 pub use mrd_pipeline_core::{
     DecodedFrame as CoreDecodedFrame, DecodedFrameData, PipelineError, RuntimeStatus, VideoDecoder,
-};
-use openh264::{
-    decoder::{DecodedYUV, Decoder as OpenH264Decoder},
-    formats::YUVSource,
 };
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -227,6 +225,7 @@ pub fn available_decoder_descriptors() -> Vec<DecoderDescriptor> {
 
 pub fn create_decoder(id: &str) -> Result<Box<dyn VideoDecoder>, PipelineError> {
     match id {
+        #[cfg(feature = "builtin-openh264")]
         "h264_software" => Ok(Box::new(H264SoftwareDecoder::new()?)),
         "software_hevc" | "hevc_software" => create_rust_h265_decoder(false),
         "software_hevc_main10" | "hevc_main10_software" => create_rust_h265_decoder(true),
@@ -339,11 +338,6 @@ fn create_linux_hevc_main10_decoder() -> Result<Box<dyn VideoDecoder>, PipelineE
     Err(PipelineError::Message(
         "Linux HEVC Main10 hardware decode is only available on Linux".to_string(),
     ))
-}
-
-pub struct H264SoftwareDecoder {
-    decoder: OpenH264Decoder,
-    decoded_frames: Vec<CoreDecodedFrame>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1450,16 +1444,6 @@ fn read_raw_rgb_frames(
     read_raw_video_frames(stdout, frame_size, tx);
 }
 
-impl H264SoftwareDecoder {
-    pub fn new() -> Result<Self, PipelineError> {
-        Ok(Self {
-            decoder: OpenH264Decoder::new()
-                .map_err(|e| PipelineError::Message(format!("openh264 init failed: {e}")))?,
-            decoded_frames: Vec::new(),
-        })
-    }
-}
-
 #[cfg(feature = "software-rust-h265")]
 fn create_rust_h265_decoder(require_main10: bool) -> Result<Box<dyn VideoDecoder>, PipelineError> {
     Ok(Box::new(RustH265SoftwareDecoder::new(require_main10)?))
@@ -1607,60 +1591,6 @@ fn vvc_nal_is_random_access_point(nal: &[u8]) -> bool {
         return false;
     }
     matches!((nal[1] >> 3) & 0x1f, 7..=10)
-}
-
-impl VideoDecoder for H264SoftwareDecoder {
-    fn push_access_unit(&mut self, access_unit: &[u8]) -> Result<(), PipelineError> {
-        let decoded_frame = match self.decoder.decode(access_unit) {
-            Ok(Some(decoded)) => Some(decoded_yuv_to_i420_frame(&decoded, 0)?),
-            Ok(None) => None,
-            Err(e) => {
-                return Err(PipelineError::Message(format!(
-                    "openh264 decode failed: {e}"
-                )))
-            }
-        };
-
-        if let Some(frame) = decoded_frame {
-            self.decoded_frames.push(frame);
-        }
-
-        Ok(())
-    }
-
-    fn drain_decoded_frames(&mut self) -> Vec<CoreDecodedFrame> {
-        std::mem::take(&mut self.decoded_frames)
-    }
-}
-
-fn decoded_yuv_to_i420_frame(
-    decoded: &DecodedYUV<'_>,
-    timestamp_us: u64,
-) -> Result<CoreDecodedFrame, PipelineError> {
-    let (width, height) = decoded.dimensions();
-    let strides = decoded.strides();
-    let (data, y_pitch, uv_pitch) = planar_i420_8_to_i420(PlanarYuvFrame {
-        width,
-        height,
-        layout: SoftwareYuvLayout::I420,
-        bit_depth: 8,
-        bytes_per_sample: 1,
-        y: decoded.y(),
-        y_stride: strides.0,
-        u: decoded.u(),
-        u_stride: strides.1,
-        v: decoded.v(),
-        v_stride: strides.2,
-        full_range: false,
-    })?;
-    Ok(CoreDecodedFrame::from_cpu_i420(
-        width,
-        height,
-        timestamp_us,
-        y_pitch,
-        uv_pitch,
-        data,
-    ))
 }
 
 #[cfg(feature = "software-rust-h265")]
@@ -1931,67 +1861,16 @@ fn planar_i420_8_to_i420(
             "I420 fast path requires 8-bit I420 input".to_string(),
         ));
     }
-    if frame.width == 0 || frame.height == 0 {
-        return Err(PipelineError::Message(
-            "decoded YUV frame has empty dimensions".to_string(),
-        ));
-    }
-
-    let chroma_width = frame.width.div_ceil(2);
-    let chroma_height = frame.height.div_ceil(2);
-    let min_y_len = frame
-        .height
-        .saturating_sub(1)
-        .checked_mul(frame.y_stride)
-        .and_then(|offset| offset.checked_add(frame.width))
-        .ok_or_else(|| PipelineError::Message("decoded Y plane length overflow".to_string()))?;
-    let min_u_len = chroma_height
-        .saturating_sub(1)
-        .checked_mul(frame.u_stride)
-        .and_then(|offset| offset.checked_add(chroma_width))
-        .ok_or_else(|| PipelineError::Message("decoded U plane length overflow".to_string()))?;
-    let min_v_len = chroma_height
-        .saturating_sub(1)
-        .checked_mul(frame.v_stride)
-        .and_then(|offset| offset.checked_add(chroma_width))
-        .ok_or_else(|| PipelineError::Message("decoded V plane length overflow".to_string()))?;
-    if frame.y.len() < min_y_len || frame.u.len() < min_u_len || frame.v.len() < min_v_len {
-        return Err(PipelineError::Message(format!(
-            "decoded I420 frame is undersized: y={} u={} v={}, expected y>={min_y_len} u>={min_u_len} v>={min_v_len}",
-            frame.y.len(),
-            frame.u.len(),
-            frame.v.len()
-        )));
-    }
-
-    let y_len = frame
-        .width
-        .checked_mul(frame.height)
-        .ok_or_else(|| PipelineError::Message("I420 Y plane length overflow".to_string()))?;
-    let uv_len = chroma_width
-        .checked_mul(chroma_height)
-        .ok_or_else(|| PipelineError::Message("I420 UV plane length overflow".to_string()))?;
-    let mut i420 = vec![0_u8; y_len + uv_len * 2];
-
-    for row in 0..frame.height {
-        let src = row * frame.y_stride;
-        let dst = row * frame.width;
-        i420[dst..dst + frame.width].copy_from_slice(&frame.y[src..src + frame.width]);
-    }
-
-    let u_base = y_len;
-    let v_base = y_len + uv_len;
-    for row in 0..chroma_height {
-        let u_src = row * frame.u_stride;
-        let v_src = row * frame.v_stride;
-        let dst = row * chroma_width;
-        i420[u_base + dst..u_base + dst + chroma_width]
-            .copy_from_slice(&frame.u[u_src..u_src + chroma_width]);
-        i420[v_base + dst..v_base + dst + chroma_width]
-            .copy_from_slice(&frame.v[v_src..v_src + chroma_width]);
-    }
-
-    Ok((i420, frame.width, chroma_width))
+    let data = mrd_pipeline_core::pack_i420_planes(
+        frame.width,
+        frame.height,
+        [
+            (frame.y, frame.y_stride),
+            (frame.u, frame.u_stride),
+            (frame.v, frame.v_stride),
+        ],
+    )?;
+    Ok((data, frame.width, frame.width.div_ceil(2)))
 }
 
 fn planar_yuv_to_rgb24(frame: PlanarYuvFrame<'_>) -> Result<Vec<u8>, PipelineError> {

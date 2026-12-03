@@ -569,6 +569,22 @@ impl IpcStream {
     }
 }
 
+impl IpcStream {
+    /// A display lease carries no further requests. EOF or any unexpected byte ends the lease.
+    pub async fn wait_for_lease_end(&mut self) -> std::io::Result<()> {
+        use tokio::io::AsyncReadExt;
+        let mut byte = [0u8];
+        #[cfg(unix)]
+        self.socket.read(&mut byte).await?;
+        #[cfg(windows)]
+        match self {
+            Self::Client(pipe) | Self::ProductClient(pipe, _) => pipe.read(&mut byte).await?,
+            Self::Server(pipe) => pipe.read(&mut byte).await?,
+        };
+        Ok(())
+    }
+}
+
 // Windows stream
 #[cfg(windows)]
 /// Windows IPC stream backed by a named-pipe client or server handle.

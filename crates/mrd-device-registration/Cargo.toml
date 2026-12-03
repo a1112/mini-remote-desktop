@@ -4,8 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["self-enrollment"]
+self-enrollment = ["dep:mrd-identity"]
+hardware-info = ["dep:sysinfo", "dep:mrd-process", "dep:tracing", "dep:num_cpus", "dep:winapi"]
+
 [dependencies]
-mrd-identity = { path = "../mrd-identity" }
+sysinfo = { version = "0.30", optional = true }
+mrd-process = { path = "../mrd-process", optional = true }
+tracing = { workspace = true, optional = true }
+num_cpus = { version = "1.16", optional = true }
+mrd-identity = { path = "../mrd-identity", optional = true }
 ring.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -13,6 +22,7 @@ serde_json.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["sysinfoapi", "minwindef"], optional = true }
 winreg = "0.52"
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -88,7 +88,9 @@ pub struct MacosMetalRenderer {
     nv12_height: usize,
     retained_nv12_buffers: VecDeque<MacosNv12BufferSource>,
     retained_cv_pixel_buffers: VecDeque<MacosCvPixelBufferSource>,
+    #[cfg(feature = "compressed-input")]
     h264_pixel_buffer_decoder: Option<mrd_codec_videotoolbox::VideoToolboxH264PixelBufferDecoder>,
+    #[cfg(feature = "compressed-input")]
     hevc_pixel_buffer_decoder: Option<mrd_codec_videotoolbox::VideoToolboxHevcPixelBufferDecoder>,
     active_source: Option<MacosTextureSource>,
     scratch_bgra: Vec<u8>,
@@ -251,7 +253,9 @@ impl MacosMetalRenderer {
             nv12_height: 0,
             retained_nv12_buffers: VecDeque::new(),
             retained_cv_pixel_buffers: VecDeque::new(),
+            #[cfg(feature = "compressed-input")]
             h264_pixel_buffer_decoder: None,
+            #[cfg(feature = "compressed-input")]
             hevc_pixel_buffer_decoder: None,
             active_source: None,
             scratch_bgra: Vec::new(),
@@ -441,6 +445,8 @@ impl MacosMetalRenderer {
         Ok(())
     }
 
+    #[cfg(feature = "compressed-input")]
+
     fn upload_h264_pixel_buffer_access_unit(
         &mut self,
         access_unit: &[u8],
@@ -471,6 +477,8 @@ impl MacosMetalRenderer {
         self.upload_decoded_pixel_buffer_frames(decoded_frames)
     }
 
+    #[cfg(feature = "compressed-input")]
+
     fn upload_hevc_pixel_buffer_access_unit(
         &mut self,
         access_unit: &[u8],
@@ -500,6 +508,8 @@ impl MacosMetalRenderer {
         };
         self.upload_decoded_pixel_buffer_frames(decoded_frames)
     }
+
+    #[cfg(feature = "compressed-input")]
 
     fn upload_decoded_pixel_buffer_frames(
         &mut self,
@@ -1564,6 +1574,8 @@ impl RendererInstance for MacosMetalRenderer {
         Ok(())
     }
 
+    #[cfg(feature = "compressed-input")]
+
     fn upload_h264_access_unit(
         &mut self,
         _width: usize,
@@ -1573,6 +1585,8 @@ impl RendererInstance for MacosMetalRenderer {
     ) -> Result<(), RenderError> {
         self.upload_h264_pixel_buffer_access_unit(&payload)
     }
+
+    #[cfg(feature = "compressed-input")]
 
     fn upload_hevc_access_unit(
         &mut self,
@@ -1955,6 +1969,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[cfg(feature = "compressed-input")]
     fn metal_renderer_accepts_compressed_access_unit_entrypoints() {
         let mut renderer = MacosMetalRenderer::new().expect("create Metal renderer");
 

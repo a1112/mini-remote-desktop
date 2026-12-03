@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use mrd_ipc::MediaProfile;
-use mrd_transport_quic_quinn::{
+use mrd_transport_api::quic::{
     QuicAuReassemblerConfig, QuinnDatagramEndpoint, QUIC_AU_FRAGMENT_HEADER_LEN,
     QUIC_MEDIA_V3_FRAGMENT_HEADER_LEN,
 };

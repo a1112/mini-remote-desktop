@@ -153,12 +153,12 @@ dependencies = [
  "mrd-render-macos",
  "mrd-render-opengl",
  "mrd-service",
- "mrd-session",
  "mrd-signal-client",
  "mrd-signal-proto",
  "mrd-test-telemetry",
  "mrd-transport-quic-quinn",
  "mrd-transport-webrtc",
+ "mrd-workbench",
  "nix 0.29.0",
  "num_cpus",
  "objc",
@@ -177,6 +177,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite 0.24.0",
  "tracing",
+ "uuid",
  "webrtc",
  "winapi 0.3.9",
  "window-vibrancy",
@@ -3098,9 +3099,9 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libredox"
-version = "0.1.18"
+version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c943259e342f1e06ff2da7a83eabdfe7f92ce10262688dbf1895ff0b3e6e4652"
+checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
  "libc",
 ]
@@ -3341,13 +3342,103 @@ name = "mrd-audio"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "mrd-kernel",
+ "mrd-plugin-api",
+]
+
+[[package]]
+name = "mrd-backend-audio"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
  "cpal",
- "screencapturekit",
+ "mrd-audio",
+ "mrd-plugin-api",
+]
+
+[[package]]
+name = "mrd-backend-capture"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mrd-capture-api",
+ "mrd-capture-dxgi",
+ "mrd-capture-macos",
+ "mrd-capture-pipewire",
+ "mrd-capture-winrt",
+ "mrd-ipc",
+ "mrd-pipeline-core",
+ "mrd-plugin-api",
+ "tokio",
+]
+
+[[package]]
+name = "mrd-backend-hardware-codec"
+version = "0.1.0"
+dependencies = [
+ "mrd-codec-videotoolbox",
+ "mrd-decode",
+ "mrd-decode-nvdec",
+ "mrd-encode-nvenc",
+ "mrd-encode-nvenc-av1",
+ "mrd-media-codec-api",
+ "mrd-pipeline-core",
+ "mrd-plugin-api",
+]
+
+[[package]]
+name = "mrd-backend-input"
+version = "0.1.0"
+dependencies = [
+ "core-foundation 0.10.1",
+ "core-graphics 0.25.0",
+ "mrd-input",
+ "mrd-plugin-api",
+ "objc2-app-kit",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "mrd-backend-openh264"
+version = "0.1.0"
+dependencies = [
+ "mrd-decode-openh264",
+ "mrd-encode-openh264",
+ "mrd-pipeline-core",
+ "mrd-plugin-api",
+]
+
+[[package]]
+name = "mrd-backend-transport"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "mrd-pipeline-core",
+ "mrd-plugin-api",
+ "mrd-transport-api",
+ "mrd-transport-quic-quinn",
+ "mrd-transport-webrtc",
+ "rustls",
+ "tokio",
+ "tracing",
+ "webrtc",
 ]
 
 [[package]]
 name = "mrd-buffer-pool"
 version = "0.1.0"
+
+[[package]]
+name = "mrd-capture-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "mrd-ipc",
+ "mrd-kernel",
+ "mrd-pipeline-core",
+ "mrd-plugin-api",
+]
 
 [[package]]
 name = "mrd-capture-dxgi"
@@ -3425,13 +3516,13 @@ name = "mrd-decode"
 version = "0.1.0"
 dependencies = [
  "mrd-decode-nvdec",
+ "mrd-decode-openh264",
  "mrd-encode-nvenc",
  "mrd-encode-openh264",
  "mrd-ffmpeg",
  "mrd-observability",
  "mrd-pipeline-core",
  "mrd-process",
- "openh264",
  "rust_h265",
  "serde_json",
  "shiguredo_dav1d",
@@ -3448,10 +3539,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mrd-decode-openh264"
+version = "0.1.0"
+dependencies = [
+ "mrd-pipeline-core",
+ "openh264",
+]
+
+[[package]]
 name = "mrd-device-registration"
 version = "0.1.0"
 dependencies = [
  "mrd-identity",
+ "mrd-process",
+ "num_cpus",
  "rcgen 0.13.2",
  "reqwest 0.12.28",
  "ring",
@@ -3459,8 +3560,11 @@ dependencies = [
  "security-framework",
  "serde",
  "serde_json",
+ "sysinfo",
  "tokio",
  "tokio-rustls",
+ "tracing",
+ "winapi 0.3.9",
  "winreg 0.52.0",
  "zeroize",
 ]
@@ -3564,9 +3668,9 @@ version = "0.1.0"
 dependencies = [
  "core-foundation 0.10.1",
  "core-graphics 0.25.0",
- "objc2-app-kit",
+ "mrd-kernel",
+ "mrd-plugin-api",
  "thiserror 1.0.69",
- "windows 0.62.2",
 ]
 
 [[package]]
@@ -3576,7 +3680,6 @@ dependencies = [
  "anyhow",
  "libc",
  "mrd-proto",
- "mrd-session",
  "serde",
  "serde_json",
  "tokio",
@@ -3586,12 +3689,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "mrd-kernel"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ed25519-dalek",
+ "hex",
+ "libloading 0.8.9",
+ "mrd-pipeline-core",
+ "mrd-plugin-api",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
+name = "mrd-media-codec-api"
+version = "0.1.0"
+dependencies = [
+ "mrd-pipeline-core",
+ "mrd-plugin-api",
+]
+
+[[package]]
 name = "mrd-mobile-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
  "image",
+ "mrd-backend-input",
  "mrd-capture-dxgi",
  "mrd-encode-nvenc",
  "mrd-input",
@@ -3641,6 +3769,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "mrd-plugin-api"
+version = "0.1.0"
+dependencies = [
+ "sha2",
 ]
 
 [[package]]
@@ -3761,6 +3896,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "mrd-resident"
+version = "0.1.0"
+dependencies = [
+ "mrd-kernel",
+ "mrd-plugin-api",
+ "mrd-service",
+ "mrd-store-sqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "mrd-sdk"
+version = "0.1.0"
+dependencies = [
+ "mrd-kernel",
+ "mrd-plugin-api",
+ "serde_json",
+]
+
+[[package]]
 name = "mrd-service"
 version = "0.1.0"
 dependencies = [
@@ -3777,35 +3934,30 @@ dependencies = [
  "mrd-agent-ipc",
  "mrd-application",
  "mrd-audio",
- "mrd-capture-dxgi",
- "mrd-capture-macos",
- "mrd-capture-pipewire",
- "mrd-capture-winrt",
- "mrd-codec-videotoolbox",
- "mrd-decode",
- "mrd-decode-nvdec",
+ "mrd-capture-api",
+ "mrd-decode-openh264",
  "mrd-device-registration",
- "mrd-encode-nvenc",
- "mrd-encode-nvenc-av1",
  "mrd-encode-openh264",
  "mrd-encode-vvenc",
  "mrd-ffmpeg",
  "mrd-identity",
  "mrd-input",
  "mrd-ipc",
- "mrd-mobile-gateway",
+ "mrd-kernel",
+ "mrd-media-codec-api",
  "mrd-pipeline-core",
+ "mrd-plugin-api",
  "mrd-process",
  "mrd-proto",
  "mrd-relay-control",
  "mrd-render",
  "mrd-render-d3d11",
- "mrd-render-macos",
  "mrd-session",
  "mrd-session-agent",
  "mrd-signal-client",
  "mrd-signal-proto",
  "mrd-store-sqlite",
+ "mrd-transport-api",
  "mrd-transport-quic-quinn",
  "mrd-transport-webrtc",
  "nix 0.29.0",
@@ -3850,11 +4002,12 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "mrd-agent-ipc",
- "mrd-capture-dxgi",
- "mrd-decode",
- "mrd-encode-openh264",
+ "mrd-capture-api",
  "mrd-input",
+ "mrd-kernel",
+ "mrd-media-codec-api",
  "mrd-pipeline-core",
+ "mrd-plugin-api",
  "mrd-proto",
  "mrd-render",
  "mrd-render-d3d11",
@@ -3929,11 +4082,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "mrd-transport-api"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "getrandom 0.3.4",
+ "mrd-kernel",
+ "mrd-pipeline-core",
+ "mrd-plugin-api",
+ "ring",
+ "thiserror 1.0.69",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "mrd-transport-quic-quinn"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "mrd-observability",
+ "mrd-transport-api",
  "quinn",
  "rcgen 0.14.8",
  "ring",
@@ -3952,6 +4122,7 @@ dependencies = [
  "mrd-encode-nvenc",
  "mrd-observability",
  "mrd-pipeline-core",
+ "mrd-transport-api",
  "rcgen 0.13.2",
  "rtp",
  "rustls",
@@ -3963,6 +4134,65 @@ dependencies = [
  "tokio-rustls",
  "webrtc",
  "zeroize",
+]
+
+[[package]]
+name = "mrd-workbench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "bytes",
+ "cocoa",
+ "dispatch2",
+ "futures-util",
+ "image",
+ "mrd-capture-dxgi",
+ "mrd-capture-macos",
+ "mrd-capture-pipewire",
+ "mrd-capture-winrt",
+ "mrd-codec-videotoolbox",
+ "mrd-decode",
+ "mrd-decode-nvdec",
+ "mrd-device-registration",
+ "mrd-encode-nvenc",
+ "mrd-encode-nvenc-av1",
+ "mrd-encode-openh264",
+ "mrd-encode-vvenc",
+ "mrd-ffmpeg",
+ "mrd-ipc",
+ "mrd-observability",
+ "mrd-pipeline-core",
+ "mrd-process",
+ "mrd-proto",
+ "mrd-render",
+ "mrd-render-d3d11",
+ "mrd-render-linux",
+ "mrd-render-macos",
+ "mrd-render-opengl",
+ "mrd-signal-client",
+ "mrd-signal-proto",
+ "mrd-test-telemetry",
+ "mrd-transport-quic-quinn",
+ "mrd-transport-webrtc",
+ "nix 0.29.0",
+ "num_cpus",
+ "objc",
+ "openh264",
+ "raw-window-handle",
+ "reqwest 0.12.28",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tokio",
+ "tokio-tungstenite 0.24.0",
+ "tracing",
+ "webrtc",
+ "winapi 0.3.9",
+ "windows 0.52.0",
+ "winreg 0.52.0",
+ "x11",
 ]
 
 [[package]]

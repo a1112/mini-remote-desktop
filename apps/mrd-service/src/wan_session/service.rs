@@ -31,8 +31,7 @@ use mrd_application::{
     AuthenticatedSessionSignal, VerifiedSignalingEvent,
 };
 use mrd_ipc::{
-    RemoteAuthorizationState, RemoteFailure,
-    RemotePermissionScope, RemoteReasonCode, SessionInfo,
+    RemoteAuthorizationState, RemoteFailure, RemotePermissionScope, RemoteReasonCode, SessionInfo,
 };
 use mrd_proto::{DeviceId, SessionId};
 use mrd_signal_proto::{WanMediaProfileV3, WanPermissionScopeV3, WanSessionRequestV3};

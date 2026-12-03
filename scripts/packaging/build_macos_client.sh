@@ -4,8 +4,10 @@ set -euo pipefail
 workspace=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 explicit_identity=''
 notary_profile=''
+remote_control=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --remote-control) remote_control=1; shift ;;
     --sign-identity)
       [[ $# -ge 2 && -n ${2:-} && ${2:-} != --* ]] || { echo '--sign-identity requires an identity.' >&2; exit 2; }
       explicit_identity=$2
@@ -17,7 +19,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo 'Usage: scripts/packaging/build_macos_client.sh [--sign-identity IDENTITY] [--notary-profile KEYCHAIN_PROFILE]'
+      echo 'Usage: scripts/packaging/build_macos_client.sh [--remote-control] [--sign-identity IDENTITY] [--notary-profile KEYCHAIN_PROFILE]'
       exit 0
       ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
@@ -31,7 +33,7 @@ case $(uname -m) in
 esac
 
 # The existing Tauri platform config embeds the bundle from this exact directory.
-if [[ -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR != "$workspace/target" ]]; then
+if [[ $remote_control -eq 0 && -n ${CARGO_TARGET_DIR:-} && $CARGO_TARGET_DIR != "$workspace/target" ]]; then
   echo 'macOS packaging requires CARGO_TARGET_DIR to be the repository target directory.' >&2
   exit 1
 fi
@@ -39,7 +41,10 @@ if [[ -n ${CARGO_BUILD_TARGET:-} || -n ${TARGET:-} ]]; then
   echo 'Use a native Mac host without a cross-compilation target for this package.' >&2
   exit 1
 fi
-export CARGO_TARGET_DIR="$workspace/target"
+target_parent=${CARGO_TARGET_DIR:-"$workspace/target"}
+mkdir -p "$target_parent"
+export CARGO_TARGET_DIR
+CARGO_TARGET_DIR=$(cd "$target_parent" && pwd -P)
 export MACOSX_DEPLOYMENT_TARGET=13.0
 if [[ -n $explicit_identity ]]; then
   export MRD_MACOS_SIGNING_IDENTITY="$explicit_identity"
@@ -53,12 +58,25 @@ fi
 export MRD_MACOS_SIGNING_IDENTITY="$sign_identity"
 export APPLE_SIGNING_IDENTITY="$sign_identity"
 
+probe=--probe-kernel-backends
+layout_options=()
+output="$workspace/target/macos-client-artifacts"
+if [[ $remote_control -eq 1 ]]; then
+  # The outer sealed bundle is the service's local attended-consent trust anchor.
+  env -u MRD_SERVICE_PREBUILT_EXE node "$workspace/scripts/packaging/prepare-kernel.mjs" --remote-control --release
+  export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/mrd-remote-control"
+  export MRD_SERVICE_PREBUILT_EXE="$CARGO_TARGET_DIR/release/MrdService.app/Contents/MacOS/mrd-service"
+  probe=--probe-remote-control-backends
+  layout_options=(--remote-control)
+  output="$output/remote-control"
+fi
+
 cd "$workspace/apps/Rdesk"
-# beforeBuildCommand already builds MrdService.app with its privacy metadata,
-# then builds the frontend. Keep that single packaging entry point.
+# The normal Tauri build hook builds the full service. For remote control the
+# prebuilt exact service above is reused by the hook and embedded as a resource.
 pnpm tauri build --ci --bundles app -- --locked --bin app
 
-bundle="$workspace/target/release/bundle/macos/Rdesk.app"
+bundle="$CARGO_TARGET_DIR/release/bundle/macos/Rdesk.app"
 service_bundle="$bundle/Contents/Resources/MrdService.app"
 service="$service_bundle/Contents/MacOS/mrd-service"
 /usr/bin/plutil -lint "$bundle/Contents/Info.plist" "$service_bundle/Contents/Info.plist"
@@ -67,7 +85,7 @@ executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Con
 client_identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Contents/Info.plist")
 service_identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$service_bundle/Contents/Info.plist")
 [[ $client_identifier =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ && $service_identifier =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]] || { echo 'Invalid bundle identifier metadata.' >&2; exit 1; }
-node "$workspace/apps/Rdesk/scripts/verify-macos-bundle.mjs" "$bundle"
+node "$workspace/apps/Rdesk/scripts/verify-macos-bundle.mjs" "$bundle" "${layout_options[@]+"${layout_options[@]}"}"
 client="$bundle/Contents/MacOS/$executable"
 test -x "$client"
 test -x "$service"
@@ -79,11 +97,14 @@ test -x "$service"
 /usr/bin/codesign --verify --strict "$service_bundle"
 /usr/bin/codesign --force --sign "$sign_identity" "${sign_options[@]+"${sign_options[@]}"}" --identifier "$client_identifier" "$bundle"
 /usr/bin/codesign --verify --deep --strict "$bundle"
+"$service" "$probe"
 
-output="$workspace/target/macos-client-artifacts"
 mkdir -p "$output"
 commit=$(git -C "$workspace" rev-parse HEAD)
 stem="Rdesk-macos-$architecture-${commit:0:12}"
+if [[ $remote_control -eq 1 ]]; then
+  stem="$stem-remote-control"
+fi
 staging=$(mktemp -d "$output/.package.XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 if [[ -n $notary_profile ]]; then

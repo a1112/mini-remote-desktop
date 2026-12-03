@@ -1,5 +1,10 @@
 #[cfg(test)]
 use crate::cleanup::{reserve_cleanup_slot_from, CleanupSupervisor};
+use mrd_transport_api::webrtc_wire::{
+    IceCandidate, RestartRouteEvidence, RestartRouteToken, SessionDescription,
+    SessionDescriptionType,
+};
+
 #[cfg(test)]
 use std::sync::{Barrier, Weak};
 use std::{
@@ -65,7 +70,6 @@ const PHYSICAL_CLEANUP_RETRY: &str = "physical cleanup admission rolled back; re
 const RESTART_VALIDATION_TIMEOUT: Duration = Duration::from_secs(10);
 const RESTART_PROBE_PREFIX: &[u8] = b"mrd-webrtc-restart-probe-v1:";
 static NEXT_RESTART_ROUTE_ID: AtomicU64 = AtomicU64::new(1);
-const RESTART_ROUTE_TOKEN_BYTES: usize = 32;
 const SCRUBBED_ICE_SERVER_URL: &str = "stun:0.0.0.0:9";
 
 struct UpstreamIceServers(Vec<RTCIceServer>);
@@ -107,240 +111,13 @@ impl Drop for UpstreamIceServers {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Zeroize, ZeroizeOnDrop)]
-pub struct RestartRouteToken([u8; RESTART_ROUTE_TOKEN_BYTES]);
-
-impl RestartRouteToken {
-    fn generate() -> Result<Self, TransportError> {
-        let mut bytes = Zeroizing::new([0_u8; RESTART_ROUTE_TOKEN_BYTES]);
-        getrandom::fill(&mut *bytes).map_err(|_| {
-            TransportError::Message("secure restart route token generation failed".into())
-        })?;
-        Ok(Self(*bytes))
-    }
-
-    pub fn from_wire(value: &str) -> Result<Self, TransportError> {
-        if value.len() != RESTART_ROUTE_TOKEN_BYTES * 2 || !value.is_ascii() {
-            return Err(TransportError::Message(
-                "invalid restart route token encoding".into(),
-            ));
-        }
-        let mut bytes = Zeroizing::new([0_u8; RESTART_ROUTE_TOKEN_BYTES]);
-        for (index, pair) in value.as_bytes().as_chunks::<2>().0.iter().enumerate() {
-            let high = decode_hex(pair[0]).ok_or_else(invalid_route_token)?;
-            let low = decode_hex(pair[1]).ok_or_else(invalid_route_token)?;
-            bytes[index] = (high << 4) | low;
-        }
-        Ok(Self(*bytes))
-    }
-
-    pub fn to_wire(&self) -> Zeroizing<String> {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut output = Zeroizing::new(String::with_capacity(RESTART_ROUTE_TOKEN_BYTES * 2));
-        for byte in self.0 {
-            output.push(char::from(HEX[usize::from(byte >> 4)]));
-            output.push(char::from(HEX[usize::from(byte & 0x0f)]));
-        }
-        output
-    }
-}
-
-impl fmt::Debug for RestartRouteToken {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("RestartRouteToken([REDACTED])")
-    }
-}
-
-impl fmt::Display for RestartRouteToken {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("[REDACTED]")
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SessionDescriptionType {
-    Offer,
-    Answer,
-}
-
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
-pub struct SessionDescription {
-    #[zeroize(skip)]
-    pub kind: SessionDescriptionType,
-    pub sdp: String,
-    /// Authenticated signaling generation. Initial negotiation is generation zero.
-    #[zeroize(skip)]
-    generation: u64,
-    restart_route_token: Option<RestartRouteToken>,
-}
-
-impl SessionDescription {
-    pub fn from_wire(
-        kind: SessionDescriptionType,
-        sdp: String,
-        generation: u64,
-        restart_route_token: Option<&str>,
-    ) -> Result<Self, TransportError> {
-        let restart_route_token = parse_wire_route(generation, restart_route_token)?;
-        Ok(Self {
-            kind,
-            sdp,
-            generation,
-            restart_route_token,
-        })
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn restart_route_token(&self) -> Option<&RestartRouteToken> {
-        self.restart_route_token.as_ref()
-    }
-
-    fn initial(kind: SessionDescriptionType, sdp: String) -> Self {
-        Self {
-            kind,
-            sdp,
-            generation: 0,
-            restart_route_token: None,
-        }
-    }
-
-    fn bind_restart(&mut self, generation: u64, token: RestartRouteToken) {
-        self.generation = generation;
-        self.restart_route_token = Some(token);
-    }
-
-    fn clear_restart_binding(&mut self) {
-        self.generation = 0;
-        self.restart_route_token = None;
-    }
-}
-
-impl fmt::Debug for SessionDescription {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SessionDescription")
-            .field("kind", &self.kind)
-            .field("sdp", &"[REDACTED]")
-            .field("generation", &self.generation)
-            .field(
-                "restart_route_token",
-                &self.restart_route_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish()
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
-pub struct IceCandidate {
-    pub candidate: String,
-    pub sdp_mid: Option<String>,
-    #[zeroize(skip)]
-    pub sdp_mline_index: Option<u16>,
-    pub username_fragment: Option<String>,
-    /// Authenticated signaling generation. Initial negotiation is generation zero.
-    #[zeroize(skip)]
-    generation: u64,
-    restart_route_token: Option<RestartRouteToken>,
-}
-
-impl IceCandidate {
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_wire(
-        candidate: String,
-        sdp_mid: Option<String>,
-        sdp_mline_index: Option<u16>,
-        username_fragment: Option<String>,
-        generation: u64,
-        restart_route_token: Option<&str>,
-    ) -> Result<Self, TransportError> {
-        let restart_route_token = parse_wire_route(generation, restart_route_token)?;
-        Ok(Self {
-            candidate,
-            sdp_mid,
-            sdp_mline_index,
-            username_fragment,
-            generation,
-            restart_route_token,
-        })
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn restart_route_token(&self) -> Option<&RestartRouteToken> {
-        self.restart_route_token.as_ref()
-    }
-
-    fn bind_restart(&mut self, generation: u64, token: RestartRouteToken) {
-        self.generation = generation;
-        self.restart_route_token = Some(token);
-    }
-
-    fn clear_restart_binding(&mut self) {
-        self.generation = 0;
-        self.restart_route_token = None;
-    }
-}
-
-impl fmt::Debug for IceCandidate {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("IceCandidate")
-            .field("candidate", &"[REDACTED]")
-            .field("sdp_mid", &self.sdp_mid)
-            .field("sdp_mline_index", &self.sdp_mline_index)
-            .field("username_fragment", &"[REDACTED]")
-            .field("generation", &self.generation)
-            .field(
-                "restart_route_token",
-                &self.restart_route_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish()
-    }
-}
-
-impl From<RTCIceCandidateInit> for IceCandidate {
-    fn from(value: RTCIceCandidateInit) -> Self {
-        Self {
-            candidate: value.candidate,
-            sdp_mid: value.sdp_mid,
-            sdp_mline_index: value.sdp_mline_index,
-            username_fragment: value.username_fragment,
-            generation: 0,
-            restart_route_token: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct RestartRouteEvidence {
-    generation: u64,
-    route_id: u64,
-    selected_pair: SelectedCandidatePairStats,
-    control_round_trip: bool,
-    media_round_trip: bool,
-}
-
-impl RestartRouteEvidence {
-    pub fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub fn selected_pair(&self) -> &SelectedCandidatePairStats {
-        &self.selected_pair
-    }
-
-    pub fn control_round_trip(&self) -> bool {
-        self.control_round_trip
-    }
-
-    pub fn media_round_trip(&self) -> bool {
-        self.media_round_trip
-    }
+fn ice_candidate_from_rtc(value: RTCIceCandidateInit) -> IceCandidate {
+    IceCandidate::initial(
+        value.candidate,
+        value.sdp_mid,
+        value.sdp_mline_index,
+        value.username_fragment,
+    )
 }
 
 enum PendingRestart {
@@ -975,14 +752,12 @@ impl Drop for PeerConstructionGuard {
     }
 }
 
-impl From<IceCandidate> for RTCIceCandidateInit {
-    fn from(mut value: IceCandidate) -> Self {
-        Self {
-            candidate: std::mem::take(&mut value.candidate),
-            sdp_mid: std::mem::take(&mut value.sdp_mid),
-            sdp_mline_index: value.sdp_mline_index,
-            username_fragment: std::mem::take(&mut value.username_fragment),
-        }
+fn ice_candidate_to_rtc(mut value: IceCandidate) -> RTCIceCandidateInit {
+    RTCIceCandidateInit {
+        candidate: std::mem::take(&mut value.candidate),
+        sdp_mid: std::mem::take(&mut value.sdp_mid),
+        sdp_mline_index: value.sdp_mline_index,
+        username_fragment: std::mem::take(&mut value.username_fragment),
     }
 }
 
@@ -1277,7 +1052,7 @@ impl WebRtcPeerConnection {
             Box::pin(async move {
                 if let Some(candidate) = candidate {
                     if let Ok(candidate) = candidate.to_json() {
-                        let _ = candidate_tx.try_send(candidate.into());
+                        let _ = candidate_tx.try_send(ice_candidate_from_rtc(candidate));
                     }
                 }
             })
@@ -1612,7 +1387,7 @@ impl WebRtcPeerConnection {
         let secrets = candidate_secret_values(&candidate);
         self.physical_snapshot()?
             .pc
-            .add_ice_candidate(candidate.into())
+            .add_ice_candidate(ice_candidate_to_rtc(candidate))
             .await
             .map_err(peer_error_redacted("add ICE candidate", &secrets))
     }
@@ -3210,34 +2985,6 @@ fn close_route_best_effort(peer: &WebRtcPeerConnection, meta: CleanupJobMeta) {
     let _ = peer.start_physical_shutdown_with_meta(meta, None);
 }
 
-fn decode_hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn invalid_route_token() -> TransportError {
-    TransportError::Message("invalid restart route token encoding".into())
-}
-
-fn parse_wire_route(
-    generation: u64,
-    token: Option<&str>,
-) -> Result<Option<RestartRouteToken>, TransportError> {
-    match (generation, token) {
-        (0, None) => Ok(None),
-        (0, Some(_)) => Err(TransportError::Message(
-            "initial signaling must not carry a restart route token".into(),
-        )),
-        (_, Some(token)) => RestartRouteToken::from_wire(token).map(Some),
-        (_, None) => Err(TransportError::Message(
-            "restart signaling requires an opaque route token".into(),
-        )),
-    }
-}
-
 fn require_generation(
     expected: u64,
     actual: u64,
@@ -3293,7 +3040,7 @@ fn restart_offer_fingerprint(
     let mut digest = Sha256::new();
     fingerprint_field(&mut digest, b"mrd-restart-offer-v1");
     fingerprint_field(&mut digest, &generation.to_be_bytes());
-    fingerprint_field(&mut digest, &route_token.0);
+    fingerprint_field(&mut digest, route_token.as_bytes());
     fingerprint_field(
         &mut digest,
         &[match offer.kind {
@@ -3497,7 +3244,7 @@ mod tests {
         assert_zeroizing_owner::<SessionDescription>();
         assert_zeroizing_owner::<IceCandidate>();
 
-        let token_wire = "ab".repeat(RESTART_ROUTE_TOKEN_BYTES);
+        let token_wire = "ab".repeat(32);
         let mut token = RestartRouteToken::from_wire(&token_wire).expect("route token");
         let mut description = SessionDescription::from_wire(
             SessionDescriptionType::Offer,
@@ -3527,7 +3274,7 @@ mod tests {
         candidate_clone.zeroize();
         emitted_token.zeroize();
 
-        assert_eq!(token.0, [0; RESTART_ROUTE_TOKEN_BYTES]);
+        assert_eq!(*token.as_bytes(), [0; 32]);
         assert!(emitted_token.is_empty());
         for owner in [&description, &description_clone] {
             assert!(owner.sdp.is_empty());

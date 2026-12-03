@@ -547,7 +547,7 @@ async fn real_console_agent_signed_capture_reaches_service_mux_and_decodes_then_
         .await
         .unwrap();
     let (sender, receiver) = MemoryTransportMux::pair(id.clone(), TransportMuxConfig::default());
-    let mut decoder = mrd_decode::H264SoftwareDecoder::new().unwrap();
+    let mut decoder = mrd_decode_openh264::H264SoftwareDecoder::new().unwrap();
     let decoded = tokio::time::timeout(Duration::from_secs(10), async {
         'frame: loop {
             let units = state.console_capture.drain(&state, &id, 8).await.unwrap();

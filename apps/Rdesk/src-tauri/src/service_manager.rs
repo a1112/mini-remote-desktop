@@ -801,43 +801,18 @@ fn resolve_service_exe_path() -> PathBuf {
 
 #[cfg(debug_assertions)]
 fn build_dev_service_executable() -> Result<()> {
-    let status = Command::new(cargo_command())
-        .arg("build")
-        .arg("-p")
-        .arg("mrd-service")
-        .current_dir(workspace_root())
+    let root = workspace_root();
+    let status = Command::new("node")
+        .arg(root.join("apps/Rdesk/scripts/prepare-mrd-service.mjs"))
+        .arg("--profile=debug")
+        .current_dir(root)
         .status()
-        .map_err(|error| anyhow::anyhow!("failed to run cargo build -p mrd-service: {error}"))?;
-
-    if !status.success() {
-        anyhow::bail!("cargo build -p mrd-service exited with status {status}");
-    }
-
+        .map_err(|error| anyhow::anyhow!("prepare development service: {error}"))?;
+    anyhow::ensure!(
+        status.success(),
+        "prepare development service exited with {status}"
+    );
     Ok(())
-}
-
-#[cfg(debug_assertions)]
-fn cargo_command() -> PathBuf {
-    if let Ok(cargo) = std::env::var("CARGO") {
-        if !cargo.trim().is_empty() {
-            return PathBuf::from(cargo);
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(home) = std::env::var("USERPROFILE") {
-            let cargo = PathBuf::from(home)
-                .join(".cargo")
-                .join("bin")
-                .join("cargo.exe");
-            if cargo.exists() {
-                return cargo;
-            }
-        }
-    }
-
-    PathBuf::from("cargo")
 }
 
 impl Default for ServiceManager {
@@ -1000,9 +975,10 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[test]
-    fn cargo_command_resolves_to_a_command_name() {
-        let command = cargo_command();
-        assert!(!command.as_os_str().is_empty());
+    fn development_build_uses_the_product_packaging_hook() {
+        assert!(workspace_root()
+            .join("apps/Rdesk/scripts/prepare-mrd-service.mjs")
+            .is_file());
     }
 
     #[test]

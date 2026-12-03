@@ -185,6 +185,12 @@ pub fn build_router(ipc_server: IpcServer, config: WebBridgeConfig) -> Router {
             axum::http::HeaderName::from_static(TOKEN_HEADER),
         ]);
 
+    if std::env::var("MRD_MOBILE_GATEWAY_ENABLED").is_ok_and(|value| value == "1") {
+        tracing::warn!(
+            "ignoring MRD_MOBILE_GATEWAY_ENABLED on the cleartext web bridge; run the standalone TLS gateway instead"
+        );
+    }
+
     Router::new()
         .route("/", get(index))
         .route("/health", get(health))
@@ -211,7 +217,6 @@ pub fn build_router(ipc_server: IpcServer, config: WebBridgeConfig) -> Router {
             resource_monitor: Arc::new(Mutex::new(ResourceMonitor::new())),
         })
         .layer(cors)
-        .merge(crate::mobile_gateway::router_from_env())
 }
 
 async fn index(State(state): State<WebBridgeState>) -> Html<String> {

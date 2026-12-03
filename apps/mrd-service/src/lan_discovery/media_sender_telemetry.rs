@@ -4,7 +4,7 @@ use mrd_ipc::{
     MediaProfile, MediaSenderTransportSnapshot, MediaStageMetrics, MediaTestImpairmentSnapshot,
 };
 use mrd_pipeline_core::{CapturedFrame, FramePixelFormat};
-use mrd_transport_quic_quinn::{
+use mrd_transport_api::quic::{
     QuinnDatagramEndpoint, QUIC_AU_FRAGMENT_HEADER_LEN, QUIC_MEDIA_V3_FRAGMENT_HEADER_LEN,
 };
 use serde::{Deserialize, Serialize};

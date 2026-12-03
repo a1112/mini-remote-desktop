@@ -13,6 +13,7 @@ CODEC="h264"
 CAPTURE_SOURCE_ID=""
 CAPTURE_SOURCE_KIND="display"
 NO_BUILD=0
+VERIFY_SIGNED_SESSION=0
 KEEP_TAURI_OPEN=0
 RENDER_DISPLAY=1
 MAX_STEADY_STAGE_P95_MS=10
@@ -69,6 +70,11 @@ Options:
   --hevc-raw-decode-max-pending-inputs VALUE
                                 Override MRD_VIDEOTOOLBOX_HEVC_RAW_DECODE_MAX_PENDING_INPUTS for the app.
   --no-render-display           Skip opening the receiver render window for diagnostics
+  --verify-signed-session   Verify attended LAN media over signed native backends without GUI
+                            Defaults to a generated pattern. Pass --capture-source-id to use
+                            an explicitly selected macOS display or window on this machine.
+                            MRD_PERF=1 enables timed measurement. MRD_PERF_PROFILE accepts
+                            360p30, 720p30 or 1080p60.
   --no-build
   --keep-tauri-open
   --no-motion-stimulus          Accepted for parity with the PowerShell runner
@@ -102,6 +108,7 @@ while [ "$#" -gt 0 ]; do
     --hevc-raw-decode-async) HEVC_RAW_DECODE_ASYNC="$2"; shift 2 ;;
     --hevc-raw-decode-max-pending-inputs) HEVC_RAW_DECODE_MAX_PENDING_INPUTS="$2"; shift 2 ;;
     --no-render-display) RENDER_DISPLAY=0; shift ;;
+    --verify-signed-session) VERIFY_SIGNED_SESSION=1; shift ;;
     --no-build) NO_BUILD=1; shift ;;
     --keep-tauri-open) KEEP_TAURI_OPEN=1; shift ;;
     --no-motion-stimulus) shift ;;
@@ -113,6 +120,33 @@ done
 if [ "$(uname -s)" != "Darwin" ]; then
   echo "This runner is macOS-only; use run_local_dual_process_lan_canary.ps1 on Windows." >&2
   exit 2
+fi
+
+if [ "$VERIFY_SIGNED_SESSION" -eq 1 ]; then
+  repo="$(cd "$REPO_ROOT" && pwd)"
+  case "$OUTPUT_DIR" in
+    /*) out="$OUTPUT_DIR" ;;
+    *) out="$repo/$OUTPUT_DIR" ;;
+  esac
+  mkdir -p "$out"
+  (
+    # Keep the signed compatibility epoch identical for the images and the
+    # fixture, and avoid the installed product's sockets, keychain and state.
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo/target}"
+    cd "$repo"
+    if [ "$NO_BUILD" -eq 0 ]; then
+      MRD_MACOS_SIGNING_IDENTITY="${MRD_MACOS_SIGNING_IDENTITY:--}" \
+        node scripts/packaging/prepare-kernel.mjs
+    fi
+    if [ -n "$CAPTURE_SOURCE_ID" ]; then
+      export MRD_TEST_SIGNED_CAPTURE_SOURCE="$CAPTURE_SOURCE_ID"
+    else
+      unset MRD_TEST_SIGNED_CAPTURE_SOURCE
+    fi
+    "${CARGO:-cargo}" test --locked -p mrd-service --lib \
+      attended_lan_session_decodes_frames_from_signed_capture_image -- --ignored --nocapture
+  ) 2>&1 | tee "$out/signed-native-session.log"
+  exit 0
 fi
 
 CODEC="$(printf '%s' "$CODEC" | tr '[:upper:]' '[:lower:]')"

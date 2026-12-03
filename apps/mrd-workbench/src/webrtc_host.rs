@@ -7,7 +7,6 @@ use std::{
     time::Duration,
 };
 
-use crate::app_settings::DecodePolicy;
 use crate::frame_sink::DecodedFrameSink;
 use crate::webrtc_media::{
     Av1AccessUnitAssembler, H264AccessUnitAssembler, HevcAccessUnitAssembler,
@@ -22,6 +21,7 @@ use mrd_observability::{
 use mrd_pipeline_core::{
     DecodedFrame, DecodedFrameData, EncodedAccessUnit, FrameCapture, VideoCodec, VideoEncoder,
 };
+use mrd_proto::DecodePolicy;
 use mrd_proto::SessionId;
 use mrd_signal_proto::{IceCandidate, SessionDescription};
 use mrd_transport_webrtc::{
@@ -1877,9 +1877,9 @@ mod tests {
         h264_decoder_backend_order, select_h264_decoder, EncodedRtpSender, H264Profile,
         RemoteAccessUnitAssembler, WebrtcHost, WebrtcHostSnapshot,
     };
-    use crate::app_settings::DecodePolicy;
     use crate::frame_sink::{DecodedFrameSink, DecodedFrameSnapshot};
     use crate::webrtc_media::H264AccessUnitAssembler;
+    use mrd_proto::DecodePolicy;
 
     fn ensure_rustls_crypto_provider() {
         static INSTALL: Once = Once::new();

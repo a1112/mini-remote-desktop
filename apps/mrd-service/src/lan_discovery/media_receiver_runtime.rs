@@ -16,7 +16,7 @@ use anyhow::Result;
 use mrd_ipc::MediaProfile;
 use mrd_pipeline_core::DecodedFrame;
 use mrd_proto::SessionId;
-use mrd_transport_quic_quinn::{
+use mrd_transport_api::quic::{
     QuicAuFrame, QuicAuReassemblerStats, QuicMediaCodec, QuicMediaFrame, QuicMediaPayloadType,
 };
 use std::sync::Arc;

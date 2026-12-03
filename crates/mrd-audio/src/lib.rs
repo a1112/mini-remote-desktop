@@ -3,8 +3,8 @@
 use anyhow::{bail, Result};
 use std::collections::{BTreeMap, VecDeque};
 
-#[cfg(target_os = "macos")]
-pub mod macos;
+mod backend;
+pub use backend::{AudioCapability, AudioPlayback, CapturedPacket, SystemAudioCapture};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 2;

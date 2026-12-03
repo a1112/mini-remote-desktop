@@ -156,7 +156,13 @@ pub(super) fn windows_lan_window_capture_uses_shared_texture(nvenc_h264_availabl
 #[cfg(windows)]
 pub(super) fn windows_lan_nvenc_h264_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| mrd_encode_nvenc::NvencH264Encoder::probe_h264_available().is_ok())
+    *AVAILABLE.get_or_init(|| {
+        crate::hardware_codec::probe(
+            &mrd_kernel::BackendSource::Installed,
+            crate::hardware_codec::Probe::NvencH264,
+        )
+        .is_ok()
+    })
 }
 
 #[cfg(windows)]

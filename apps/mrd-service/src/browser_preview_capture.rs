@@ -1,5 +1,5 @@
 #[cfg(windows)]
-use mrd_capture_dxgi::DxgiSharedTextureCapture;
+use mrd_capture_api::{capture_api, WindowsCapture, WindowsSource};
 
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,14 +34,17 @@ pub(crate) fn parse_browser_preview_display_source_id(
 #[cfg(windows)]
 pub(crate) fn open_browser_preview_dxgi_capture(
     source_id: Option<&str>,
-) -> Result<DxgiSharedTextureCapture, String> {
-    match parse_browser_preview_display_source_id(source_id)? {
-        BrowserPreviewDisplaySource::Primary => DxgiSharedTextureCapture::new_primary()
+) -> Result<Box<dyn WindowsCapture>, String> {
+    let source = parse_browser_preview_display_source_id(source_id)?;
+    let api =
+        capture_api(&mrd_kernel::BackendSource::Installed).map_err(|error| error.to_string())?;
+    match source {
+        BrowserPreviewDisplaySource::Primary => (api.open)(WindowsSource::DxgiPrimary)
             .map_err(|error| format!("DXGI capture unavailable: {error}")),
         BrowserPreviewDisplaySource::DisplaySourceId(source_id) => {
             let device_name = crate::display_mode::display_device_name_for_source_id(&source_id)
                 .map_err(|error| format!("resolve display source {source_id} failed: {error}"))?;
-            DxgiSharedTextureCapture::new_for_device_name(&device_name).map_err(|error| {
+            (api.open)(WindowsSource::DxgiDisplay(&device_name)).map_err(|error| {
                 format!("DXGI capture unavailable for {source_id} ({device_name}): {error}")
             })
         }
@@ -83,4 +86,23 @@ mod tests {
 
         assert!(error.contains("display source"));
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn open_browser_hardware_encoder(
+    kind: crate::hardware_codec::Encoder,
+    width: usize,
+    height: usize,
+    fps: u32,
+    bitrate: u32,
+) -> Result<Box<dyn mrd_pipeline_core::VideoEncoder + Send>, mrd_pipeline_core::PipelineError> {
+    crate::hardware_codec::encoder(
+        &mrd_kernel::BackendSource::Installed,
+        kind,
+        width,
+        height,
+        fps,
+        bitrate,
+        mrd_pipeline_core::ColorMode::Full,
+    )
 }

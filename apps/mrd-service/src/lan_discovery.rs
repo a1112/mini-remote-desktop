@@ -25,17 +25,17 @@ use mrd_proto::{DeviceId, SessionId};
 #[cfg(all(test, any(windows, target_os = "macos")))]
 use mrd_render::RenderFrame;
 #[cfg(test)]
-use mrd_transport_quic_quinn::QuicAuReassemblerConfig;
-use mrd_transport_quic_quinn::{
+use mrd_transport_api::quic::QuicAuReassemblerConfig;
+use mrd_transport_api::quic::{
     certificate_fingerprint_sha256, fragment_access_unit, fragment_media_payload_v3,
     is_quic_media_v3_datagram, QuicAuReassembler, QuicMediaPayloadType, QuicMediaReassembler,
     QuinnDatagramEndpoint, QuinnPreparedServer, QuinnServerBootstrap, QuinnServerListener,
     QUIC_AU_FRAGMENT_HEADER_LEN, QUIC_MEDIA_V3_FRAGMENT_HEADER_LEN,
 };
 #[cfg(test)]
-use mrd_transport_quic_quinn::{QuicAuFrame, QuinnDatagramPair};
+use mrd_transport_api::quic::{QuicAuFrame, QuinnDatagramPair};
 #[cfg(any(test, target_os = "macos"))]
-use mrd_transport_quic_quinn::{QuicAuReassemblerStats, QuicMediaCodec, QuicMediaFrame};
+use mrd_transport_api::quic::{QuicAuReassemblerStats, QuicMediaCodec, QuicMediaFrame};
 use ring::rand::{SecureRandom, SystemRandom};
 #[cfg(all(test, target_os = "macos"))]
 use std::collections::VecDeque;
@@ -48,8 +48,6 @@ use std::sync::Condvar as StdCondvar;
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-#[cfg(all(test, target_os = "macos"))]
-use std::time::Instant as StdInstant;
 use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{interval, timeout, Instant};
@@ -116,10 +114,12 @@ pub use lan_control_input::{
 };
 use local_network_identity::local_lan_announcement_mac_address;
 use media_access_unit::{h264_access_unit_is_keyframe, LanAccessUnitCodec};
+#[cfg(test)]
+use media_capabilities::lan_media_capabilities;
 use media_capabilities::{
-    lan_media_capabilities, lan_media_capabilities_with_input_control,
-    LAN_MEDIA_AV1_MAIN_420_8BIT_CAPABILITY, LAN_MEDIA_COLOR_MODE_CAPABILITY,
-    LAN_MEDIA_HEVC_MAIN10_420_10BIT_CAPABILITY, LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY,
+    lan_media_capabilities_for, LAN_MEDIA_AV1_MAIN_420_8BIT_CAPABILITY,
+    LAN_MEDIA_COLOR_MODE_CAPABILITY, LAN_MEDIA_HEVC_MAIN10_420_10BIT_CAPABILITY,
+    LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY,
 };
 #[cfg(all(test, target_os = "macos"))]
 use media_capabilities::{
@@ -193,9 +193,10 @@ use media_profile::format_media_profile;
 #[cfg(target_os = "macos")]
 use media_profile::normalize_lan_media_profile;
 use media_profile::{
-    apply_lan_media_profile_defaults, default_media_profile_negotiation,
-    ensure_peer_can_receive_selected_media, ensure_peer_supports_requested_media,
-    lan_runtime_media_profile, normalize_lan_codec_name, validate_media_profile,
+    apply_lan_media_profile_defaults, automatic_lan_media_profile,
+    default_media_profile_negotiation, ensure_peer_can_receive_selected_media,
+    ensure_peer_supports_requested_media, lan_runtime_media_profile, normalize_lan_codec_name,
+    validate_media_profile,
 };
 use media_receiver::decode_lan_desktop_frame;
 #[cfg(all(test, target_os = "macos"))]
@@ -370,6 +371,17 @@ const LAN_MEDIA_AUTHORIZATION_POLL_INTERVAL: Duration = Duration::from_millis(10
 // to avoid a reset/keyframe-request feedback loop while still bounding a
 // genuinely incomplete reliable frame.
 const LAN_QUIC_PERSISTENT_MEDIA_HOL_TIMEOUT: Duration = Duration::from_millis(750);
+fn cached_lan_media_capabilities(app_state: &AppState, input_available: bool) -> Vec<String> {
+    let mut capabilities = app_state
+        .lan_backend_capabilities
+        .get_or_init(|| lan_media_capabilities_for(false, &app_state.backends))
+        .clone();
+    if input_available {
+        capabilities.push(protocol::LAN_INPUT_CONTROL_CAPABILITY.to_string());
+    }
+    capabilities
+}
+
 const LAN_QUIC_PER_MESSAGE_CONCURRENT_READS: usize = 8;
 const LAN_QUIC_DATAGRAM_SEND_BUDGET_MIN_BITRATE_MBPS: u32 = 80;
 const LAN_QUIC_DATAGRAM_SEND_BUDGET_MIN_FPS: u32 = 120;
@@ -436,6 +448,8 @@ const LAN_MEDIA_RECEIVER_REORDER_MAX_PENDING_FRAMES: usize = 4;
 #[derive(Debug)]
 pub struct LanDiscoveryState {
     config: LanDiscoveryConfig,
+    #[cfg(all(test, target_os = "macos"))]
+    test_capture_source: Option<CaptureSource>,
     instance_id: String,
     running: AtomicBool,
     last_probe_ms: AtomicU64,
@@ -501,6 +515,8 @@ impl LanDiscoveryState {
     pub fn new(config: LanDiscoveryConfig) -> Self {
         Self {
             config,
+            #[cfg(all(test, target_os = "macos"))]
+            test_capture_source: None,
             instance_id: new_instance_id(),
             running: AtomicBool::new(false),
             last_probe_ms: AtomicU64::new(0),
@@ -1445,6 +1461,16 @@ pub async fn request_lan_remote_session_authorized(
     let target = peer.control_addr();
     let peer_transports = peer.transports.clone();
     let peer_media_capabilities = peer.media_capabilities_with_transports();
+    let source_media_capabilities = cached_lan_media_capabilities(app_state, false);
+    let requested_profile =
+        if requested_profile.is_none() && normalize_transport_kind(transport_kind) == "quic" {
+            Some(automatic_lan_media_profile(
+                &peer_media_capabilities,
+                &source_media_capabilities,
+            )?)
+        } else {
+            requested_profile
+        };
     ensure_peer_supports_requested_media(
         target_device_id,
         transport_kind,
@@ -1480,7 +1506,6 @@ pub async fn request_lan_remote_session_authorized(
     let request_issued_at_ms = now_ms();
     let request_expires_at_ms = request_issued_at_ms.saturating_add(30_000);
     let request_nonce = new_signed_nonce()?;
-    let source_media_capabilities = lan_media_capabilities();
     let mut request_payload = LanSessionRequest {
         magic: DISCOVERY_MAGIC.to_string(),
         app_id: DISCOVERY_APP_ID.to_string(),
@@ -2780,8 +2805,13 @@ async fn handle_signed_remote_session_request(
 
     let input_control_available =
         app_state.security_is_healthy() && app_state.control_input().lock().await.is_available();
+    let audio_available = request
+        .payload
+        .requested_scopes
+        .contains(&RemotePermissionScope::AudioListen)
+        && crate::session_audio::supported(&app_state.backends);
     let authorization_capabilities =
-        lan_authorization_capabilities_with_input_control(input_control_available);
+        lan_authorization_capabilities_with_runtime(input_control_available, audio_available);
     let durable_peer_ceiling =
         resolve_authenticated_peer_permission_ceiling(app_state, &request.payload.source_key_id)
             .await?;
@@ -3456,7 +3486,7 @@ fn post_admission_failure_for_error(
 
 #[cfg(test)]
 fn lan_authorization_capabilities() -> Vec<RemotePermissionScope> {
-    lan_authorization_capabilities_with_input_control(false)
+    lan_authorization_capabilities_with_runtime(false, cfg!(target_os = "macos"))
 }
 
 #[cfg(test)]
@@ -3477,12 +3507,14 @@ fn test_lan_media_capabilities() -> Vec<String> {
     capabilities
 }
 
-fn lan_authorization_capabilities_with_input_control(
+fn lan_authorization_capabilities_with_runtime(
     input_control_available: bool,
+    audio_available: bool,
 ) -> Vec<RemotePermissionScope> {
     let mut capabilities = vec![RemotePermissionScope::ScreenView];
-    #[cfg(target_os = "macos")]
-    capabilities.push(RemotePermissionScope::AudioListen);
+    if audio_available {
+        capabilities.push(RemotePermissionScope::AudioListen);
+    }
     if input_control_available {
         capabilities.extend([
             RemotePermissionScope::InputPointer,
@@ -3710,6 +3742,16 @@ async fn prepare_lan_remote_session(
     if transport != "quic" {
         return Err(format!("unsupported LAN media transport: {transport}"));
     }
+    let requested_profile = match requested_profile {
+        Some(profile) => Some(profile),
+        None => Some(
+            automatic_lan_media_profile(
+                &cached_lan_media_capabilities(app_state, false),
+                &source_media_capabilities,
+            )
+            .map_err(|error| error.to_string())?,
+        ),
+    };
     let negotiation =
         negotiate_media_profile(requested_profile).map_err(|error| error.to_string())?;
     if let Err(error) = ensure_peer_can_receive_selected_media(
@@ -3719,7 +3761,7 @@ async fn prepare_lan_remote_session(
     ) {
         return Err(error.to_string());
     }
-    let prepared_server = QuinnPreparedServer::generate()
+    let prepared_server = QuinnPreparedServer::generate_with(&app_state.backends)
         .map_err(|error| format!("failed to prepare LAN QUIC identity: {error}"))?;
 
     Ok(LanRemoteSessionPreparation {
@@ -3826,21 +3868,28 @@ async fn commit_prepared_lan_remote_session_with_timeout(
         }
     }
     #[cfg(test)]
-    let capture_selection = Some(CaptureSourceSelection {
-        session_id: session_id.clone(),
-        source: synthetic_capture_source(),
-        status: "selected".to_string(),
-        reason: Some("test synthetic capture source".to_string()),
-    });
-    #[cfg(not(test))]
-    let capture_selection = crate::capture_source::default_capture_source(false)
-        .ok()
-        .map(|source| CaptureSourceSelection {
+    let capture_selection = {
+        #[cfg(target_os = "macos")]
+        let native_source = app_state.lan_discovery.test_capture_source.clone();
+        #[cfg(not(target_os = "macos"))]
+        let native_source = None;
+        Some(CaptureSourceSelection {
             session_id: session_id.clone(),
-            source,
+            source: native_source.unwrap_or_else(synthetic_capture_source),
             status: "selected".to_string(),
-            reason: Some("default fullscreen capture source".to_string()),
-        });
+            reason: Some("test synthetic capture source".to_string()),
+        })
+    };
+    #[cfg(not(test))]
+    let capture_selection =
+        crate::capture_source::default_capture_source_for(&app_state.backends, false)
+            .ok()
+            .map(|source| CaptureSourceSelection {
+                session_id: session_id.clone(),
+                source,
+                status: "selected".to_string(),
+                reason: Some("default fullscreen capture source".to_string()),
+            });
     let snapshot = SessionSnapshot {
         session_id: session_id.clone(),
         transport,
@@ -3976,7 +4025,7 @@ async fn accept_lan_capture_sources_request(
     limit: Option<u32>,
 ) -> Result<Vec<CaptureSource>> {
     ensure_active_sender_session(app_state, session_id, "capture source listing").await?;
-    crate::capture_source::list_capture_sources(include_previews, limit)
+    crate::capture_source::list_capture_sources_for(&app_state.backends, include_previews, limit)
 }
 
 async fn accept_lan_capture_source_select(
@@ -3984,7 +4033,7 @@ async fn accept_lan_capture_source_select(
     session_id: &SessionId,
     source_id: &str,
 ) -> Result<CaptureSourceSelection> {
-    let source = crate::capture_source::find_capture_source(source_id)?;
+    let source = crate::capture_source::find_capture_source_for(&app_state.backends, source_id)?;
     accept_lan_capture_source_select_from_sources(app_state, session_id, source_id, vec![source])
         .await
 }
@@ -4361,7 +4410,7 @@ async fn build_announcement(
         transports,
         service_build_id: Some(service_build_id()),
         media_protocol_version: Some(LAN_MEDIA_PROTOCOL_VERSION),
-        media_capabilities: lan_media_capabilities_with_input_control(input_control_available),
+        media_capabilities: cached_lan_media_capabilities(app_state, input_control_available),
         mac_address: local_lan_announcement_mac_address(),
         timestamp_ms: issued_at_ms,
     };
@@ -4451,7 +4500,7 @@ async fn start_lan_media_receiver_with_timeout(
     let bootstrap = quic_bootstrap_for_peer(quic.clone(), peer_ip)?;
     let endpoint = timeout(
         connect_timeout,
-        QuinnDatagramEndpoint::connect_client("0.0.0.0:0", &bootstrap),
+        QuinnDatagramEndpoint::connect_with(&app_state.backends, "0.0.0.0:0", &bootstrap),
     )
     .await
     .context("timed out connecting LAN QUIC media receiver")?
@@ -5298,7 +5347,8 @@ async fn send_quic_media_loop(
                 }
                 if !lan_capture_config_matches(active_capture_config.as_ref(), &source_id, &profile)
                 {
-                    match create_lan_frame_capture(&source_id, &profile).await {
+                    match create_lan_frame_capture(&app_state.backends, &source_id, &profile).await
+                    {
                         Ok(next_capture) => {
                             match LanSenderFrameCapture::new(next_capture, &profile) {
                                 Ok(next_sender_capture) => {
@@ -5483,6 +5533,7 @@ async fn send_quic_media_loop(
                     );
                     let encoder_create_started = Instant::now();
                     match create_lan_encoder(
+                        &app_state.backends,
                         requested_codec,
                         frame.width,
                         frame.height,
@@ -5545,9 +5596,10 @@ async fn send_quic_media_loop(
                     .as_ref()
                     .is_some_and(|encoder| encoder.requires_cpu_capture(&frame))
                 {
-                    let cpu_capture = create_software_frame_capture(&source_id, &profile)
-                        .await
-                        .and_then(|capture| LanSenderFrameCapture::new(capture, &profile));
+                    let cpu_capture =
+                        create_software_frame_capture(&app_state.backends, &source_id, &profile)
+                            .await
+                            .and_then(|capture| LanSenderFrameCapture::new(capture, &profile));
                     match cpu_capture {
                         Ok(next_capture) => {
                             capture = Some(next_capture);
@@ -6439,7 +6491,10 @@ fn lan_local_render_refresh_hz() -> Option<u32> {
         return Some(refresh_hz);
     }
 
-    *LOCAL_RENDER_REFRESH_HZ.get_or_init(mrd_capture_macos::highest_current_display_refresh_hz)
+    *LOCAL_RENDER_REFRESH_HZ.get_or_init(|| {
+        let api = mrd_capture_api::capture_api(&mrd_kernel::BackendSource::Installed).ok()?;
+        (api.highest_refresh_hz)()
+    })
 }
 
 async fn maybe_send_lan_keyframe_request(
@@ -7609,8 +7664,7 @@ async fn macos_render_proxy_compressed_media_surface_available(
         .media_surface_renderers
         .lock()
         .await
-        .session_surface_count(session_id)
-        > 0
+        .accepts_compressed(session_id)
 }
 
 #[cfg(target_os = "macos")]

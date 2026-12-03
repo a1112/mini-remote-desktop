@@ -1,12 +1,14 @@
 #[cfg(windows)]
+use crate::browser_preview_capture::open_browser_hardware_encoder;
+#[cfg(windows)]
 use crate::browser_preview_capture::open_browser_preview_dxgi_capture;
+#[cfg(windows)]
+use crate::hardware_codec::Encoder;
 use bytes::Bytes;
 #[cfg(windows)]
-use mrd_encode_nvenc::{NvencH264Encoder, NvencHevcEncoder};
+use mrd_pipeline_core::VideoEncoder;
 #[cfg(windows)]
 use mrd_pipeline_core::{EncodedAccessUnit, VideoCodec};
-#[cfg(windows)]
-use mrd_pipeline_core::{FrameCapture, VideoEncoder};
 use serde::{Deserialize, Serialize};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -193,9 +195,9 @@ pub fn spawn_browser_webcodecs_capture_sender(
 
 #[cfg(windows)]
 enum BrowserWebcodecsEncoder {
-    H264(NvencH264Encoder),
-    Hevc(NvencHevcEncoder),
-    HevcMain10(NvencHevcEncoder),
+    H264(Box<dyn VideoEncoder + Send>),
+    Hevc(Box<dyn VideoEncoder + Send>),
+    HevcMain10(Box<dyn VideoEncoder + Send>),
 }
 
 #[cfg(windows)]
@@ -252,21 +254,24 @@ fn run_browser_webcodecs_capture_sender(
     let width = capture.width() as u32;
     let height = capture.height() as u32;
     let encoder_result = match selected_codec {
-        BrowserWebcodecsPreviewCodec::H264 => NvencH264Encoder::new_max_speed_with_bitrate(
+        BrowserWebcodecsPreviewCodec::H264 => open_browser_hardware_encoder(
+            Encoder::NvencH264,
             capture.width(),
             capture.height(),
             fps,
             bitrate_bps,
         )
         .map(BrowserWebcodecsEncoder::H264),
-        BrowserWebcodecsPreviewCodec::Hevc => NvencHevcEncoder::new_max_speed_with_bitrate(
+        BrowserWebcodecsPreviewCodec::Hevc => open_browser_hardware_encoder(
+            Encoder::NvencHevcFast,
             capture.width(),
             capture.height(),
             fps,
             bitrate_bps,
         )
         .map(BrowserWebcodecsEncoder::Hevc),
-        BrowserWebcodecsPreviewCodec::HevcMain10 => NvencHevcEncoder::new_main10_with_bitrate(
+        BrowserWebcodecsPreviewCodec::HevcMain10 => open_browser_hardware_encoder(
+            Encoder::NvencHevcMain10,
             capture.width(),
             capture.height(),
             fps,

@@ -1050,7 +1050,7 @@ impl TestOrchestrator {
 
     /// Get environment capabilities
     pub fn get_capabilities(&self) -> Result<EnvironmentSnapshot> {
-        let hw_info = crate::device_info::get_hardware_info();
+        let hw_info = mrd_device_registration::hardware::get_hardware_info();
 
         // Detect available encoders
         let mut available_encoders = vec!["none".to_string(), "openh264".to_string()];

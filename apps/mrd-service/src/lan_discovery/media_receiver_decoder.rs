@@ -60,7 +60,7 @@ pub(super) async fn create_lan_receiver_decoder_with_preference(
     let mut last_error = None;
     let selected_profile = selected_media_profile(app_state, session_id).await;
     for backend in lan_receiver_decoder_candidates(codec, preferred_backend) {
-        match create_lan_video_decoder(backend) {
+        match create_lan_video_decoder_for(&app_state.backends, backend) {
             Ok(decoder) => {
                 let mut pipelines = app_state.media_pipelines.lock().await;
                 pipelines.set_active_decoder(session_id.clone(), backend);
@@ -101,7 +101,7 @@ pub(super) async fn try_decode_keyframe_with_fallback(
             .into_iter()
             .filter(|backend| *backend != failed_backend),
         payload,
-        create_lan_video_decoder,
+        |backend| create_lan_video_decoder_for(&app_state.backends, backend),
     )
     .map_err(|error| anyhow::anyhow!("{failed_backend}: {primary_error:#} | {error:#}"))?;
     app_state
@@ -156,21 +156,33 @@ fn decode_keyframe_with_candidates(
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+#[cfg(test)]
 pub(super) fn create_lan_video_decoder(backend: &str) -> Result<Box<dyn VideoDecoder>> {
-    #[cfg(target_os = "macos")]
-    if backend == "videotoolbox" {
-        return mrd_codec_videotoolbox::VideoToolboxH264Decoder::new()
-            .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
-            .map_err(|error| anyhow::anyhow!(error.to_string()));
-    }
-    #[cfg(target_os = "macos")]
-    if backend == "videotoolbox_hevc" {
-        return mrd_codec_videotoolbox::VideoToolboxHevcDecoder::new()
-            .map(|decoder| Box::new(decoder) as Box<dyn VideoDecoder>)
-            .map_err(|error| anyhow::anyhow!(error.to_string()));
-    }
+    create_lan_video_decoder_for(&mrd_kernel::BackendSource::Installed, backend)
+}
 
-    mrd_decode::create_decoder(backend).map_err(|error| anyhow::anyhow!(error.to_string()))
+pub(super) fn create_lan_video_decoder_for(
+    backends: &mrd_kernel::BackendSource,
+    backend: &str,
+) -> Result<Box<dyn VideoDecoder>> {
+    if backend == "h264_software" {
+        return Ok(Box::new(backends.decoder()?));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(probe) = match backend {
+        "videotoolbox" => Some(crate::hardware_codec::Probe::VideoToolboxH264Decode),
+        "videotoolbox_hevc" => Some(crate::hardware_codec::Probe::VideoToolboxHevcDecode),
+        _ => None,
+    } {
+        if matches!(
+            std::env::var("MRD_DISABLE_VIDEOTOOLBOX_DECODER").as_deref(),
+            Ok("1") | Ok("true") | Ok("yes")
+        ) {
+            anyhow::bail!("VideoToolbox LAN decoder disabled");
+        }
+        crate::hardware_codec::probe(backends, probe).map_err(anyhow::Error::msg)?;
+    }
+    crate::hardware_codec::decoder(backends, backend).map_err(Into::into)
 }
 
 #[cfg(test)]

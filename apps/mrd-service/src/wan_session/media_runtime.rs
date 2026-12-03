@@ -18,9 +18,11 @@ use crate::{
 use mrd_application::ports::{
     TransportEnvelope, TransportLane, TransportMuxPort, TransportSendOutcome, VideoEnvelopeMetadata,
 };
-use mrd_decode::H264SoftwareDecoder;
-use mrd_encode_openh264::OpenH264Encoder;
 use mrd_ipc::{MediaProfile, MediaProfileNegotiation};
+#[cfg(test)]
+use mrd_kernel::BackendDecoder;
+#[cfg(test)]
+use mrd_kernel::BackendEncoder;
 #[cfg(any(test, debug_assertions))]
 use mrd_pipeline_core::FramePixelFormat;
 use mrd_pipeline_core::{CapturedFrame, VideoDecoder, VideoEncoder};
@@ -268,13 +270,15 @@ async fn run_target_runtime(
         test_synthetic_capture,
     )
     .await?;
-    let mut encoder = OpenH264Encoder::new_with_bitrate(
-        profile.width as usize,
-        profile.height as usize,
-        profile.fps,
-        profile.bitrate_mbps.saturating_mul(1_000_000),
-    )
-    .map_err(|_| WanMediaRuntimeError::Codec)?;
+    let mut encoder = app_state
+        .backends
+        .encoder(
+            profile.width as usize,
+            profile.height as usize,
+            profile.fps,
+            profile.bitrate_mbps.saturating_mul(1_000_000),
+        )
+        .map_err(|_| WanMediaRuntimeError::Codec)?;
     let mut sequence = 0_u64;
     let frame_period = Duration::from_micros(1_000_000 / u64::from(profile.fps.max(1)));
     let mut pacing = tokio::time::interval(frame_period);
@@ -425,7 +429,10 @@ async fn run_controller_runtime(
     mux: Arc<dyn TransportMuxPort>,
     ready: &mut Option<WanMediaReadySender>,
 ) -> Result<(), WanMediaRuntimeError> {
-    let mut decoder = H264SoftwareDecoder::new().map_err(|_| WanMediaRuntimeError::Codec)?;
+    let mut decoder = app_state
+        .backends
+        .decoder()
+        .map_err(|_| WanMediaRuntimeError::Codec)?;
     let mut last_sequence = None;
     loop {
         let envelope = mux
@@ -525,7 +532,7 @@ async fn create_target_capture(
     let source_id = selected_capture_source_id(app_state, session_id)
         .await
         .map_err(|_| WanMediaRuntimeError::Capture)?;
-    let capture = create_software_frame_capture(&source_id, profile)
+    let capture = create_software_frame_capture(&app_state.backends, &source_id, profile)
         .await
         .map(Box::new)
         .map(WanFrameCapture::Platform)
@@ -682,7 +689,7 @@ mod capture_profile_tests {
         let frame = prepare_frame_for_h264(source, &profile).unwrap();
         assert_eq!((frame.width, frame.height), (1280, 720));
         assert_eq!(frame.timestamp_us, timestamp);
-        let mut encoder = OpenH264Encoder::new_with_bitrate(
+        let mut encoder = BackendEncoder::new_with_bitrate(
             profile.width as usize,
             profile.height as usize,
             profile.fps,
@@ -693,7 +700,7 @@ mod capture_profile_tests {
             .encode(&frame)
             .expect("approved-profile frame must encode");
         assert!(units.iter().any(|unit| unit.is_keyframe));
-        let mut decoder = H264SoftwareDecoder::new().unwrap();
+        let mut decoder = BackendDecoder::new().unwrap();
         for unit in units {
             decoder.push_access_unit(&unit.bytes).unwrap();
         }

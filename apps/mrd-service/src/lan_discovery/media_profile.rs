@@ -42,6 +42,84 @@ pub(crate) fn default_media_profile() -> MediaProfile {
     profile
 }
 
+pub(super) fn automatic_lan_media_profile(
+    encoder_capabilities: &[String],
+    decoder_capabilities: &[String],
+) -> Result<MediaProfile> {
+    let can_use = |profile| {
+        missing_profile_media_capabilities(profile, encoder_capabilities).is_empty()
+            && missing_profile_receiver_media_capabilities(profile, decoder_capabilities).is_empty()
+    };
+    let mut hevc = MediaProfile {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_mbps: 20,
+        codec: "hevc".to_string(),
+        ..MediaProfile::default()
+    };
+    apply_lan_media_profile_defaults(&mut hevc);
+    let hardware_hevc_decoder = advertises_any(
+        decoder_capabilities,
+        &[
+            "decode.nvdec_hevc",
+            "nvdec_hevc",
+            "nvdec_hevc_d3d11_shared",
+            "decode.videotoolbox_hevc",
+            "decode.linux_hevc",
+            "linux_hevc",
+        ],
+    );
+    if hardware_hevc_decoder && can_use(&hevc) {
+        return Ok(hevc);
+    }
+
+    let mut h264 = MediaProfile::default();
+    if can_use(&h264) {
+        let hardware_h264_encoder = advertises_any(
+            encoder_capabilities,
+            &[
+                "encode.nvenc_h264",
+                "nvenc_h264",
+                "encode.videotoolbox_h264",
+                "videotoolbox_h264",
+            ],
+        );
+        let hardware_h264_decoder = advertises_any(
+            decoder_capabilities,
+            &[
+                "decode.nvdec",
+                "nvdec",
+                "decode.videotoolbox_h264",
+                "decode.videotoolbox",
+                "videotoolbox",
+                "decode.linux_h264",
+                "linux_h264",
+            ],
+        );
+        if hardware_h264_encoder && hardware_h264_decoder {
+            h264.width = 1920;
+            h264.height = 1080;
+            h264.fps = 60;
+            h264.bitrate_mbps = 20;
+            return Ok(h264);
+        }
+        return Ok(bounded_software_profile(h264));
+    }
+    if can_use(&hevc) {
+        return Ok(bounded_software_profile(hevc));
+    }
+    anyhow::bail!("LAN peers have no mutually available HEVC or H.264 path")
+}
+
+fn bounded_software_profile(mut profile: MediaProfile) -> MediaProfile {
+    profile.width = 1280;
+    profile.height = 720;
+    profile.fps = 30;
+    profile.bitrate_mbps = 8;
+    profile
+}
+
 pub(crate) fn default_media_profile_negotiation() -> MediaProfileNegotiation {
     let profile = default_media_profile();
     MediaProfileNegotiation {
@@ -401,13 +479,7 @@ fn missing_capability_groups(
 ) -> Vec<String> {
     groups
         .iter()
-        .filter(|(_, aliases)| {
-            !aliases.iter().any(|alias| {
-                peer_media_capabilities
-                    .iter()
-                    .any(|capability| capability.eq_ignore_ascii_case(alias))
-            })
-        })
+        .filter(|(_, aliases)| !advertises_any(peer_media_capabilities, aliases))
         .map(|(label, aliases)| {
             if aliases.len() == 1 && aliases[0] == *label {
                 (*label).to_string()
@@ -416,6 +488,100 @@ fn missing_capability_groups(
             }
         })
         .collect()
+}
+
+fn advertises_any(capabilities: &[String], aliases: &[&str]) -> bool {
+    capabilities.iter().any(|capability| {
+        aliases
+            .iter()
+            .any(|alias| capability.eq_ignore_ascii_case(alias))
+    })
+}
+
+#[cfg(test)]
+mod automatic_profile_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_profile_prefers_a_mutual_hevc_path() {
+        let encoder = [
+            "videotoolbox_hevc".to_string(),
+            LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY.to_string(),
+            "openh264_fallback".to_string(),
+        ];
+        let decoder = [
+            "decode.videotoolbox_hevc".to_string(),
+            LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY.to_string(),
+            "decode.software".to_string(),
+        ];
+        let selected = automatic_lan_media_profile(&encoder, &decoder).unwrap();
+        assert_eq!(
+            (
+                selected.codec.as_str(),
+                selected.width,
+                selected.height,
+                selected.fps
+            ),
+            ("hevc", 1920, 1080, 60)
+        );
+    }
+
+    #[test]
+    fn automatic_profile_uses_bounded_h264_when_only_h264_is_mutual() {
+        let encoder = [
+            "videotoolbox_hevc".to_string(),
+            LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY.to_string(),
+            "openh264_fallback".to_string(),
+        ];
+        let decoder = ["decode.software".to_string()];
+        let selected = automatic_lan_media_profile(&encoder, &decoder).unwrap();
+        assert_eq!(
+            (
+                selected.codec.as_str(),
+                selected.width,
+                selected.height,
+                selected.fps
+            ),
+            ("h264", 1280, 720, 30)
+        );
+    }
+
+    #[test]
+    fn automatic_profile_prefers_hardware_h264_over_software_hevc_decode() {
+        let encoder = [
+            "videotoolbox_hevc".to_string(),
+            LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY.to_string(),
+            "videotoolbox_h264".to_string(),
+        ];
+        let decoder = [
+            "decode.ffmpeg_hevc".to_string(),
+            LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY.to_string(),
+            "decode.nvdec".to_string(),
+        ];
+        let selected = automatic_lan_media_profile(&encoder, &decoder).unwrap();
+        assert_eq!(
+            (
+                selected.codec.as_str(),
+                selected.width,
+                selected.height,
+                selected.fps
+            ),
+            ("h264", 1920, 1080, 60)
+        );
+    }
+
+    #[test]
+    fn automatic_profile_refuses_unusable_encode_decode_directions() {
+        let encoder = [
+            "decode.videotoolbox_hevc".to_string(),
+            "decode.software".to_string(),
+        ];
+        let decoder = [
+            "videotoolbox_hevc".to_string(),
+            "openh264_fallback".to_string(),
+        ];
+        assert!(automatic_lan_media_profile(&encoder, &decoder).is_err());
+    }
 }
 
 fn profile_requests_non_full_color(profile: &MediaProfile) -> bool {

@@ -3,47 +3,37 @@ use std::{
     hint,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Arc, Mutex, Once,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(windows)]
+use crate::browser_preview_capture::open_browser_hardware_encoder;
+#[cfg(windows)]
 use crate::browser_preview_capture::open_browser_preview_dxgi_capture;
 #[cfg(windows)]
-use mrd_encode_nvenc::{NvencH264Encoder, NvencHevcEncoder};
+use crate::hardware_codec::Encoder;
 #[cfg(windows)]
-use mrd_encode_nvenc_av1::NvencAv1Encoder;
+use mrd_pipeline_core::VideoEncoder;
 use mrd_pipeline_core::{EncodedAccessUnit, VideoCodec};
 #[cfg(windows)]
-use mrd_pipeline_core::{FrameCapture, VideoEncoder};
-use mrd_transport_webrtc::{
-    Av1RtpSender, H264Profile, H264RtpSender, H264SampleSender, HevcRtpSender,
+use mrd_transport_api::browser::BrowserPreviewTimingSendResult;
+use mrd_transport_api::{
+    browser::{self, BrowserPreviewConfig, BrowserPreviewPeer},
+    webrtc::H264Profile,
 };
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
-use webrtc::{
-    api::{
-        interceptor_registry::register_default_interceptors, media_engine::MediaEngine,
-        setting_engine::SettingEngine, APIBuilder,
-    },
-    data_channel::{data_channel_state::RTCDataChannelState, RTCDataChannel},
-    interceptor::registry::Registry,
-    peer_connection::{
-        configuration::RTCConfiguration, peer_connection_state::RTCPeerConnectionState,
-        sdp::session_description::RTCSessionDescription, RTCPeerConnection,
-    },
-    track::track_local::TrackLocal,
-};
-
+#[cfg(windows)]
+use tracing::info;
+use tracing::warn;
 const DEFAULT_BROWSER_PREVIEW_FPS: u32 = 120;
 const MAX_BROWSER_PREVIEW_FPS: u32 = 144;
 const DEFAULT_BROWSER_PREVIEW_BITRATE_MBPS: u32 = 80;
 const MAX_BROWSER_PREVIEW_BITRATE_MBPS: u32 = 160;
 const BROWSER_PREVIEW_QUEUE_TARGET_LATENCY_MS: u32 = 96;
-const BROWSER_FRAME_TIMING_CHANNEL_LABEL: &str = "mrd-frame-timing";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BrowserWebrtcPreviewStartRequest {
@@ -98,7 +88,7 @@ pub struct BrowserWebrtcPreviewHost {
 }
 
 struct BrowserWebrtcPreviewSession {
-    pc: Arc<RTCPeerConnection>,
+    peer: Arc<dyn BrowserPreviewPeer>,
     running: Arc<AtomicBool>,
     sender_task: JoinHandle<()>,
 }
@@ -130,13 +120,6 @@ struct BrowserPreviewFrameTimingMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     rtp_timestamp: Option<u32>,
     keyframe: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BrowserPreviewTimingSendResult {
-    Sent,
-    NoChannel,
-    NotOpen,
 }
 
 impl BrowserPreviewFrameTimingMessage {
@@ -210,133 +193,19 @@ fn take_timing_samples(samples: &Mutex<Vec<u64>>) -> Vec<u64> {
     std::mem::take(&mut *samples)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BrowserPreviewSenderTrackKind {
-    Rtp,
-    Sample,
-}
-
-fn browser_preview_sender_track_kind(bitrate_bps: u32) -> BrowserPreviewSenderTrackKind {
-    if bitrate_bps <= 20_000_000 {
-        BrowserPreviewSenderTrackKind::Rtp
-    } else {
-        BrowserPreviewSenderTrackKind::Sample
-    }
-}
-
-struct BrowserPreviewMediaSendReport {
-    bytes_written: usize,
-    rtp_timestamp: Option<u32>,
-}
-
-enum BrowserPreviewMediaSender {
-    H264Rtp(H264RtpSender),
-    H264Sample(H264SampleSender),
-    HevcRtp(HevcRtpSender),
-    Av1Rtp(Av1RtpSender),
-}
-
-impl BrowserPreviewMediaSender {
-    fn new(
-        track_id: impl Into<String>,
-        stream_id: impl Into<String>,
-        fps: u32,
-        codec: BrowserWebrtcPreviewCodec,
-        profile: H264Profile,
-        profile_level_id: impl Into<String>,
-        bitrate_bps: u32,
-    ) -> Self {
-        let track_id = track_id.into();
-        let stream_id = stream_id.into();
-        let profile_level_id = profile_level_id.into();
-        match codec {
-            BrowserWebrtcPreviewCodec::H264 => match browser_preview_sender_track_kind(bitrate_bps)
-            {
-                BrowserPreviewSenderTrackKind::Rtp => {
-                    Self::H264Rtp(H264RtpSender::new_with_profile_level_id(
-                        track_id,
-                        stream_id,
-                        fps,
-                        1200,
-                        profile,
-                        profile_level_id,
-                    ))
-                }
-                BrowserPreviewSenderTrackKind::Sample => {
-                    Self::H264Sample(H264SampleSender::new_with_profile_level_id(
-                        track_id,
-                        stream_id,
-                        fps,
-                        profile_level_id,
-                    ))
-                }
-            },
-            BrowserWebrtcPreviewCodec::Hevc => {
-                Self::HevcRtp(HevcRtpSender::new(track_id, stream_id, fps, 1200))
-            }
-            BrowserWebrtcPreviewCodec::Av1 => {
-                Self::Av1Rtp(Av1RtpSender::new(track_id, stream_id, fps, 1200))
-            }
-        }
-    }
-
-    fn track_kind(&self) -> BrowserPreviewSenderTrackKind {
-        match self {
-            Self::H264Rtp(_) | Self::HevcRtp(_) | Self::Av1Rtp(_) => {
-                BrowserPreviewSenderTrackKind::Rtp
-            }
-            Self::H264Sample(_) => BrowserPreviewSenderTrackKind::Sample,
-        }
-    }
-
-    fn track(&self) -> Arc<dyn TrackLocal + Send + Sync> {
-        match self {
-            Self::H264Rtp(sender) => sender.track(),
-            Self::H264Sample(sender) => sender.track(),
-            Self::HevcRtp(sender) => sender.track(),
-            Self::Av1Rtp(sender) => sender.track(),
-        }
-    }
-
-    async fn send_access_unit_with_report(
-        &mut self,
-        access_unit: &EncodedAccessUnit,
-    ) -> Result<BrowserPreviewMediaSendReport, mrd_transport_webrtc::TransportError> {
-        match self {
-            Self::H264Rtp(sender) => {
-                let report = sender.send_access_unit_with_report(access_unit).await?;
-                Ok(BrowserPreviewMediaSendReport {
-                    bytes_written: report.bytes_written,
-                    rtp_timestamp: Some(report.rtp_timestamp),
-                })
-            }
-            Self::H264Sample(sender) => {
-                let report = sender.send_access_unit_with_report(access_unit).await?;
-                Ok(BrowserPreviewMediaSendReport {
-                    bytes_written: report.bytes_written,
-                    rtp_timestamp: None,
-                })
-            }
-            Self::HevcRtp(sender) => {
-                let report = sender.send_access_unit_with_report(access_unit).await?;
-                Ok(BrowserPreviewMediaSendReport {
-                    bytes_written: report.bytes_written,
-                    rtp_timestamp: Some(report.rtp_timestamp),
-                })
-            }
-            Self::Av1Rtp(sender) => Ok(BrowserPreviewMediaSendReport {
-                bytes_written: sender.send_access_unit(access_unit).await?,
-                rtp_timestamp: None,
-            }),
-        }
+fn preview_video_codec(codec: BrowserWebrtcPreviewCodec) -> VideoCodec {
+    match codec {
+        BrowserWebrtcPreviewCodec::H264 => VideoCodec::H264,
+        BrowserWebrtcPreviewCodec::Hevc => VideoCodec::Hevc,
+        BrowserWebrtcPreviewCodec::Av1 => VideoCodec::Av1,
     }
 }
 
 #[cfg(windows)]
 enum BrowserPreviewEncoder {
-    H264(NvencH264Encoder),
-    Hevc(NvencHevcEncoder),
-    Av1(NvencAv1Encoder),
+    H264(Box<dyn VideoEncoder + Send>),
+    Hevc(Box<dyn VideoEncoder + Send>),
+    Av1(Box<dyn VideoEncoder + Send>),
 }
 
 #[cfg(windows)]
@@ -350,17 +219,25 @@ impl BrowserPreviewEncoder {
     ) -> Result<Self, mrd_pipeline_core::PipelineError> {
         match codec {
             BrowserWebrtcPreviewCodec::H264 => {
-                NvencH264Encoder::new_max_speed_with_bitrate(width, height, fps, bitrate_bps)
+                open_browser_hardware_encoder(Encoder::NvencH264, width, height, fps, bitrate_bps)
                     .map(Self::H264)
             }
-            BrowserWebrtcPreviewCodec::Hevc => {
-                NvencHevcEncoder::new_max_speed_with_bitrate(width, height, fps, bitrate_bps)
-                    .map(Self::Hevc)
-            }
-            BrowserWebrtcPreviewCodec::Av1 => {
-                let _ = bitrate_bps;
-                NvencAv1Encoder::new_high_refresh_rate(width, height, fps).map(Self::Av1)
-            }
+            BrowserWebrtcPreviewCodec::Hevc => open_browser_hardware_encoder(
+                Encoder::NvencHevcFast,
+                width,
+                height,
+                fps,
+                bitrate_bps,
+            )
+            .map(Self::Hevc),
+            BrowserWebrtcPreviewCodec::Av1 => open_browser_hardware_encoder(
+                Encoder::NvencAv1HighRefreshDefaultBitrate,
+                width,
+                height,
+                fps,
+                0,
+            )
+            .map(Self::Av1),
         }
     }
 
@@ -508,8 +385,6 @@ impl BrowserWebrtcPreviewHost {
         &mut self,
         request: BrowserWebrtcPreviewStartRequest,
     ) -> Result<BrowserWebrtcPreviewAnswer, String> {
-        ensure_rustls_crypto_provider();
-
         let session_id = request.session_id.trim().to_string();
         if session_id.is_empty() {
             return Err("browser WebRTC preview session_id is empty".to_string());
@@ -536,117 +411,20 @@ impl BrowserWebrtcPreviewHost {
             request.width,
             request.height,
         )?;
-        let pc = build_peer_connection().await?;
         let running = Arc::new(AtomicBool::new(true));
-        let frame_timing_channel = Arc::new(Mutex::new(None::<Arc<RTCDataChannel>>));
-        let frame_timing_channel_for_handler = frame_timing_channel.clone();
-        let data_channel_session_id = session_id.clone();
-        pc.on_data_channel(Box::new(move |channel: Arc<RTCDataChannel>| {
-            let frame_timing_channel = frame_timing_channel_for_handler.clone();
-            let session_id = data_channel_session_id.clone();
-            Box::pin(async move {
-                info!(
-                    "browser WebRTC preview received data channel '{}' for {}",
-                    channel.label(),
-                    session_id
-                );
-                let _ = frame_timing_channel;
-            })
-        }));
-        let state_running = running.clone();
-        let state_session_id = session_id.clone();
-        pc.on_peer_connection_state_change(Box::new(move |state: RTCPeerConnectionState| {
-            let running = state_running.clone();
-            let session_id = state_session_id.clone();
-            Box::pin(async move {
-                if matches!(
-                    state,
-                    RTCPeerConnectionState::Disconnected
-                        | RTCPeerConnectionState::Failed
-                        | RTCPeerConnectionState::Closed
-                ) {
-                    warn!("browser WebRTC preview peer {session_id} changed to {state}; stopping sender");
-                    running.store(false, Ordering::Relaxed);
-                }
-            })
-        }));
-        info!(
-            "browser WebRTC preview {} offer selected profile-level-id={} for {}",
-            browser_webrtc_preview_codec_label(codec),
-            profile_level_id,
-            session_id
-        );
-        let media_sender = BrowserPreviewMediaSender::new(
-            "video",
-            format!("{session_id}-browser-web"),
-            fps,
-            codec,
-            profile,
-            profile_level_id,
-            bitrate_bps,
-        );
-        let track_kind = media_sender.track_kind();
-        info!(
-            "browser WebRTC preview selected {:?} track pacing for {}",
-            track_kind, session_id
-        );
-        let track = media_sender.track();
-        let rtp_sender = pc
-            .add_track(track)
-            .await
-            .map_err(|error| format!("add browser WebRTC video track failed: {error}"))?;
-        tokio::spawn(async move { while rtp_sender.read_rtcp().await.is_ok() {} });
-
-        let description = RTCSessionDescription::offer(request.offer_sdp.clone())
-            .map_err(|error| format!("build browser WebRTC offer failed: {error}"))?;
-        pc.set_remote_description(description)
-            .await
-            .map_err(|error| format!("set browser WebRTC remote offer failed: {error}"))?;
-
-        match pc
-            .create_data_channel(BROWSER_FRAME_TIMING_CHANNEL_LABEL, None)
-            .await
-        {
-            Ok(channel) => {
-                let open_session_id = session_id.clone();
-                channel.on_open(Box::new(move || {
-                    let session_id = open_session_id.clone();
-                    Box::pin(async move {
-                        info!(
-                            "browser WebRTC preview frame timing data channel open for {}",
-                            session_id
-                        );
-                    })
-                }));
-                *frame_timing_channel
-                    .lock()
-                    .expect("lock browser frame timing data channel") = Some(channel);
-                info!(
-                    "browser WebRTC preview frame timing data channel created for {}",
-                    session_id
-                );
-            }
-            Err(error) => {
-                warn!(
-                    "browser WebRTC preview frame timing data channel unavailable for {}: {}",
-                    session_id, error
-                );
-            }
-        }
-
-        let answer = pc
-            .create_answer(None)
-            .await
-            .map_err(|error| format!("create browser WebRTC answer failed: {error}"))?;
-        let mut gather_complete = pc.gathering_complete_promise().await;
-        pc.set_local_description(answer)
-            .await
-            .map_err(|error| format!("set browser WebRTC local answer failed: {error}"))?;
-        let _ = gather_complete.recv().await;
-        let local = pc
-            .local_description()
-            .await
-            .ok_or_else(|| "browser WebRTC local answer is missing".to_string())?;
+        let connection = browser::open(
+            BrowserPreviewConfig {
+                session_id: session_id.clone(),
+                offer_sdp: request.offer_sdp,
+                codec: preview_video_codec(codec),
+                fps,
+                bitrate_bps,
+                h264_profile: profile,
+                h264_profile_level_id: profile_level_id,
+            },
+            running.clone(),
+        )
+        .await?;
 
         let sender_task = spawn_local_capture_sender(
             session_id.clone(),
@@ -656,14 +434,13 @@ impl BrowserWebrtcPreviewHost {
             request.height,
             request.source_id.clone(),
             codec,
-            media_sender,
-            frame_timing_channel,
+            connection.peer.clone(),
             running.clone(),
         );
         self.sessions.insert(
             session_id.clone(),
             BrowserWebrtcPreviewSession {
-                pc,
+                peer: connection.peer,
                 running,
                 sender_task,
             },
@@ -671,7 +448,7 @@ impl BrowserWebrtcPreviewHost {
 
         Ok(BrowserWebrtcPreviewAnswer {
             session_id,
-            answer_sdp: local.sdp,
+            answer_sdp: connection.answer_sdp,
         })
     }
 
@@ -682,7 +459,7 @@ impl BrowserWebrtcPreviewHost {
         session.running.store(false, Ordering::Relaxed);
         session.sender_task.abort();
         let _ = session.sender_task.await;
-        let _ = tokio::time::timeout(Duration::from_secs(2), session.pc.close()).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), session.peer.close()).await;
         Ok(())
     }
 }
@@ -840,66 +617,11 @@ fn h264_profile_level_id_with_minimum_level(profile_level_id: &str, minimum_leve
     }
 }
 
-fn ensure_rustls_crypto_provider() {
-    static INSTALL: Once = Once::new();
-    INSTALL.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-}
-
 fn now_unix_us_lossy() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_micros().min(u64::MAX as u128) as u64)
         .unwrap_or_default()
-}
-
-fn send_browser_frame_timing_message(
-    channel: &Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
-    message: &BrowserPreviewFrameTimingMessage,
-) -> BrowserPreviewTimingSendResult {
-    let Some(channel) = channel
-        .lock()
-        .expect("lock browser frame timing data channel")
-        .clone()
-    else {
-        return BrowserPreviewTimingSendResult::NoChannel;
-    };
-    if channel.ready_state() != RTCDataChannelState::Open {
-        return BrowserPreviewTimingSendResult::NotOpen;
-    }
-    let Ok(json) = serde_json::to_string(message) else {
-        return BrowserPreviewTimingSendResult::NoChannel;
-    };
-    tokio::spawn(async move {
-        let _ = channel.send_text(json).await;
-    });
-    BrowserPreviewTimingSendResult::Sent
-}
-
-async fn build_peer_connection() -> Result<Arc<RTCPeerConnection>, String> {
-    let mut media_engine = MediaEngine::default();
-    media_engine
-        .register_default_codecs()
-        .map_err(|error| format!("register browser WebRTC codecs failed: {error}"))?;
-    let mut interceptor_registry = Registry::new();
-    interceptor_registry =
-        register_default_interceptors(interceptor_registry, &mut media_engine)
-            .map_err(|error| format!("register browser WebRTC interceptors failed: {error}"))?;
-
-    let mut setting_engine = SettingEngine::default();
-    setting_engine.set_include_loopback_candidate(true);
-
-    let api = APIBuilder::new()
-        .with_media_engine(media_engine)
-        .with_interceptor_registry(interceptor_registry)
-        .with_setting_engine(setting_engine)
-        .build();
-
-    api.new_peer_connection(RTCConfiguration::default())
-        .await
-        .map(Arc::new)
-        .map_err(|error| format!("create browser WebRTC peer connection failed: {error}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -911,8 +633,7 @@ fn spawn_local_capture_sender(
     height: Option<u32>,
     source_id: Option<String>,
     codec: BrowserWebrtcPreviewCodec,
-    media_sender: BrowserPreviewMediaSender,
-    frame_timing_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    peer: Arc<dyn BrowserPreviewPeer>,
     running: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     let handle = tokio::runtime::Handle::current();
@@ -925,8 +646,7 @@ fn spawn_local_capture_sender(
             height,
             source_id,
             codec,
-            media_sender,
-            frame_timing_channel,
+            peer,
             running,
             handle,
         );
@@ -943,8 +663,7 @@ fn run_local_capture_sender(
     height: Option<u32>,
     source_id: Option<String>,
     codec: BrowserWebrtcPreviewCodec,
-    media_sender: BrowserPreviewMediaSender,
-    frame_timing_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    peer: Arc<dyn BrowserPreviewPeer>,
     running: Arc<AtomicBool>,
     handle: tokio::runtime::Handle,
 ) {
@@ -990,7 +709,7 @@ fn run_local_capture_sender(
         source_id.as_deref().unwrap_or("<primary>"),
         source_width,
         source_height,
-        media_sender.track_kind()
+        browser::track_kind(preview_video_codec(codec), bitrate_bps)
     );
 
     let access_unit_queue = Arc::new(BrowserPreviewFrameQueue::new(
@@ -1002,7 +721,6 @@ fn run_local_capture_sender(
     let send_stats_task = send_stats.clone();
     let send_queue = access_unit_queue.clone();
     let send_task = handle.spawn(async move {
-        let mut media_sender = media_sender;
         let mut frame_sequence = 0u64;
         while send_running.load(Ordering::Relaxed) {
             let Some(access_unit) = send_queue.pop().await else {
@@ -1010,10 +728,7 @@ fn run_local_capture_sender(
             };
             frame_sequence = frame_sequence.saturating_add(1);
             let send_started = Instant::now();
-            match media_sender
-                .send_access_unit_with_report(&access_unit)
-                .await
-            {
+            match peer.send_access_unit(&access_unit).await {
                 Ok(report) => {
                     let timing_message = BrowserPreviewFrameTimingMessage::new(
                         frame_sequence,
@@ -1021,8 +736,10 @@ fn run_local_capture_sender(
                         now_unix_us_lossy(),
                         report.rtp_timestamp,
                     );
-                    match send_browser_frame_timing_message(&frame_timing_channel, &timing_message)
-                    {
+                    match serde_json::to_string(&timing_message)
+                        .map_or(BrowserPreviewTimingSendResult::NoChannel, |json| {
+                            peer.send_timing(json)
+                        }) {
                         BrowserPreviewTimingSendResult::Sent => {
                             send_stats_task.timing_sent.fetch_add(1, Ordering::Relaxed);
                         }
@@ -1219,8 +936,7 @@ fn run_local_capture_sender(
     _height: Option<u32>,
     _source_id: Option<String>,
     _codec: BrowserWebrtcPreviewCodec,
-    _media_sender: BrowserPreviewMediaSender,
-    _frame_timing_channel: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    _peer: Arc<dyn BrowserPreviewPeer>,
     running: Arc<AtomicBool>,
     _handle: tokio::runtime::Handle,
 ) {
@@ -1299,47 +1015,33 @@ mod tests {
     #[test]
     fn browser_preview_uses_rtp_track_for_low_latency_browser_video() {
         assert_eq!(
-            browser_preview_sender_track_kind(20_000_000),
-            BrowserPreviewSenderTrackKind::Rtp
+            browser::track_kind(VideoCodec::H264, 20_000_000),
+            browser::BrowserPreviewTrackKind::Rtp
         );
     }
 
     #[test]
     fn browser_preview_uses_sample_track_for_high_bitrate_browser_video() {
         assert_eq!(
-            browser_preview_sender_track_kind(50_000_000),
-            BrowserPreviewSenderTrackKind::Sample
+            browser::track_kind(VideoCodec::H264, 50_000_000),
+            browser::BrowserPreviewTrackKind::Sample
         );
     }
 
     #[test]
     fn browser_preview_hevc_media_sender_uses_rtp_even_at_high_bitrate() {
-        let sender = BrowserPreviewMediaSender::new(
-            "video",
-            "stream",
-            120,
-            BrowserWebrtcPreviewCodec::Hevc,
-            H264Profile::High,
-            "640034",
-            80_000_000,
+        assert_eq!(
+            browser::track_kind(VideoCodec::Hevc, 80_000_000),
+            browser::BrowserPreviewTrackKind::Rtp
         );
-
-        assert!(matches!(sender, BrowserPreviewMediaSender::HevcRtp(_)));
     }
 
     #[test]
     fn browser_preview_av1_media_sender_uses_rtp_even_at_high_bitrate() {
-        let sender = BrowserPreviewMediaSender::new(
-            "video",
-            "stream",
-            120,
-            BrowserWebrtcPreviewCodec::Av1,
-            H264Profile::High,
-            "640034",
-            80_000_000,
+        assert_eq!(
+            browser::track_kind(VideoCodec::Av1, 80_000_000),
+            browser::BrowserPreviewTrackKind::Rtp
         );
-
-        assert!(matches!(sender, BrowserPreviewMediaSender::Av1Rtp(_)));
     }
 
     #[test]

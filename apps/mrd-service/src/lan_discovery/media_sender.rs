@@ -1,7 +1,10 @@
+#[cfg(target_os = "macos")]
+use crate::hardware_codec::Probe;
+#[cfg(any(windows, target_os = "macos"))]
+use crate::hardware_codec::{self, Encoder};
 use anyhow::{Context, Result};
 use mrd_agent_ipc::{MediaAccessUnit, MediaCodec};
 use mrd_application::ports::{TransportEnvelope, TransportLane, VideoEnvelopeMetadata};
-use mrd_encode_openh264::OpenH264Encoder;
 use mrd_ipc::MediaProfile;
 use mrd_pipeline_core::ColorMode;
 use mrd_pipeline_core::VideoEncoder;
@@ -205,6 +208,7 @@ pub(crate) fn drain_agent_access_units_for_session(
 }
 
 pub(super) fn create_lan_encoder(
+    backends: &mrd_kernel::BackendSource,
     requested_codec: LanAccessUnitCodec,
     width: usize,
     height: usize,
@@ -215,7 +219,7 @@ pub(super) fn create_lan_encoder(
 ) -> Result<LanSenderEncoder> {
     match requested_codec {
         LanAccessUnitCodec::Hevc => {
-            match create_lan_hevc_encoder(width, height, fps, bitrate, profile) {
+            match create_lan_hevc_encoder(backends, width, height, fps, bitrate, profile) {
                 Ok((backend, encoder)) => Ok(LanSenderEncoder {
                     codec: LanAccessUnitCodec::Hevc,
                     backend,
@@ -228,7 +232,7 @@ pub(super) fn create_lan_encoder(
                         );
                     }
                     let (backend, encoder) =
-                        create_lan_h264_encoder(width, height, fps, bitrate, profile)
+                        create_lan_h264_encoder(backends, width, height, fps, bitrate, profile)
                             .with_context(|| {
                                 format!(
                                     "HEVC unavailable ({hevc_error}); H.264 fallback also failed"
@@ -243,7 +247,8 @@ pub(super) fn create_lan_encoder(
             }
         }
         LanAccessUnitCodec::H264 => {
-            let (backend, encoder) = create_lan_h264_encoder(width, height, fps, bitrate, profile)?;
+            let (backend, encoder) =
+                create_lan_h264_encoder(backends, width, height, fps, bitrate, profile)?;
             Ok(LanSenderEncoder {
                 codec: LanAccessUnitCodec::H264,
                 backend,
@@ -251,7 +256,8 @@ pub(super) fn create_lan_encoder(
             })
         }
         LanAccessUnitCodec::Av1 => {
-            let (backend, encoder) = create_lan_av1_encoder(width, height, fps, bitrate, profile)?;
+            let (backend, encoder) =
+                create_lan_av1_encoder(backends, width, height, fps, bitrate, profile)?;
             Ok(LanSenderEncoder {
                 codec: LanAccessUnitCodec::Av1,
                 backend,
@@ -277,6 +283,7 @@ fn peer_can_receive_codec(peer_media_capabilities: &[String], codec: LanAccessUn
 
 #[cfg(windows)]
 fn create_lan_hevc_encoder(
+    backends: &mrd_kernel::BackendSource,
     width: usize,
     height: usize,
     fps: u32,
@@ -284,45 +291,26 @@ fn create_lan_hevc_encoder(
     profile: &MediaProfile,
 ) -> Result<(&'static str, Box<dyn VideoEncoder + Send>)> {
     let color_mode = lan_color_mode_for_profile(profile)?;
+    let create =
+        |kind| hardware_codec::encoder(backends, kind, width, height, fps, bitrate, color_mode);
     if lan_profile_requests_hevc_main10(profile) {
-        return mrd_encode_nvenc::NvencHevcEncoder::new_main10_with_bitrate(
-            width, height, fps, bitrate,
-        )
-        .map(|encoder| {
-            (
-                "nvenc_hevc_main10",
-                Box::new(encoder.with_color_mode(color_mode)) as Box<dyn VideoEncoder + Send>,
-            )
-        })
-        .map_err(|error| anyhow::anyhow!(error.to_string()));
+        return Ok(("nvenc_hevc_main10", create(Encoder::NvencHevcMain10)?));
     }
-    match mrd_encode_nvenc::NvencHevcEncoder::new_max_speed_with_bitrate(
-        width, height, fps, bitrate,
-    ) {
-        Ok(encoder) => Ok((
-            "nvenc_hevc_p1_ultra_low_latency",
-            Box::new(encoder.with_color_mode(color_mode)) as Box<dyn VideoEncoder + Send>,
-        )),
-        Err(max_speed_error) => {
-            mrd_encode_nvenc::NvencHevcEncoder::new_main_with_bitrate(width, height, fps, bitrate)
-                .map(|encoder| {
-                    (
-                        "nvenc_hevc",
-                        Box::new(encoder.with_color_mode(color_mode))
-                            as Box<dyn VideoEncoder + Send>,
-                    )
-                })
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "nvenc_hevc_p1_ultra_low_latency: {max_speed_error}; nvenc_hevc: {error}"
-                    )
-                })
-        }
+    match create(Encoder::NvencHevcFast) {
+        Ok(encoder) => Ok(("nvenc_hevc_p1_ultra_low_latency", encoder)),
+        Err(fast_error) => create(Encoder::NvencHevc)
+            .map(|encoder| ("nvenc_hevc", encoder))
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "nvenc_hevc_p1_ultra_low_latency: {fast_error}; nvenc_hevc: {error}"
+                )
+            }),
     }
 }
 
 #[cfg(target_os = "macos")]
 fn create_lan_hevc_encoder(
+    backends: &mrd_kernel::BackendSource,
     width: usize,
     height: usize,
     fps: u32,
@@ -339,18 +327,22 @@ fn create_lan_hevc_encoder(
             color_mode.as_str()
         );
     }
-    mrd_codec_videotoolbox::VideoToolboxHevcEncoder::new_with_bitrate(width, height, fps, bitrate)
-        .map(|encoder| {
-            (
-                "videotoolbox_hevc",
-                Box::new(encoder) as Box<dyn VideoEncoder + Send>,
-            )
-        })
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
+    hardware_codec::probe(backends, Probe::VideoToolboxHevcEncode).map_err(anyhow::Error::msg)?;
+    let encoder = hardware_codec::encoder(
+        backends,
+        Encoder::VideoToolboxHevc,
+        width,
+        height,
+        fps,
+        bitrate,
+        color_mode,
+    )?;
+    Ok(("videotoolbox_hevc", encoder))
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
 fn create_lan_hevc_encoder(
+    _backends: &mrd_kernel::BackendSource,
     _width: usize,
     _height: usize,
     _fps: u32,
@@ -361,6 +353,7 @@ fn create_lan_hevc_encoder(
 }
 
 fn create_lan_h264_encoder(
+    backends: &mrd_kernel::BackendSource,
     width: usize,
     height: usize,
     fps: u32,
@@ -372,13 +365,16 @@ fn create_lan_h264_encoder(
     for backend in preferred_lan_h264_encoder_backends() {
         let encoder: Result<Box<dyn VideoEncoder + Send>> = match *backend {
             #[cfg(windows)]
-            "nvenc_h264" => mrd_encode_nvenc::NvencH264Encoder::new_max_speed_with_bitrate(
-                width, height, fps, bitrate,
+            "nvenc_h264" => hardware_codec::encoder(
+                backends,
+                Encoder::NvencH264,
+                width,
+                height,
+                fps,
+                bitrate,
+                color_mode,
             )
-            .map(|encoder| {
-                Box::new(encoder.with_color_mode(color_mode)) as Box<dyn VideoEncoder + Send>
-            })
-            .map_err(|error| anyhow::anyhow!(error.to_string())),
+            .map_err(Into::into),
             #[cfg(target_os = "macos")]
             "videotoolbox_h264" => {
                 if color_mode != ColorMode::Full {
@@ -387,11 +383,20 @@ fn create_lan_h264_encoder(
                         color_mode.as_str()
                     ))
                 } else {
-                    mrd_codec_videotoolbox::VideoToolboxH264Encoder::new_with_bitrate(
-                        width, height, fps, bitrate,
-                    )
-                    .map(|encoder| Box::new(encoder) as Box<dyn VideoEncoder + Send>)
-                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+                    hardware_codec::probe(backends, Probe::VideoToolboxH264Encode)
+                        .map_err(anyhow::Error::msg)
+                        .and_then(|_| {
+                            hardware_codec::encoder(
+                                backends,
+                                Encoder::VideoToolboxH264,
+                                width,
+                                height,
+                                fps,
+                                bitrate,
+                                color_mode,
+                            )
+                            .map_err(Into::into)
+                        })
                 }
             }
             "openh264" => {
@@ -401,7 +406,8 @@ fn create_lan_h264_encoder(
                         color_mode.as_str()
                     ))
                 } else {
-                    OpenH264Encoder::new_with_bitrate(width, height, fps, bitrate)
+                    backends
+                        .encoder(width, height, fps, bitrate)
                         .map(|encoder| Box::new(encoder) as Box<dyn VideoEncoder + Send>)
                         .map_err(|error| anyhow::anyhow!(error.to_string()))
                 }
@@ -426,6 +432,7 @@ fn create_lan_h264_encoder(
 
 #[cfg(windows)]
 fn create_lan_av1_encoder(
+    backends: &mrd_kernel::BackendSource,
     width: usize,
     height: usize,
     fps: u32,
@@ -439,20 +446,21 @@ fn create_lan_av1_encoder(
             color_mode.as_str()
         );
     }
-    mrd_encode_nvenc_av1::NvencAv1Encoder::new_high_refresh_rate_with_bitrate(
-        width, height, fps, bitrate,
-    )
-    .map(|encoder| {
-        (
-            "nvenc_av1_high_refresh",
-            Box::new(encoder) as Box<dyn VideoEncoder + Send>,
-        )
-    })
-    .map_err(|error| anyhow::anyhow!(error.to_string()))
+    let encoder = hardware_codec::encoder(
+        backends,
+        Encoder::NvencAv1HighRefresh,
+        width,
+        height,
+        fps,
+        bitrate,
+        color_mode,
+    )?;
+    Ok(("nvenc_av1_high_refresh", encoder))
 }
 
 #[cfg(not(windows))]
 fn create_lan_av1_encoder(
+    _backends: &mrd_kernel::BackendSource,
     _width: usize,
     _height: usize,
     _fps: u32,
@@ -489,7 +497,9 @@ mod tests {
         let encoder = LanSenderEncoder {
             codec: LanAccessUnitCodec::H264,
             backend: "openh264",
-            encoder: Box::new(OpenH264Encoder::new_with_bitrate(16, 16, 30, 100_000).unwrap()),
+            encoder: Box::new(
+                mrd_kernel::BackendEncoder::new_with_bitrate(16, 16, 30, 100_000).unwrap(),
+            ),
         };
         let shared = CapturedFrame::from_d3d11_shared_bgra(16, 16, 1, 123, 64);
         assert!(encoder.requires_cpu_capture(&shared));

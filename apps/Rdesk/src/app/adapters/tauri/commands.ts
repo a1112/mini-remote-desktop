@@ -13,6 +13,7 @@ import type {
   SessionAudioSnapshot,
   TemporaryAccessStatus,
   TemporaryAccessSecret,
+  SystemPermission,
   AdapterResult,
   AutostartStatus,
   CloseBehavior,
@@ -383,6 +384,12 @@ export async function setWindowDecorations(
 
 export async function applyNativeChrome(): Promise<AdapterResult<NativeBackdropStatus>> {
   return invokeAdapter<NativeBackdropStatus>('apply_native_chrome');
+}
+
+export async function openSystemPermissionSettings(
+  permission: SystemPermission,
+): Promise<AdapterResult<void>> {
+  return invokeAdapter<void>('open_system_permission_settings', { permission });
 }
 
 export async function openRemoteDisplayWindow(params: {

@@ -1,6 +1,9 @@
 use super::*;
 #[cfg(target_os = "macos")]
 use std::thread;
+#[cfg(target_os = "macos")]
+#[path = "signed_lan_performance.rs"]
+mod signed_lan_performance;
 
 #[tokio::test]
 async fn discovery_keeps_service_available_when_initial_probe_is_denied() {
@@ -3187,16 +3190,101 @@ async fn realtime_lan_control_input_does_not_retry_without_ack() {
 
 #[tokio::test]
 async fn attended_lan_session_proves_controller_key_before_both_sides_stream() {
+    run_attended_lan_session_fixture(false, false).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires a signed native kernel catalogue in the Cargo profile"]
+async fn attended_lan_session_decodes_frames_from_signed_capture_image() {
+    run_attended_lan_session_fixture(true, false).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires a signed native kernel catalogue in the Cargo profile"]
+async fn attended_lan_remote_control_reaches_input_after_consent() {
+    run_attended_lan_session_fixture(true, true).await;
+}
+
+async fn run_attended_lan_session_fixture(_native_capture: bool, verify_input: bool) {
+    #[cfg(target_os = "macos")]
+    let performance = signed_lan_performance::Config::from_env(_native_capture);
+    let default_profile = MediaProfile {
+        width: 640,
+        height: 360,
+        fps: 30,
+        bitrate_mbps: 5,
+        codec: "h264".into(),
+        ..MediaProfile::default()
+    };
+    #[cfg(target_os = "macos")]
+    let requested_profile = match performance.as_ref() {
+        Some(config) => config.profile(),
+        None => Some(default_profile.clone()),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let requested_profile = Some(default_profile);
+    let verified_profile = requested_profile.clone();
     let controller_state = Arc::new(AppState::new());
     controller_state.devices.lock().await.register(
         DeviceId("controller-device".to_string()),
         "Controller Device".to_string(),
     );
-    let target_state = Arc::new(AppState::new());
+    #[cfg(target_os = "macos")]
+    let native_source_id = if _native_capture {
+        std::env::var("MRD_TEST_SIGNED_CAPTURE_SOURCE").ok()
+    } else {
+        None
+    };
+    let target_state = {
+        #[allow(unused_mut)]
+        let mut state = AppState::new();
+        #[cfg(target_os = "macos")]
+        if _native_capture {
+            let api = mrd_capture_api::capture_api(&state.backends)
+                .expect("load signed capture capability");
+            let source = if let Some(source_id) = native_source_id.as_deref() {
+                assert!(
+                    source_id.starts_with("macos:display:")
+                        || source_id.starts_with("macos:window:")
+                );
+                assert!(
+                    (api.permission_granted)(),
+                    "Screen Recording permission for the test runner"
+                );
+                crate::capture_source::find_capture_source_for(&state.backends, source_id)
+                    .expect("explicit macOS capture source")
+            } else {
+                let smoke_profile = requested_profile.as_ref().unwrap_or(&default_profile);
+                let mut capture = (api.open_synthetic_cv)(
+                    smoke_profile.width as usize,
+                    smoke_profile.height as usize,
+                )
+                .expect("open native synthetic capture through the capability");
+                let frame = capture.capture_frame().expect("native synthetic frame");
+                assert!(frame.macos_cv_pixel_buffer().is_some());
+                crate::capture_source::test_synthetic_cv_capture_source()
+            };
+            Arc::get_mut(&mut state.lan_discovery)
+                .expect("new fixture owns discovery state")
+                .test_capture_source = Some(source);
+        }
+        Arc::new(state)
+    };
     target_state.devices.lock().await.register(
         DeviceId("target-device".to_string()),
         "Target Device".to_string(),
     );
+    let mut requested_scopes = vec![RemotePermissionScope::ScreenView];
+    let input_events = verify_input.then(|| Arc::new(std::sync::Mutex::new(Vec::new())));
+    if let Some(events) = &input_events {
+        // Exercise the signed wire path and authorization without typing into the desktop.
+        target_state
+            .replace_control_input_for_test(SharedRecordingInputInjector::new(events.clone()))
+            .await;
+        requested_scopes.push(RemotePermissionScope::InputKeyboard);
+    }
     let controller_identity = controller_state.device_identities.machine_identity();
     let target_identity = target_state.device_identities.machine_identity();
     let controller_key_epoch = controller_state
@@ -3225,6 +3313,19 @@ async fn attended_lan_session_proves_controller_key_before_both_sides_stream() {
     let target_socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let target_addr = target_socket.local_addr().unwrap();
     let issued_at_ms = now_ms();
+    let mut target_transports = vec![
+        "quic".to_string(),
+        LAN_QUIC_MEDIA_TRANSPORT.to_string(),
+        LAN_QUIC_MEDIA_PROFILE_TRANSPORT.to_string(),
+        LAN_QUIC_MEDIA_V2_TRANSPORT.to_string(),
+        LAN_QUIC_MEDIA_V3_TRANSPORT.to_string(),
+        LAN_QUIC_RELIABLE_MEDIA_TRANSPORT.to_string(),
+        LAN_QUIC_PERSISTENT_MEDIA_TRANSPORT.to_string(),
+        LAN_MEDIA_PROFILE_CONTROL_TRANSPORT.to_string(),
+    ];
+    if verify_input {
+        target_transports.push(LAN_INPUT_CONTROL_TRANSPORT.to_string());
+    }
     let signed_announcement = SignedLanAnnouncement::sign(
         target_identity.as_ref(),
         target_key_epoch,
@@ -3237,19 +3338,10 @@ async fn attended_lan_session_proves_controller_key_before_both_sides_stream() {
             device_type: "rdesk".to_string(),
             protocol_version: SIGNED_LAN_PROTOCOL_VERSION,
             discovery_port: target_addr.port(),
-            transports: vec![
-                "quic".to_string(),
-                LAN_QUIC_MEDIA_TRANSPORT.to_string(),
-                LAN_QUIC_MEDIA_PROFILE_TRANSPORT.to_string(),
-                LAN_QUIC_MEDIA_V2_TRANSPORT.to_string(),
-                LAN_QUIC_MEDIA_V3_TRANSPORT.to_string(),
-                LAN_QUIC_RELIABLE_MEDIA_TRANSPORT.to_string(),
-                LAN_QUIC_PERSISTENT_MEDIA_TRANSPORT.to_string(),
-                LAN_MEDIA_PROFILE_CONTROL_TRANSPORT.to_string(),
-            ],
+            transports: target_transports,
             service_build_id: Some(service_build_id()),
             media_protocol_version: Some(LAN_MEDIA_PROTOCOL_VERSION),
-            media_capabilities: lan_media_capabilities(),
+            media_capabilities: cached_lan_media_capabilities(&target_state, verify_input),
             mac_address: None,
             timestamp_ms: issued_at_ms,
         },
@@ -3277,20 +3369,21 @@ async fn attended_lan_session_proves_controller_key_before_both_sides_stream() {
     let session_id = SessionId("controller-proof-full-flow".to_string());
     let requester_state = controller_state.clone();
     let requester_session_id = session_id.clone();
+    let requester_scopes = requested_scopes.clone();
+    #[cfg(target_os = "macos")]
+    let startup = performance.as_ref().map(|_| {
+        signed_lan_performance::watch_startup(controller_state.clone(), session_id.clone())
+    });
     let mut requester = tokio::spawn(async move {
-        request_lan_remote_session(
+        request_lan_remote_session_authorized(
             &requester_state,
             &DeviceId("target-device".to_string()),
             &requester_session_id,
             "quic",
-            Some(MediaProfile {
-                width: 640,
-                height: 360,
-                fps: 30,
-                bitrate_mbps: 5,
-                codec: "h264".to_string(),
-                ..MediaProfile::default()
-            }),
+            requested_profile,
+            mrd_ipc::RemoteAccessMode::Attended,
+            requester_scopes,
+            None,
         )
         .await
     });
@@ -3321,13 +3414,28 @@ async fn attended_lan_session_proves_controller_key_before_both_sides_stream() {
     })
     .await
     .expect("target consent request");
+    let key_event = |pressed| mrd_ipc::ControlInputEvent::Key {
+        key: mrd_ipc::ControlInputKey::VirtualKey { code: 0x41 },
+        pressed,
+    };
+    if let Some(events) = &input_events {
+        assert!(pending.granted_scopes.is_empty());
+        assert!(
+            request_lan_control_input(&controller_state, &session_id, key_event(true))
+                .await
+                .is_err()
+        );
+        assert!(events.lock().unwrap().is_empty());
+    }
+    #[cfg(target_os = "macos")]
+    let consent_started = startup.as_ref().map(|_| Instant::now());
     target_state
         .session_authorizations
         .respond_to_consent(
             mrd_ipc::ConsentResponse {
                 session_id: session_id.clone(),
                 decision: mrd_ipc::ConsentDecision::Approve,
-                approved_scopes: vec![mrd_ipc::RemotePermissionScope::ScreenView],
+                approved_scopes: requested_scopes.clone(),
                 expected_policy_revision: pending.policy_revision,
             },
             now_ms(),
@@ -3375,10 +3483,145 @@ async fn attended_lan_session_proves_controller_key_before_both_sides_stream() {
         );
         assert_eq!(snapshot.route_state, mrd_ipc::RemoteRouteState::Connected);
         assert_eq!(snapshot.media_state, mrd_ipc::RemoteMediaState::Streaming);
+        assert_eq!(snapshot.route_kind, Some(mrd_ipc::RemoteRouteKind::LanQuic));
+        assert_eq!(snapshot.granted_scopes, requested_scopes);
     }
 
-    let _ = crate::handlers::session::stop_session(&controller_state, session_id.clone()).await;
-    let _ = crate::handlers::session::stop_session(&target_state, session_id).await;
+    let probe = timeout(Duration::from_secs(10), async {
+        loop {
+            let probe = controller_state.probes.lock().await.snapshot(&session_id);
+            if probe.frames_decoded >= 3 {
+                break probe;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("decode at least three frames received over the authorized QUIC route");
+    if let Some(events) = &input_events {
+        let input_state = target_state.clone();
+        let input_handler = tokio::spawn(async move {
+            let mut buffer = vec![0_u8; DISCOVERY_PACKET_BUFFER_BYTES];
+            for _ in 0..2 {
+                let (len, addr) = target_socket.recv_from(&mut buffer).await.unwrap();
+                handle_packet(&target_socket, &input_state, &buffer[..len], addr)
+                    .await
+                    .expect("handle signed LAN key event");
+            }
+        });
+        for pressed in [true, false] {
+            request_lan_control_input(&controller_state, &session_id, key_event(pressed))
+                .await
+                .expect("authorized key event acknowledged");
+        }
+        timeout(Duration::from_secs(2), input_handler)
+            .await
+            .expect("signed key events reach the target")
+            .expect("signed key handler task");
+        let event = |pressed| mrd_input::InputEvent::Key {
+            key: mrd_input::InputKey::VirtualKey(0x41),
+            pressed,
+        };
+        assert_eq!(*events.lock().unwrap(), [event(true), event(false)]);
+        eprintln!("signed LAN keyboard delivered two events after local consent");
+    }
+    assert!(probe.frames_received >= probe.frames_decoded);
+    assert!(probe.media_probe_valid);
+    let verified_profile = match verified_profile {
+        Some(profile) => profile,
+        None => selected_media_profile(&target_state, &session_id).await,
+    };
+    assert_eq!(
+        probe.media_probe_format.as_deref(),
+        Some(decoded_video_probe_format(&verified_profile.codec).as_str())
+    );
+    #[cfg(target_os = "macos")]
+    if let Some(source_id) = native_source_id.as_deref() {
+        assert!(probe
+            .media_probe_width
+            .is_some_and(|width| (2..=verified_profile.width).contains(&width)));
+        assert!(probe
+            .media_probe_height
+            .is_some_and(|height| (2..=verified_profile.height).contains(&height)));
+        assert!(target_state
+            .capture_sources
+            .lock()
+            .await
+            .get(&session_id)
+            .expect("actual capture selection")
+            .source
+            .id
+            .eq_ignore_ascii_case(source_id),);
+    } else {
+        assert_eq!(probe.media_probe_width, Some(verified_profile.width));
+        assert_eq!(probe.media_probe_height, Some(verified_profile.height));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert_eq!(probe.media_probe_width, Some(verified_profile.width));
+        assert_eq!(probe.media_probe_height, Some(verified_profile.height));
+    }
+
+    #[cfg(target_os = "macos")]
+    if _native_capture {
+        let sender = target_state
+            .media_pipelines
+            .lock()
+            .await
+            .snapshot(&session_id);
+        let receiver = controller_state
+            .media_pipelines
+            .lock()
+            .await
+            .snapshot(&session_id);
+        if performance.is_none() {
+            assert_eq!(sender.active_encoder.as_deref(), Some("videotoolbox_h264"));
+            assert_eq!(receiver.active_decoder.as_deref(), Some("videotoolbox"));
+        }
+        eprintln!(
+            "signed native capture source {}, {} {:?}/{:?} over QUIC: {} received, {} decoded, {}x{}",
+            native_source_id.as_deref().unwrap_or(crate::capture_source::TEST_SYNTHETIC_CV_CAPTURE_SOURCE_ID),
+            verified_profile.codec,
+            sender.active_encoder,
+            receiver.active_decoder,
+            probe.frames_received,
+            probe.frames_decoded,
+            probe.media_probe_width.unwrap(),
+            probe.media_probe_height.unwrap(),
+        );
+    }
+    #[cfg(target_os = "macos")]
+    let benchmark = if let (Some(performance), Some(startup), Some(consent_started)) =
+        (performance, startup, consent_started)
+    {
+        let startup = startup.finish(consent_started).await;
+        Some(
+            performance
+                .measure(
+                    &controller_state,
+                    &target_state,
+                    &session_id,
+                    startup,
+                    native_source_id.is_some(),
+                )
+                .await,
+        )
+    } else {
+        None
+    };
+
+    for state in [&controller_state, &target_state] {
+        let response = crate::handlers::session::stop_session(state, session_id.clone()).await;
+        assert!(matches!(
+            response,
+            mrd_ipc::IpcResponse::SessionStopped { .. }
+        ));
+        assert_eq!(state.media_tasks.lock().await.active_count(&session_id), 0);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(benchmark) = benchmark {
+        println!("MRD_PERF_RESULT {benchmark}");
+    }
 }
 
 #[tokio::test]
@@ -5506,7 +5749,7 @@ fn windows_receiver_decoder_defaults_to_hardware_then_ffmpeg_fallback() {
 fn macos_receiver_decoder_defaults_to_videotoolbox_then_ffmpeg_fallback() {
     assert_eq!(
         default_lan_receiver_decoder_candidates(LanAccessUnitCodec::H264),
-        &["videotoolbox", "ffmpeg_h264", "h264_software"]
+        &["videotoolbox", "h264_software", "ffmpeg_h264"]
     );
     assert_eq!(
         default_lan_receiver_decoder_candidates(LanAccessUnitCodec::Hevc),
@@ -5583,7 +5826,7 @@ fn test_quic_media_frame(frame_id: u32, is_keyframe: bool) -> QuicMediaFrame {
         frame_id,
         timestamp_us: u64::from(frame_id),
         flags: if is_keyframe {
-            mrd_transport_quic_quinn::QUIC_MEDIA_V3_FLAG_KEYFRAME
+            mrd_transport_api::quic::QUIC_MEDIA_V3_FLAG_KEYFRAME
         } else {
             0
         },

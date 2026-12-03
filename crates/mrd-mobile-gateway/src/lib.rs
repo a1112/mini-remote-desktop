@@ -442,7 +442,7 @@ async fn desktop_session_windows(mut socket: WebSocket, h264: bool) {
             capture_desktop(tx, capture_running);
         }
     });
-    let mut injector = mrd_input::windows::WindowsSendInputInjector::new();
+    let mut injector = mrd_backend_input::open();
     let (mut width, mut height) = (0, 0);
     let mut pressed = false;
     let mut keys = std::collections::HashSet::new();

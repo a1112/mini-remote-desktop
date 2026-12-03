@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use mrd_application::{AuthenticatedSessionSignal, VerifiedSignalingEvent};
 use mrd_ipc::{RemoteAuthorizationState, RemoteSessionRole};
 use mrd_proto::{DeviceId, SessionId};
-use mrd_transport_webrtc::{IceCandidate, SessionDescription, SessionDescriptionType};
+use mrd_transport_api::webrtc::{IceCandidate, SessionDescription, SessionDescriptionType};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,

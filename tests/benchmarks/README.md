@@ -1,5 +1,34 @@
 # Benchmark Harness
 
+## 签名内核性能
+
+诊断单个能力或远控流水线时，可从[内核优化调试器](kernel-debugger.md)启动最小签名包的探针，并查看阶段延迟、帧预算和可比的旧结果。按下文命令运行全量性能矩阵。
+
+在仓库根目录运行。默认构建 Release 签名包，使用独立 Cargo 目录，每项测三轮。无需安装服务。带 `--native` 的命令会采集选定本机显示源，在同进程内拦截测试指针事件，并以低音量参考音验证系统音频。需要 macOS 屏幕录制和辅助功能权限。显示源 ID 以本机枚举结果为准。
+
+```sh
+python3 tests/benchmarks/scripts/run_kernel_performance.py \
+  --native --capture-source macos:display:0x1 --require-complete
+```
+
+| 负载 | 测量内容 |
+| --- | --- |
+| 签名加载 | 独立进程预检、清单打开、各库验签映射和重复函数表查询 |
+| 采集 | 1080p 和 2160p 原生缓冲生成、实屏新帧率、重复时间戳、采集调用延迟 |
+| 编解码 | 1080p 和 2160p VideoToolbox H.264/HEVC，以及 1080p OpenH264 对照。记录编解码调用延迟、串行往返速度和有效压缩数据 |
+| 输入 | 同进程 Quartz 拦截的指针事件延迟和交付速率 |
+| 音频 | 采集与播放启动、回调抖动、缓冲深度、缺包、丢弃和欠载 |
+| 传输 | QUIC 和 WebRTC 回环的可靠控制 RTT、双向有效载荷吞吐及收发计数 |
+| 授权会话 | 720p30 和 1080p60 的实屏与合成画面。记录请求和同意到首个解码帧、实际分辨率、稳态帧率、阶段耗时、丢帧、CPU 和内存 |
+
+每次运行保存 `report.md`、`results.json`、`metrics.csv` 和原始日志。用 `--only` 运行指定负载，用 `--no-build` 复用指定 Cargo 目录的签名产物。用 `--render results.json` 重印 Markdown。输入、音频等权限缺失时，报告记录跳过原因；`--require-complete` 将跳过视为验收失败。
+
+使用 `--baseline 上一次的/results.json --max-regression-pct 15` 比较同主机、同测量配置和同实际负载下的中位数。超阈值时返回非零。首轮结果适用作后续同机基线。
+
+Windows 和 Linux 可运行签名加载预检和回环传输；原生设备探针目前覆盖 macOS。Windows NVENC/NVDEC、4K 高刷和多机 LAN 使用下文现有矩阵，公网中继使用 `run_multi_region_relay.ps1` 及其现场前置条件。实屏会话阶段终点为接收端解码。物理屏幕呈现和跨机器测量使用相应的现场矩阵。
+
+## 传输矩阵
+
 This directory contains the new mainline benchmark harness for transport comparisons.
 
 Current status:

@@ -116,6 +116,7 @@ jobs:
 
       - name: Rust L0 contracts
         run: |
+          node scripts/packaging/prepare-kernel.mjs
           cargo test -p mrd-ipc
           cargo test -p mrd-session
           cargo test -p mrd-application
