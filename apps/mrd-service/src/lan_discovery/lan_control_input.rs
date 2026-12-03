@@ -7,8 +7,9 @@ use common_control_proto::{
 };
 use mrd_identity::{public_key_id, verify_context_bytes};
 use mrd_ipc::{
-    ControlInputButton, ControlInputEvent, ControlInputKey, ControlInputLane, RemoteFailure,
-    RemotePermissionScope, RemoteReasonCode,
+    ControlInputButton, ControlInputEvent, ControlInputKey, ControlInputLane,
+    RemoteAuthorizationState, RemoteFailure, RemoteMediaState, RemotePermissionScope,
+    RemoteReasonCode,
 };
 use mrd_proto::{DeviceId, SessionId};
 use mrd_session::{
@@ -1002,6 +1003,36 @@ pub async fn request_authenticated_lan_control_input(
     session_id: &SessionId,
     event: ControlInputEvent,
 ) -> std::result::Result<crate::control_input::ControlInputResult, RemoteFailure> {
+    // Momentary pointer/key events in the controller UI can arrive before the
+    // target grants consent or before the first frame. Reject them without
+    // triggering the terminal cleanup used when an active control grant fails.
+    if app_state
+        .session_authorizations
+        .snapshot(session_id)
+        .await
+        .is_some_and(|snapshot| {
+            matches!(
+                snapshot.authorization_state,
+                RemoteAuthorizationState::Authorizing
+                    | RemoteAuthorizationState::AwaitingLocalConsent
+            ) || (snapshot.authorization_state == RemoteAuthorizationState::Granted
+                && matches!(
+                    snapshot.media_state,
+                    RemoteMediaState::Idle | RemoteMediaState::Starting
+                ))
+        })
+    {
+        if matches!(&event, ControlInputEvent::ReleaseAll) {
+            return Ok(crate::control_input::ControlInputResult {
+                lane: ControlInputLane::Cleanup,
+                event_count: 0,
+            });
+        }
+        return Err(control_failure(
+            RemoteReasonCode::PolicyChanged,
+            "control input requires an authorized streaming session",
+        ));
+    }
     let lane = authenticated_event_lane(&event);
     if lane == ControlInputLane::Realtime {
         let result = request_authenticated_lan_control_input_impl(
@@ -2280,6 +2311,72 @@ mod authenticated_tests {
             .snapshot(session_id);
         assert_eq!(target_snapshot.reliable.accepted_messages, 2);
         assert_eq!(target_snapshot.reliable.injected_messages, 2);
+    }
+
+    #[tokio::test]
+    async fn input_before_consent_keeps_outgoing_session_pending() {
+        let state = Arc::new(AppState::new());
+        let session_id = SessionId("input-before-consent".into());
+        let requested_scopes = vec![
+            RemotePermissionScope::InputPointer,
+            RemotePermissionScope::InputKeyboard,
+        ];
+        let created_at_ms = super::super::now_ms();
+        state
+            .session_authorizations
+            .begin_outgoing(
+                crate::session_authorization::VerifiedIncomingAuthorizationRequest {
+                    session_id: session_id.clone(),
+                    peer_device_id: DeviceId("target".into()),
+                    peer_key_id: "target-key".into(),
+                    peer_key_epoch: 1,
+                    access_mode: mrd_ipc::RemoteAccessMode::Attended,
+                    requested_scopes: requested_scopes.clone(),
+                    peer_permission_ceiling: requested_scopes.clone(),
+                    machine_permission_ceiling: requested_scopes.clone(),
+                    runtime_capabilities: requested_scopes,
+                    transport_kind: "quic".into(),
+                    request_nonce: [0x23; 16],
+                    created_at_ms,
+                    expires_at_ms: created_at_ms.saturating_add(30_000),
+                },
+            )
+            .await
+            .expect("pending outgoing session");
+
+        for event in [
+            ControlInputEvent::MouseMove { x: 10, y: 20 },
+            ControlInputEvent::Key {
+                key: ControlInputKey::VirtualKey { code: 0x41 },
+                pressed: true,
+            },
+        ] {
+            assert!(
+                request_authenticated_lan_control_input(&state, &session_id, event)
+                    .await
+                    .is_err()
+            );
+        }
+        let cleanup = request_authenticated_lan_control_input(
+            &state,
+            &session_id,
+            ControlInputEvent::ReleaseAll,
+        )
+        .await
+        .expect("pending session has no pressed input to release");
+        assert_eq!(cleanup.lane, ControlInputLane::Cleanup);
+        assert_eq!(cleanup.event_count, 0);
+        let snapshot = state
+            .session_authorizations
+            .snapshot(&session_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.authorization_state,
+            RemoteAuthorizationState::Authorizing
+        );
+        assert!(snapshot.granted_scopes.is_empty());
+        assert!(snapshot.failure.is_none());
     }
 
     #[tokio::test]
