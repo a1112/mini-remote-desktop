@@ -64,8 +64,9 @@ output="$workspace/target/macos-client-artifacts"
 if [[ $remote_control -eq 1 ]]; then
   # The outer sealed bundle is the service's local attended-consent trust anchor.
   env -u MRD_SERVICE_PREBUILT_EXE node "$workspace/scripts/packaging/prepare-kernel.mjs" --remote-control --release
-  export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/mrd-remote-control"
-  export MRD_SERVICE_PREBUILT_EXE="$CARGO_TARGET_DIR/release/MrdService.app/Contents/MacOS/mrd-service"
+  export MRD_SERVICE_BUNDLE_PATH="$CARGO_TARGET_DIR/mrd-remote-control/release/MrdService.app"
+  export MRD_SERVICE_PREBUILT_EXE="$MRD_SERVICE_BUNDLE_PATH/Contents/MacOS/mrd-service"
+  export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/mrd-remote-control-ui"
   probe=--probe-remote-control-backends
   layout_options=(--remote-control)
   output="$output/remote-control"

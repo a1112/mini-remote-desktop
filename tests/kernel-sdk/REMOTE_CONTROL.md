@@ -7,7 +7,7 @@ pnpm --dir apps/Rdesk install --frozen-lockfile
 bash scripts/packaging/build_macos_client.sh --remote-control
 ```
 
-可启动应用位于 `target/mrd-remote-control/release/bundle/macos/Rdesk.app`，带 SHA-256 校验的归档位于 `target/macos-client-artifacts/remote-control/`。这个配置编译桌面壳和驻留服务，打包屏幕采集、键鼠输入、硬件编解码、OpenH264 回退和传输后端。音频动态库和 Workbench 在完整包中提供。`CARGO_TARGET_DIR` 可以指定构建父目录，最小构建使用该目录下的 `mrd-remote-control/`。
+可启动应用位于 `target/mrd-remote-control-ui/release/bundle/macos/Rdesk.app`，带 SHA-256 校验的归档位于 `target/macos-client-artifacts/remote-control/`。这个配置编译桌面壳和驻留服务，打包屏幕采集、键鼠输入、硬件编解码、OpenH264 回退和传输后端。音频动态库和 Workbench 在完整包中提供。`CARGO_TARGET_DIR` 可以指定构建父目录。内核与桌面壳分别在 `mrd-remote-control/` 和 `mrd-remote-control-ui/` 中构建。
 
 macOS 通过已签名外层 `Rdesk.app` 将同意请求绑定到当前服务及界面。更新时正常退出该设备当前的 Rdesk 和驻留服务，再打开整个新 `Rdesk.app`。在 MacBook Air 的「隐私与安全性」中核对本地网络、屏幕录制和辅助功能权限，并确认该台设备显示原有设备码。
 

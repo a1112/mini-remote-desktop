@@ -16,3 +16,14 @@ test('native macOS distribution embeds the resident bundle from the selected Car
   const { args } = tauriInvocation(['build', '--target', 'aarch64-apple-darwin'], 'darwin', { CARGO_TARGET_DIR: '/build' });
   assert.deepEqual(JSON.parse(args[2]).bundle.resources, { '/build/aarch64-apple-darwin/release/MrdService.app': 'MrdService.app' });
 });
+
+test('minimal distribution embeds the kernel from its independent Cargo target', () => {
+  const { args, env } = tauriInvocation(['build'], 'darwin', {
+    CARGO_TARGET_DIR: '/build/mrd-remote-control-ui',
+    MRD_SERVICE_BUNDLE_PATH: '/build/mrd-remote-control/release/MrdService.app',
+  });
+  assert.equal(env.CARGO_TARGET_DIR, '/build/mrd-remote-control-ui');
+  assert.deepEqual(JSON.parse(args[2]).bundle.resources, {
+    '/build/mrd-remote-control/release/MrdService.app': 'MrdService.app',
+  });
+});

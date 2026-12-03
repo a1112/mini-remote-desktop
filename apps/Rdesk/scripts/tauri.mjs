@@ -27,7 +27,9 @@ export function tauriInvocation(input, platform = process.platform, env = proces
   } else if (platform === 'darwin' && command === 'build') {
     if (!triple || triple.includes('darwin')) {
       const root = env.CARGO_TARGET_DIR ? resolve(app, env.CARGO_TARGET_DIR) : join(workspace, 'target');
-      const path = join(root, triple || '', 'release', 'MrdService.app');
+      const path = env.MRD_SERVICE_BUNDLE_PATH
+        ? resolve(app, env.MRD_SERVICE_BUNDLE_PATH)
+        : join(root, triple || '', 'release', 'MrdService.app');
       config.bundle = { resources: { [path]: 'MrdService.app' } };
     }
   }
