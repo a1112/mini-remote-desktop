@@ -3504,7 +3504,7 @@ async fn run_attended_lan_session_fixture(_native_capture: bool, verify_input: b
             let mut buffer = vec![0_u8; DISCOVERY_PACKET_BUFFER_BYTES];
             for _ in 0..2 {
                 let (len, addr) = target_socket.recv_from(&mut buffer).await.unwrap();
-                handle_packet(&target_socket, &input_state, &buffer[..len], addr)
+                process_lan_discovery_packet(&target_socket, &input_state, &buffer[..len], addr)
                     .await
                     .expect("handle signed LAN key event");
             }
