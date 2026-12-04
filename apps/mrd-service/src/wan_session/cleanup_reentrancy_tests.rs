@@ -1027,6 +1027,7 @@ async fn post_route_watch_backend_failure_retains_first_terminal_owner() {
     let failure = super::super::browser_authority::monitor_browser_authority(
         &RevokedBackend,
         &state,
+        false,
         cancellation.clone(),
         Duration::from_secs(2),
         Duration::from_secs(2),
@@ -1079,6 +1080,7 @@ async fn post_route_cancelled_media_and_watch_failures_are_quiet() {
     assert!(super::super::browser_authority::monitor_browser_authority(
         &RevokedBackend,
         &state,
+        false,
         cancellation.clone(),
         Duration::from_secs(2),
         Duration::from_secs(2),

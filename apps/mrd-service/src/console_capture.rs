@@ -64,7 +64,7 @@ pub(crate) fn capture_failure_diagnostic(
             code = agent_request_diagnostic(request);
         }
     } else if let Some(route) = reason.downcast_ref::<AgentRouteError>() {
-        code = paired_route_diagnostic(*route);
+        code = capture_route_diagnostic(*route);
     }
     TargetInstallDiagnostic::new(Stage::TargetMediaCaptureStart, code)
 }
@@ -74,7 +74,7 @@ fn agent_request_diagnostic(
 ) -> crate::wan_diagnostics::TargetInstallCode {
     use crate::wan_diagnostics::TargetInstallCode as Code;
     match request {
-        AgentRequestError::Route(route) => paired_route_diagnostic(*route),
+        AgentRequestError::Route(route) => capture_route_diagnostic(*route),
         AgentRequestError::InvalidInput(_) => Code::InvalidInput,
         AgentRequestError::InvalidConsent(_) => Code::InvalidConsent,
         AgentRequestError::InvalidRenderAccessUnit => Code::InvalidRenderAccessUnit,
@@ -86,6 +86,20 @@ fn agent_request_diagnostic(
         AgentRequestError::Disconnected => Code::Disconnected,
         AgentRequestError::Timeout => Code::Timeout,
         AgentRequestError::StateUnavailable => Code::StateUnavailable,
+    }
+}
+
+fn capture_route_diagnostic(route: AgentRouteError) -> crate::wan_diagnostics::TargetInstallCode {
+    use crate::wan_diagnostics::TargetInstallCode as Code;
+    match route {
+        AgentRouteError::SessionUnavailable => Code::SessionUnavailable,
+        AgentRouteError::Unhealthy => Code::Unhealthy,
+        AgentRouteError::CapabilityUnavailable => Code::CapabilityUnavailable,
+        AgentRouteError::CapabilityBindingMismatch => Code::CapabilityBindingMismatch,
+        AgentRouteError::BindingRevoked => Code::BindingRevoked,
+        AgentRouteError::DesktopChanged => Code::DesktopChanged,
+        AgentRouteError::StateUnavailable => Code::StateUnavailable,
+        AgentRouteError::ProtocolVersionUnavailable => Code::ProtocolVersionUnavailable,
     }
 }
 

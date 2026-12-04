@@ -36,23 +36,17 @@ pub(crate) async fn open_system_permission_settings(
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let target = permission.settings_url();
-        let status = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            tokio::process::Command::new("/usr/bin/open")
-                .kill_on_drop(true)
-                .arg(target)
-                .status(),
-        )
-        .await
-        .map_err(|_| "打开 macOS 系统权限设置超时".to_string())?
-        .map_err(|error| format!("打开 macOS 系统权限设置失败: {error}"))?;
-
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("打开 macOS 系统权限设置失败: {status}"))
+        let destinations: &[&[&str]] = &[&[permission.settings_url()], &["-b", "com.apple.systempreferences"]];
+        for args in destinations {
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::process::Command::new("/usr/bin/open").kill_on_drop(true).args(*args).status(),
+            ).await;
+            if matches!(result, Ok(Ok(status)) if status.success()) {
+                return Ok(());
+            }
         }
+        Err("无法打开 macOS 系统设置".into())
     }
 
     #[cfg(not(target_os = "macos"))]
