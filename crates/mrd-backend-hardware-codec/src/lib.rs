@@ -32,6 +32,17 @@ fn encoder(
             width, height, fps, bitrate,
         )?)),
         #[cfg(any(windows, target_os = "linux"))]
+        Encoder::NvencH264AgentCapture => Ok(Box::new(
+            NvencH264Encoder::new_max_speed_with_bitrate_and_access_unit_limit(
+                width,
+                height,
+                fps,
+                bitrate,
+                mrd_plugin_api::AGENT_CAPTURE_MAX_ACCESS_UNIT_BYTES,
+            )?
+            .with_color_mode(color),
+        )),
+        #[cfg(any(windows, target_os = "linux"))]
         Encoder::NvencH264 => Ok(Box::new(
             NvencH264Encoder::new_max_speed_with_bitrate(width, height, fps, bitrate)?
                 .with_color_mode(color),

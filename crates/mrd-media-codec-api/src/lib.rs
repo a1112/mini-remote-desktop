@@ -7,6 +7,7 @@ pub enum Encoder {
     VideoToolboxH264,
     VideoToolboxHevc,
     NvencH264,
+    NvencH264AgentCapture,
     NvencHevcFast,
     NvencHevc,
     NvencHevcMain10,

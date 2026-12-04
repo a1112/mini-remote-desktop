@@ -3,6 +3,9 @@ use std::ffi::c_void;
 
 pub const ABI_V1: u32 = 1;
 pub const ENCODE: u32 = 1;
+/// Codec creation mode for the authenticated session-agent encoder. Manifests advertise ENCODE.
+pub const ENCODE_AGENT_CAPTURE: u32 = 0x1_0001;
+pub const AGENT_CAPTURE_MAX_ACCESS_UNIT_BYTES: usize = 128 * 1024;
 pub const DECODE: u32 = 2;
 pub const RESIDENT: u32 = 4;
 pub const CAPTURE: u32 = 8;

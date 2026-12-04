@@ -3,7 +3,9 @@
 //! This module is deliberately independent of capture/render APIs.  It owns
 //! the process-boundary invariant first: every desktop resource has one exact
 //! resource id, session id, display id, and kind, and cleanup cannot silently
-//! retarget another resource.  Platform adapters are added only behind this
+//! retarget another resource. Capture ownership is exclusive per display in
+//! this registry; render resources do not reserve capture ownership.
+//! Platform adapters are added only behind this
 //! registry in the next Task 25 slice.
 
 use crate::capabilities::AgentCapabilities;
@@ -15,6 +17,14 @@ use mrd_agent_ipc::{
 };
 use mrd_proto::SessionId;
 use std::collections::{HashMap, VecDeque};
+
+#[cfg(any(windows, test))]
+#[path = "capture_queue.rs"]
+pub(crate) mod capture_queue;
+
+// Match the production capture queue's depth without growing queue or writer
+// capacity. A timer wake can release several frames accumulated between ticks.
+const CAPTURE_PUMP_BATCH_PER_RESOURCE: usize = 3;
 
 /// Desktop-bound media operation represented by a live agent resource.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +81,8 @@ pub enum MediaResourceMutation {
     Stopped,
     /// The exact resource already exists.
     Duplicate,
+    /// A capture resource already owns this display, regardless of session.
+    DisplayBusy,
     /// No matching resource exists for cleanup.
     Missing,
     /// The requested cleanup belongs to another session or kind.
@@ -188,6 +200,17 @@ pub struct MediaAccessUnitQueue {
     units: VecDeque<EncodedMediaAccessUnit>,
 }
 
+/// Admission result retaining ownership of every unit that was not enqueued.
+#[must_use]
+pub enum MediaAccessUnitPushResult {
+    /// The unit was enqueued and its sequence committed.
+    Accepted,
+    /// A valid unit must wait for the bounded queue to drain.
+    Full(EncodedMediaAccessUnit),
+    /// Identity, payload size, or replay validation failed.
+    Rejected(EncodedMediaAccessUnit),
+}
+
 impl MediaAccessUnitQueue {
     /// Creates a queue with explicit depth and payload bounds.
     pub fn new(
@@ -210,17 +233,25 @@ impl MediaAccessUnitQueue {
     /// oversized payload. A full queue rejects the new unit so backpressure is
     /// explicit and no frame is silently retargeted or reordered.
     pub fn push(&mut self, unit: EncodedMediaAccessUnit) -> bool {
+        matches!(self.try_push(unit), MediaAccessUnitPushResult::Accepted)
+    }
+
+    /// Distinguishes transient capacity pressure from a terminal guard rejection.
+    /// Rejected and full units are returned without cloning their payload.
+    pub fn try_push(&mut self, unit: EncodedMediaAccessUnit) -> MediaAccessUnitPushResult {
         if unit.resource_id != self.resource_id
             || unit.session_id != self.session_id
             || unit.payload.len() > self.max_payload_bytes
             || unit.sequence <= self.last_sequence
-            || self.units.len() >= self.capacity
         {
-            return false;
+            return MediaAccessUnitPushResult::Rejected(unit);
+        }
+        if self.units.len() >= self.capacity {
+            return MediaAccessUnitPushResult::Full(unit);
         }
         self.last_sequence = unit.sequence;
         self.units.push_back(unit);
-        true
+        MediaAccessUnitPushResult::Accepted
     }
 
     /// Removes the oldest queued unit.
@@ -459,10 +490,13 @@ where
             .values()
             .filter(|resource| resource.kind == MediaResourceKind::Capture)
         {
-            if !self.capture.is_resource_running(&resource.resource_id) {
-                return Err(CaptureAccessUnitsError);
-            }
-            if let Some(unit) = self.capture.poll_encoded(&resource.resource_id) {
+            for _ in 0..CAPTURE_PUMP_BATCH_PER_RESOURCE {
+                if !self.capture.is_resource_running(&resource.resource_id) {
+                    return Err(CaptureAccessUnitsError);
+                }
+                let Some(unit) = self.capture.poll_encoded(&resource.resource_id) else {
+                    break;
+                };
                 if unit.resource_id != resource.resource_id
                     || unit.session_id != resource.session_id
                 {
@@ -520,6 +554,13 @@ impl MediaResourceRegistry {
         }
         if self.resources.contains_key(&resource_id) {
             return MediaResourceMutation::Duplicate;
+        }
+        if kind == MediaResourceKind::Capture
+            && self.resources.values().any(|resource| {
+                resource.kind == MediaResourceKind::Capture && resource.display_id == display_id
+            })
+        {
+            return MediaResourceMutation::DisplayBusy;
         }
         self.resources.insert(
             resource_id,
@@ -582,6 +623,14 @@ impl MediaResourceRegistry {
         self.resources.is_empty()
     }
 }
+
+#[cfg(test)]
+#[path = "media_capture_batch_tests.rs"]
+mod capture_batch_tests;
+
+#[cfg(test)]
+#[path = "media_capture_admission_tests.rs"]
+mod capture_admission_tests;
 
 #[cfg(test)]
 mod tests {

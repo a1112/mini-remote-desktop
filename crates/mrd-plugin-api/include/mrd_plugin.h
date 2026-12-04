@@ -7,6 +7,8 @@ extern "C" {
 #endif
 
 enum { MRD_ABI_V1 = 1, MRD_ENCODE = 1, MRD_DECODE = 2, MRD_RESIDENT = 4 };
+/* Codec creation mode on an encode backend, with a 128 KiB access unit limit. */
+enum { MRD_ENCODE_AGENT_CAPTURE = 0x10001 };
 /* Additional roles reported by backend enumeration. Their function tables are
    internal to a matching official Rust build. */
 enum { MRD_CAPTURE = 8, MRD_INPUT = 16, MRD_AUDIO = 32, MRD_HARDWARE_CODEC = 64, MRD_TRANSPORT = 128 };

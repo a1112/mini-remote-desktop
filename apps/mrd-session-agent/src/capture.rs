@@ -1,5 +1,7 @@
 //! Capture-side adapter boundary for Task 25.
 
+#[cfg(windows)]
+use crate::capture_diagnostics::CaptureFailureCause;
 use crate::media::MediaResource;
 use mrd_proto::SessionId;
 
@@ -114,13 +116,14 @@ fn initialize_capture_encoder(
     mrd_pipeline_core::PipelineError,
 > {
     let software = |approved: mrd_agent_ipc::AgentCaptureProfile| {
-        mrd_kernel::BackendEncoder::new_with_bitrate(
-            approved.width as usize,
-            approved.height as usize,
-            approved.fps,
-            approved.bitrate_bps,
-        )
-        .map(|encoder| Box::new(encoder) as Box<dyn mrd_pipeline_core::VideoEncoder>)
+        mrd_kernel::BackendSource::Installed
+            .agent_capture_encoder(
+                approved.width as usize,
+                approved.height as usize,
+                approved.fps,
+                approved.bitrate_bps,
+            )
+            .map(|encoder| Box::new(encoder) as Box<dyn mrd_pipeline_core::VideoEncoder>)
     };
     match preference {
         CaptureEncoderPreference::Software => {
@@ -142,7 +145,7 @@ fn initialize_capture_encoder(
                     .get()
                     .map_err(|e| mrd_pipeline_core::PipelineError::message(e.to_string()))?;
                 let encoder = (api.encoder)(
-                    Encoder::NvencH264,
+                    Encoder::NvencH264AgentCapture,
                     approved.width as usize,
                     approved.height as usize,
                     approved.fps,
@@ -220,10 +223,36 @@ impl CaptureAdapter for WindowsDxgiCaptureAdapter {
 }
 
 #[cfg(windows)]
-const CAPTURE_MAX_ACCESS_UNIT_BYTES: usize = 128 * 1024;
+const CAPTURE_MAX_ACCESS_UNIT_BYTES: usize = mrd_plugin_api::AGENT_CAPTURE_MAX_ACCESS_UNIT_BYTES;
+
+// Preserve the approved phase through small wake delays, but never replay
+// missed capture ticks or compress consecutive starts below half a period.
+#[cfg(any(windows, test))]
+fn next_capture_frame_start(
+    scheduled_start: std::time::Duration,
+    actual_start: std::time::Duration,
+    period: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if period < std::time::Duration::from_nanos(2) {
+        return None;
+    }
+    let nominal = scheduled_start.checked_add(period)?;
+    let minimum_next = actual_start.checked_add(period / 2)?;
+    if nominal < minimum_next {
+        actual_start.checked_add(period)
+    } else {
+        Some(nominal)
+    }
+}
 
 #[cfg(windows)]
-fn report_capture_failure(reason: &'static str) {
+fn report_capture_failure(
+    session_id: &SessionId,
+    cause: CaptureFailureCause,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    crate::capture_diagnostics::report_worker_failure(session_id, cause, stop);
+    let reason = cause.as_str();
     tracing::warn!(reason);
     // The launcher binary has no global tracing subscriber. Keep the same
     // static category observable on its diagnostic stderr without native text.
@@ -339,18 +368,24 @@ impl CaptureAdapter for WindowsDxgiOpenH264CaptureAdapter {
         let join = std::thread::Builder::new()
             .name("mrd-agent-dxgi-capture".to_owned())
             .spawn(move || {
-                let Ok(api) = mrd_capture_api::capture_api(&mrd_kernel::BackendSource::Installed) else {
-                    report_capture_failure("capture_initialization_failed");
-                    return;
-                };
-                let Ok(mut capture) = (api.open_desktop)(display_id) else {
-                    report_capture_failure("capture_initialization_failed");
+
+
+                let Ok(mut capture) = mrd_capture_api::capture_api(&mrd_kernel::BackendSource::Installed).and_then(|api| (api.open_desktop)(display_id)) else {
+                    report_capture_failure(
+                        &worker_session_id,
+                        CaptureFailureCause::InitializationFailed,
+                        &thread_stop,
+                    );
                     return;
                 };
                 let Ok((backend, mut encoder)) =
                     initialize_capture_encoder(profile, encoder_preference)
                 else {
-                    report_capture_failure("capture_encoder_initialization_failed");
+                    report_capture_failure(
+                        &worker_session_id,
+                        CaptureFailureCause::EncoderInitializationFailed,
+                        &thread_stop,
+                    );
                     return;
                 };
                 tracing::info!(
@@ -368,22 +403,49 @@ impl CaptureAdapter for WindowsDxgiOpenH264CaptureAdapter {
                 let interval =
                     std::time::Duration::from_nanos(1_000_000_000 / u64::from(profile.fps));
                 let mut sequence = 0_u64;
+                let mut profile_frame_preparer = ProfileFramePreparer::default();
+                let pacing_epoch = std::time::Instant::now();
+                let mut scheduled_start = std::time::Duration::ZERO;
                 while !thread_stop.load(Ordering::Acquire) {
-                    let next_frame = std::time::Instant::now() + interval;
+                    let Some((next_start, next_frame)) =
+                        next_capture_frame_start(scheduled_start, pacing_epoch.elapsed(), interval)
+                            .and_then(|next| pacing_epoch.checked_add(next).map(|due| (next, due)))
+                    else {
+                        report_capture_failure(
+                            &worker_session_id,
+                            CaptureFailureCause::FrameFailed,
+                            &thread_stop,
+                        );
+                        break;
+                    };
+                    scheduled_start = next_start;
                     let Ok(frame) = capture.capture_frame() else {
-                        report_capture_failure("capture_frame_failed");
+                        report_capture_failure(
+                            &worker_session_id,
+                            CaptureFailureCause::FrameFailed,
+                            &thread_stop,
+                        );
                         break;
                     };
                     if thread_stop.load(Ordering::Acquire) {
                         break;
                     }
                     let Ok(bounds) = capture.source_bounds() else {
-                        report_capture_failure("capture_source_bounds_failed");
+                        report_capture_failure(
+                            &worker_session_id,
+                            CaptureFailureCause::SourceBoundsFailed,
+                            &thread_stop,
+                        );
                         break;
                     };
                     let (Ok(width), Ok(height)) =
                         (u32::try_from(bounds.width), u32::try_from(bounds.height))
                     else {
+                        report_capture_failure(
+                            &worker_session_id,
+                            CaptureFailureCause::SourceDimensionsInvalid,
+                            &thread_stop,
+                        );
                         break;
                     };
                     let bounds = mrd_agent_ipc::CaptureSourceBounds {
@@ -392,11 +454,15 @@ impl CaptureAdapter for WindowsDxgiOpenH264CaptureAdapter {
                         width,
                         height,
                     };
-                    let Some(frame) = prepare_profile_frame(frame, profile) else {
-                        report_capture_failure("capture_profile_frame_invalid");
+                    let Some(frame) = profile_frame_preparer.prepare(&frame, profile) else {
+                        report_capture_failure(
+                            &worker_session_id,
+                            CaptureFailureCause::ProfileFrameInvalid,
+                            &thread_stop,
+                        );
                         break;
                     };
-                    let Ok(units) = encoder.encode(&frame) else {
+                    let Ok(units) = encoder.encode(frame) else {
                         // Runtime encoder failure ends the resource rather
                         // than swapping codec state after signed admission.
                         tracing::warn!(
@@ -404,11 +470,20 @@ impl CaptureAdapter for WindowsDxgiOpenH264CaptureAdapter {
                             encoder_backend = backend.as_str()
                         );
                         eprintln!("mrd-session-agent: capture_encode_failed backend={}", backend.as_str());
+                        crate::capture_diagnostics::report_worker_failure(
+                            &worker_session_id,
+                            CaptureFailureCause::EncodeFailed,
+                            &thread_stop,
+                        );
                         break;
                     };
                     for unit in units {
                         if unit.codec != mrd_pipeline_core::VideoCodec::H264 {
-                            report_capture_failure("capture_encoded_codec_invalid");
+                            report_capture_failure(
+                                &worker_session_id,
+                                CaptureFailureCause::EncodedCodecInvalid,
+                                &thread_stop,
+                            );
                             return;
                         }
                         if unit.bytes.len() > CAPTURE_MAX_ACCESS_UNIT_BYTES {
@@ -421,9 +496,19 @@ impl CaptureAdapter for WindowsDxgiOpenH264CaptureAdapter {
                                 "mrd-session-agent: capture_encoded_unit_oversized payload_bytes={} max_payload_bytes={}",
                                 unit.bytes.len(), CAPTURE_MAX_ACCESS_UNIT_BYTES
                             );
+                            crate::capture_diagnostics::report_worker_failure(
+                                &worker_session_id,
+                                CaptureFailureCause::EncodedUnitOversized,
+                                &thread_stop,
+                            );
                             return;
                         }
                         let Some(next) = sequence.checked_add(1) else {
+                            report_capture_failure(
+                                &worker_session_id,
+                                CaptureFailureCause::SequenceExhausted,
+                                &thread_stop,
+                            );
                             return;
                         };
                         sequence = next;
@@ -436,15 +521,29 @@ impl CaptureAdapter for WindowsDxgiOpenH264CaptureAdapter {
                             unit.bytes,
                         )
                         .and_then(|unit| unit.with_source_bounds(bounds)) else {
-                            report_capture_failure("capture_encoded_unit_invalid");
+                            report_capture_failure(
+                                &worker_session_id,
+                                CaptureFailureCause::EncodedUnitInvalid,
+                                &thread_stop,
+                            );
                             return;
                         };
-                        let accepted = queues.lock().ok().and_then(|mut all| {
-                            all.get_mut(&resource_id).map(|queue| queue.push(unit))
-                        });
-                        if accepted != Some(true) {
-                            report_capture_failure("capture_encoded_unit_rejected");
-                            return;
+                        match crate::media::capture_queue::enqueue_capture_access_unit(
+                            &queues,
+                            &resource_id,
+                            unit,
+                            &thread_stop,
+                        ) {
+                            crate::media::capture_queue::CaptureQueueOutcome::Accepted => {}
+                            crate::media::capture_queue::CaptureQueueOutcome::Stopped => return,
+                            crate::media::capture_queue::CaptureQueueOutcome::Rejected => {
+                                report_capture_failure(
+                                    &worker_session_id,
+                                    CaptureFailureCause::EncodedUnitRejected,
+                                    &thread_stop,
+                                );
+                                return;
+                            }
                         }
                     }
                     std::thread::sleep(
@@ -520,6 +619,101 @@ impl Drop for WindowsDxgiOpenH264CaptureAdapter {
 /// maps the whole encoded frame to the whole display, so no invisible crop or
 /// letterbox offset may be introduced here. Pixels stay in this worker.
 #[cfg(windows)]
+#[derive(Default)]
+struct ProfileFramePreparer {
+    shape: Option<(
+        usize,
+        usize,
+        usize,
+        usize,
+        mrd_pipeline_core::FramePixelFormat,
+    )>,
+    x_offsets: Vec<usize>,
+    y_offsets: Vec<usize>,
+    output: Option<mrd_pipeline_core::CapturedFrame>,
+}
+
+#[cfg(windows)]
+impl ProfileFramePreparer {
+    fn prepare<'a>(
+        &'a mut self,
+        frame: &'a mrd_pipeline_core::CapturedFrame,
+        profile: mrd_agent_ipc::AgentCaptureProfile,
+    ) -> Option<&'a mrd_pipeline_core::CapturedFrame> {
+        use mrd_pipeline_core::{CapturedFrame, FramePixelFormat};
+        if !profile.is_valid() || frame.width == 0 || frame.height == 0 {
+            return None;
+        }
+        let pixel_bytes = match frame.pixel_format {
+            FramePixelFormat::Bgra32 | FramePixelFormat::Rgba32 => 4,
+            FramePixelFormat::Rgb24 => 3,
+            FramePixelFormat::Nv12 => return None,
+        };
+        let source_len = frame
+            .width
+            .checked_mul(frame.height)?
+            .checked_mul(pixel_bytes)?;
+        if frame.data.len() != source_len {
+            return None;
+        }
+        let width = profile.width as usize;
+        let height = profile.height as usize;
+        if (frame.width, frame.height) == (width, height) {
+            return Some(frame);
+        }
+        let target_row_bytes = width.checked_mul(pixel_bytes)?;
+        let target_len = target_row_bytes.checked_mul(height)?;
+        let shape = (frame.width, frame.height, width, height, frame.pixel_format);
+        if self.shape != Some(shape) {
+            let x_offsets = (0..width)
+                .map(|x| (x.checked_mul(frame.width)? / width).checked_mul(pixel_bytes))
+                .collect::<Option<Vec<_>>>()?;
+            let y_offsets = (0..height)
+                .map(|y| {
+                    (y.checked_mul(frame.height)? / height)
+                        .checked_mul(frame.width)?
+                        .checked_mul(pixel_bytes)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            let output = self.output.get_or_insert_with(|| {
+                CapturedFrame::from_cpu(
+                    width,
+                    height,
+                    frame.pixel_format,
+                    frame.timestamp_us,
+                    vec![],
+                )
+            });
+            output.data.resize(target_len, 0);
+            self.x_offsets = x_offsets;
+            self.y_offsets = y_offsets;
+            self.shape = Some(shape);
+        }
+        let output = self.output.as_mut()?;
+        output.width = width;
+        output.height = height;
+        output.pixel_format = frame.pixel_format;
+        output.timestamp_us = frame.timestamp_us;
+        for (target_row, &source_y) in output
+            .data
+            .chunks_exact_mut(target_row_bytes)
+            .zip(&self.y_offsets)
+        {
+            for (target, &source_x) in target_row
+                .chunks_exact_mut(pixel_bytes)
+                .zip(&self.x_offsets)
+            {
+                let source = source_y + source_x;
+                target.copy_from_slice(&frame.data[source..source + pixel_bytes]);
+            }
+        }
+        Some(output)
+    }
+}
+
+// Keep the original allocation/mapping path as a test oracle and offline
+// benchmark baseline. Production workers use their own reusable preparer.
+#[cfg(all(windows, test))]
 fn prepare_profile_frame(
     frame: mrd_pipeline_core::CapturedFrame,
     profile: mrd_agent_ipc::AgentCaptureProfile,
@@ -564,6 +758,14 @@ fn prepare_profile_frame(
         data,
     ))
 }
+
+#[cfg(all(windows, test))]
+#[path = "capture_profile_frame_tests.rs"]
+mod profile_frame_tests;
+
+#[cfg(test)]
+#[path = "capture_frame_pacing_tests.rs"]
+mod frame_pacing_tests;
 
 #[cfg(all(windows, test))]
 mod tests {
@@ -858,5 +1060,117 @@ mod tests {
             (decoded.width, decoded.height),
             (profile.width as usize, profile.height as usize)
         );
+    }
+    #[test]
+    #[ignore = "requires an interactive Windows NVIDIA desktop; captures in memory for at most six seconds"]
+    fn native_hd30_capture_access_units_fit_the_authenticated_ipc_limit() {
+        use mrd_pipeline_core::{FrameCapture, VideoDecoder};
+
+        let profile = mrd_agent_ipc::AgentCaptureProfile {
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            bitrate_bps: 10_000_000,
+        };
+        // Reuse the production capture, full-display profile mapping and
+        // encoder factory. Only finite metadata is emitted; desktop pixels and
+        // encoded access-unit bytes never leave this test's memory.
+        let display_index = 0;
+        let mut capture = mrd_capture_api::capture_api(&mrd_kernel::BackendSource::Installed)
+            .and_then(|api| (api.open_desktop)(display_index))
+            .unwrap_or_else(|_| panic!("capture_initialization_failed"));
+        let bounds = capture
+            .source_bounds()
+            .unwrap_or_else(|_| panic!("capture_source_bounds_failed"));
+        let (backend, mut encoder) = super::initialize_capture_encoder(
+            profile,
+            super::CaptureEncoderPreference::PreferNvenc,
+        )
+        .unwrap_or_else(|_| panic!("capture_encoder_initialization_failed"));
+        eprintln!(
+            "native_hd30_metadata backend={} display_index={} source_width={} source_height={} width={} height={} fps={} bitrate_bps={} max_access_unit_bytes={}",
+            backend.as_str(), display_index, bounds.width, bounds.height,
+            profile.width, profile.height, profile.fps, profile.bitrate_bps,
+            super::CAPTURE_MAX_ACCESS_UNIT_BYTES,
+        );
+        assert_eq!(backend, super::CaptureEncoderBackend::Nvenc);
+
+        let started = std::time::Instant::now();
+        let duration = std::time::Duration::from_secs(6);
+        let mut decoder = mrd_kernel::BackendDecoder::new()
+            .unwrap_or_else(|_| panic!("capture_decoder_initialization_failed"));
+        let interval = std::time::Duration::from_nanos(1_000_000_000 / u64::from(profile.fps));
+        let mut frame_count = 0;
+        let mut access_unit_count = 0;
+        let mut max_access_unit_bytes = 0;
+        let mut first_access_unit_bytes = 0;
+        let mut keyframe_count = 0;
+        let mut interframe_count = 0;
+        let mut decoded_frame_count = 0;
+        while started.elapsed() < duration && frame_count < 61 {
+            let next_frame = std::time::Instant::now() + interval;
+            let frame = capture
+                .capture_frame()
+                .unwrap_or_else(|_| panic!("capture_frame_failed"));
+            let frame = super::prepare_profile_frame(frame, profile)
+                .unwrap_or_else(|| panic!("capture_profile_frame_invalid"));
+            let units = encoder
+                .encode(&frame)
+                .unwrap_or_else(|_| panic!("capture_encode_failed"));
+            frame_count += 1;
+            assert_eq!(
+                units.len(),
+                1,
+                "synchronous_capture_must_produce_one_complete_au"
+            );
+            for unit in units {
+                access_unit_count += 1;
+                assert_eq!(unit.codec, mrd_pipeline_core::VideoCodec::H264);
+                assert!(!unit.bytes.is_empty(), "capture_encoded_unit_invalid");
+                let payload_bytes = unit.bytes.len();
+                max_access_unit_bytes = max_access_unit_bytes.max(payload_bytes);
+                if access_unit_count == 1 {
+                    first_access_unit_bytes = payload_bytes;
+                    assert!(unit.is_keyframe, "first_access_unit_must_be_keyframe");
+                }
+                assert!(
+                    payload_bytes <= super::CAPTURE_MAX_ACCESS_UNIT_BYTES,
+                    "capture_encoded_unit_oversized backend={} frame_count={} access_unit_sequence={} is_keyframe={} first_access_unit_bytes={} payload_bytes={} max_access_unit_bytes={}",
+                    backend.as_str(), frame_count, access_unit_count, unit.is_keyframe,
+                    first_access_unit_bytes, payload_bytes, super::CAPTURE_MAX_ACCESS_UNIT_BYTES,
+                );
+                if matches!(access_unit_count, 1 | 31 | 61) {
+                    assert!(unit.is_keyframe, "periodic_access_unit_must_be_keyframe");
+                }
+                if unit.is_keyframe {
+                    keyframe_count += 1;
+                } else {
+                    interframe_count += 1;
+                }
+                decoder
+                    .push_access_unit(&unit.bytes)
+                    .unwrap_or_else(|_| panic!("capture_complete_au_decode_failed"));
+                let decoded = decoder.drain_decoded_frames();
+                assert_eq!(decoded.len(), 1, "complete_au_must_decode_one_frame");
+                assert_eq!(
+                    (decoded[0].width, decoded[0].height),
+                    (profile.width as usize, profile.height as usize)
+                );
+                decoded_frame_count += 1;
+            }
+            std::thread::sleep(next_frame.saturating_duration_since(std::time::Instant::now()));
+        }
+        eprintln!(
+            "native_hd30_summary backend={} frame_count={} access_unit_count={} decoded_frame_count={} keyframe_count={} interframe_count={} first_access_unit_bytes={} max_access_unit_bytes={} elapsed_ms={}",
+            backend.as_str(), frame_count, access_unit_count,
+            decoded_frame_count, keyframe_count, interframe_count, first_access_unit_bytes,
+            max_access_unit_bytes, started.elapsed().as_millis(),
+        );
+        assert_eq!(
+            access_unit_count, 61,
+            "two_periodic_keyframes_must_be_covered"
+        );
+        assert_eq!(decoded_frame_count, access_unit_count);
+        assert!(interframe_count > 0, "interframes_must_be_covered");
     }
 }

@@ -21,10 +21,14 @@ unsafe impl Send for CodecInstance {}
 
 impl Kernel {
     pub fn create_codec(&self, id: &str, config: &CodecConfig) -> Result<CodecInstance> {
-        ensure!(matches!(config.role, ENCODE | DECODE), "unknown codec role");
+        let required_role = match config.role {
+            ENCODE | ENCODE_AGENT_CAPTURE => ENCODE,
+            DECODE => DECODE,
+            _ => anyhow::bail!("unknown codec role"),
+        };
         let backend = self.load(id)?;
         ensure!(
-            backend.api.roles & config.role != 0,
+            backend.api.roles & required_role != 0,
             "backend does not implement the requested role"
         );
         let mut handle = ptr::null_mut();
@@ -74,8 +78,27 @@ impl BackendSource {
         fps: u32,
         bitrate: u32,
     ) -> Result<BackendEncoder, PipelineError> {
+        self.encoder_for_role(ENCODE, width, height, fps, bitrate)
+    }
+    pub fn agent_capture_encoder(
+        &self,
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<BackendEncoder, PipelineError> {
+        self.encoder_for_role(ENCODE_AGENT_CAPTURE, width, height, fps, bitrate)
+    }
+    fn encoder_for_role(
+        &self,
+        role: u32,
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<BackendEncoder, PipelineError> {
         let config = CodecConfig {
-            role: ENCODE,
+            role,
             width: width.try_into().map_err(error)?,
             height: height.try_into().map_err(error)?,
             fps,

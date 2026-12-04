@@ -24,13 +24,21 @@ unsafe extern "C" fn create(config: *const CodecConfig, out: *mut *mut c_void) -
     catch_unwind(AssertUnwindSafe(|| {
         let c = *config;
         let codec = match c.role {
-            ENCODE => {
+            ENCODE | ENCODE_AGENT_CAPTURE => {
                 if c.width == 0 || c.height == 0 || c.width > 8192 || c.height > 8192 || c.fps == 0
                 {
                     return INVALID;
                 }
                 let (w, h) = (c.width as usize, c.height as usize);
-                let result = if c.bitrate == 0 {
+                let result = if c.role == ENCODE_AGENT_CAPTURE {
+                    OpenH264Encoder::new_with_bitrate_and_access_unit_limit(
+                        w,
+                        h,
+                        c.fps,
+                        c.bitrate,
+                        AGENT_CAPTURE_MAX_ACCESS_UNIT_BYTES,
+                    )
+                } else if c.bitrate == 0 {
                     OpenH264Encoder::new(w, h, c.fps)
                 } else {
                     OpenH264Encoder::new_with_bitrate(w, h, c.fps, c.bitrate)
