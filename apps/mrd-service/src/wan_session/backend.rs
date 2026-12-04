@@ -1080,7 +1080,7 @@ impl WanSessionBackend for HttpWanSessionBackend {
         let endpoint =
             self.same_account_endpoint(binding, "same-account", controller_key_id, target_key_id)?;
         let bytes = self
-            .execute_json::<()>(Method::GET, endpoint, None, true)
+            .execute_json::<()>(Method::GET, endpoint, None, true, None)
             .await?;
         let response: SameAccountResponse =
             serde_json::from_slice(&bytes).map_err(|_| WanSessionBackendError::InvalidResponse)?;
@@ -1105,7 +1105,7 @@ impl WanSessionBackend for HttpWanSessionBackend {
             target_key_id,
         )?;
         let bytes = self
-            .execute_json(Method::POST, endpoint, Some(&body), false)
+            .execute_json(Method::POST, endpoint, Some(&body), false, None)
             .await?;
         let record = parse_record(&bytes, binding)?;
         if record.status != WanSessionStatus::Approved {
@@ -1592,6 +1592,7 @@ fn safe_backend_error_category(error: WanSessionBackendError) -> &'static str {
         WanSessionBackendError::ResponseTooLarge => "response_too_large",
         WanSessionBackendError::InvalidResponse => "invalid_response",
         WanSessionBackendError::BindingMismatch => "binding_mismatch",
+        WanSessionBackendError::DirectoryNotYetValid => "directory_not_yet_valid",
     }
 }
 
@@ -1599,6 +1600,7 @@ fn safe_port_error_category(error: super::coordinator::WanSessionPortError) -> &
     match error {
         super::coordinator::WanSessionPortError::Unavailable => "unavailable",
         super::coordinator::WanSessionPortError::Rejected => "rejected",
+        super::coordinator::WanSessionPortError::DirectoryNotYetValid => "directory_not_yet_valid",
         super::coordinator::WanSessionPortError::DeadlineExceeded => "deadline_exceeded",
     }
 }

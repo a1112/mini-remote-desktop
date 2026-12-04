@@ -1932,16 +1932,19 @@ pub(crate) fn safe_error_category(error: &WanSessionCoordinatorError) -> &'stati
         WanSessionCoordinatorError::Backend(error) => match error {
             WanSessionPortError::Unavailable => "backend_unavailable",
             WanSessionPortError::Rejected => "backend_rejected",
+            WanSessionPortError::DirectoryNotYetValid => "backend_directory_not_yet_valid",
             WanSessionPortError::DeadlineExceeded => "backend_deadline_exceeded",
         },
         WanSessionCoordinatorError::Signaling(error) => match error {
             WanSessionPortError::Unavailable => "signaling_unavailable",
             WanSessionPortError::Rejected => "signaling_rejected",
+            WanSessionPortError::DirectoryNotYetValid => "signaling_directory_not_yet_valid",
             WanSessionPortError::DeadlineExceeded => "signaling_deadline_exceeded",
         },
         WanSessionCoordinatorError::Consent(error) => match error {
             WanSessionPortError::Unavailable => "consent_unavailable",
             WanSessionPortError::Rejected => "consent_rejected",
+            WanSessionPortError::DirectoryNotYetValid => "consent_directory_not_yet_valid",
             WanSessionPortError::DeadlineExceeded => "consent_deadline_exceeded",
         },
         WanSessionCoordinatorError::VerifiedIntentRequired => "verified_intent_required",
