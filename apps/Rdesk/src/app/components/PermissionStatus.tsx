@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, ChevronDown, Monitor, MousePointer2, RefreshCw, ShieldCheck, X } from 'lucide-react';
-import { ipcCapabilitySnapshot, openSystemPermissionSettings } from '../adapters/tauri/commands';
+import { ipcCapabilitySnapshot, openSystemPermissionSettings, shellGetStatus } from '../adapters/tauri/commands';
 import type { CapabilitySnapshot, SystemPermission } from '../adapters/tauri/types';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 
@@ -60,6 +60,7 @@ export function PermissionStatus() {
 
 function NativePermissionStatus() {
   const isMac = /^Mac/i.test(navigator.platform);
+  const [serviceIdentity, setServiceIdentity] = useState<string | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [opening, setOpening] = useState<SystemPermission | null>(null);
   const [failedPermission, setFailedPermission] = useState<SystemPermission | null>(null);
@@ -157,6 +158,20 @@ function NativePermissionStatus() {
     setDetailsOpen(true);
   }
 
+  useEffect(() => {
+    if (!detailsOpen || !isMac) return;
+    let active = true;
+    setServiceIdentity(null);
+    void shellGetStatus().then(result => {
+      if (!active || !result.ok) return;
+      const { service_pid: pid, service_executable_path: path } = result.value;
+      if (Number.isSafeInteger(pid) && pid > 0 && path?.startsWith('/')) {
+        setServiceIdentity(`${path}（PID ${pid}）`);
+      }
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [detailsOpen, isMac]);
+
   function changeDetails(open: boolean) {
     setDetailsOpen(open);
     if (open) refreshRef.current?.();
@@ -218,6 +233,9 @@ function NativePermissionStatus() {
       <p className="mx-3.5 mt-2 text-[11px] leading-relaxed text-neutral-600 dark:text-neutral-300">
         {isMac && summary === '待授权' && '请在系统设置中允许 Rdesk Service（mrd-service）。'}远程连接仍遵循本机的授权策略。
       </p>
+      {isMac && <p className="mx-3.5 mt-2 break-all text-[11px] text-neutral-600 dark:text-neutral-300">
+        {serviceIdentity ? `服务程序：${serviceIdentity}` : '未能确认当前服务程序的路径。'}
+      </p>}
       {failedPermission && <p role="alert" className="mx-3.5 mt-2 text-xs leading-relaxed text-amber-800 dark:text-amber-300">
         无法打开系统设置。请前往「系统设置」→「隐私与安全性」→「{permissionDetails[failedPermission].pane}」。
       </p>}

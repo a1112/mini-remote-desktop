@@ -3,8 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CapabilitySnapshot, CapabilityStatus } from '../adapters/tauri/types';
 import { PermissionStatus } from './PermissionStatus';
 
-const mocks = vi.hoisted(() => ({ snapshot: vi.fn(), openSettings: vi.fn() }));
-vi.mock('../adapters/tauri/commands', () => ({ ipcCapabilitySnapshot: mocks.snapshot, openSystemPermissionSettings: mocks.openSettings }));
+const mocks = vi.hoisted(() => ({ snapshot: vi.fn(), openSettings: vi.fn(), shellStatus: vi.fn() }));
+vi.mock('../adapters/tauri/commands', () => ({ ipcCapabilitySnapshot: mocks.snapshot, shellGetStatus: mocks.shellStatus, openSystemPermissionSettings: mocks.openSettings }));
 
 function snapshot(capture: CapabilityStatus = 'available', input: CapabilityStatus = 'available'): CapabilitySnapshot {
   return { schema_version: 1, platform: 'macos', service_version: 'test', updated_at_ms: Date.now(),
@@ -24,6 +24,7 @@ describe('local system permission status', () => {
   beforeEach(() => {
     vi.useFakeTimers(); vi.setSystemTime(new Date('2026-10-11T08:00:00Z')); native();
     vi.spyOn(navigator, 'platform', 'get').mockReturnValue('MacIntel');
+    mocks.shellStatus.mockReset().mockResolvedValue({ ok: true, value: { service_pid: 42 } });
     mocks.openSettings.mockReset().mockResolvedValue({ ok: true, value: undefined });
     mocks.snapshot.mockReset().mockImplementation(async () => ({ ok: true, value: snapshot() }));
   });
@@ -36,6 +37,13 @@ describe('local system permission status', () => {
     fireEvent.focus(window); await tick(10_000);
     expect(container).toBeEmptyDOMElement(); expect(mocks.snapshot).not.toHaveBeenCalled();
     Reflect.deleteProperty(window, '__TAURI__');
+  });
+
+  it('displays the executable reported by the service when details open', async () => {
+    mocks.shellStatus.mockResolvedValue({ ok: true, value: { service_pid: 42, service_executable_path: '/opt/Rdesk Service' } });
+    render(<PermissionStatus />); await tick();
+    fireEvent.click(trigger()); await tick();
+    expect(screen.getByText('服务程序：/opt/Rdesk Service（PID 42）')).toBeVisible();
   });
 
   it('shows actual missing system permissions independently of account or session grants', async () => {
