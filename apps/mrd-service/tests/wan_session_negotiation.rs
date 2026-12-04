@@ -642,22 +642,25 @@ async fn real_direct_pair_proves_only_direct_first_and_carries_authenticated_mux
         .open_generation_zero(&session_id, right_config)
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         let offer = left.create_offer(&session_id).await.unwrap();
         let answer = right.accept_offer(&session_id, offer).await.unwrap();
         left.accept_answer(&session_id, answer).await.unwrap();
-        let local = left
-            .next_local_candidate(&session_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let remote = right
-            .next_local_candidate(&session_id)
-            .await
-            .unwrap()
-            .unwrap();
-        right.add_ice_candidate(&session_id, local).await.unwrap();
-        left.add_ice_candidate(&session_id, remote).await.unwrap();
+        // Hosts can expose unrelated VPN and LAN interfaces before loopback.
+        // Exchange every gathered candidate, as the signed manifest does.
+        async fn forward_candidates(
+            from: &ServiceWebRtcTransportHost,
+            to: &ServiceWebRtcTransportHost,
+            id: &SessionId,
+        ) {
+            while let Some(candidate) = from.next_local_candidate(id).await.unwrap() {
+                to.add_ice_candidate(id, candidate).await.unwrap();
+            }
+        }
+        tokio::join!(
+            forward_candidates(&left, &right, &session_id),
+            forward_candidates(&right, &left, &session_id),
+        );
         tokio::try_join!(
             left.wait_connected(&session_id),
             right.wait_connected(&session_id)

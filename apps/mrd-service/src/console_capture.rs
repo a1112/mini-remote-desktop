@@ -3,7 +3,8 @@
 
 use crate::{
     agent_runtime::{
-        AgentBinding, AgentRequestError, AgentRouteError, ExecuteGrantIssuer, ExecuteGrantTemplate, ObservedAgentIdentity,
+        AgentBinding, AgentRequestError, AgentRouteError, ExecuteGrantIssuer, ExecuteGrantTemplate,
+        ObservedAgentIdentity,
     },
     AppState,
 };

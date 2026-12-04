@@ -1913,7 +1913,10 @@ mod tests {
         assert_eq!(response_session_id, Some(session_id));
         assert_eq!(peer_key_id.as_deref(), Some("sha256:controller-key"));
         assert_eq!(failure.code, RemoteReasonCode::PolicyChanged);
-        assert!(failure.message.contains("not granted"));
+        assert_eq!(
+            failure.message,
+            "control input requires an authorized streaming session"
+        );
     }
 
     #[cfg(target_os = "macos")]

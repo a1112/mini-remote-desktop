@@ -1,6 +1,5 @@
 //! Production adapters and background ownership for attended WAN sessions.
 
-
 use super::{
     backend::{ServiceWanSessionWorkflowBackend, WanSessionApproval, WanSessionBackend},
     control_input::{

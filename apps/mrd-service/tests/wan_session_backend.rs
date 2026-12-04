@@ -225,7 +225,9 @@ async fn fake_backend(State(state): State<FakeState>, request: Request) -> Respo
     };
 
     match &state.mode {
-        FakeMode::Delay(duration) | FakeMode::FutureRelayDirectoryAfterDelay(duration) => tokio::time::sleep(*duration).await,
+        FakeMode::Delay(duration) | FakeMode::FutureRelayDirectoryAfterDelay(duration) => {
+            tokio::time::sleep(*duration).await
+        }
         FakeMode::FailFirst(status) if request_number == 1 => {
             return Response::builder()
                 .status(*status)
@@ -244,7 +246,8 @@ async fn fake_backend(State(state): State<FakeState>, request: Request) -> Respo
                 .body(Body::from(vec![b'x'; *size]))
                 .expect("oversized fake response");
         }
-        FakeMode::Normal | FakeMode::FutureRelayDirectory
+        FakeMode::Normal
+        | FakeMode::FutureRelayDirectory
         | FakeMode::FailFirst(_)
         | FakeMode::MismatchedSession
         | FakeMode::TemporaryAuthority(_) => {}

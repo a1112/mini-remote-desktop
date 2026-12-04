@@ -36,12 +36,19 @@ pub(crate) async fn open_system_permission_settings(
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let destinations: &[&[&str]] = &[&[permission.settings_url()], &["-b", "com.apple.systempreferences"]];
+        let destinations: &[&[&str]] = &[
+            &[permission.settings_url()],
+            &["-b", "com.apple.systempreferences"],
+        ];
         for args in destinations {
             let result = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                tokio::process::Command::new("/usr/bin/open").kill_on_drop(true).args(*args).status(),
-            ).await;
+                tokio::process::Command::new("/usr/bin/open")
+                    .kill_on_drop(true)
+                    .args(*args)
+                    .status(),
+            )
+            .await;
             if matches!(result, Ok(Ok(status)) if status.success()) {
                 return Ok(());
             }

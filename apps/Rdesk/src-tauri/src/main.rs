@@ -4977,6 +4977,6 @@ fn main() {
         });
 }
 
+mod project_window_chrome;
 mod window_geometry;
 mod window_placement;
-mod project_window_chrome;

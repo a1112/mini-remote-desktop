@@ -2010,7 +2010,11 @@ fn shell_status_identity_is_optional_for_older_services() {
     let mut status: mrd_ipc::ShellStatusSnapshot = serde_json::from_value(old.clone()).unwrap();
     assert!(status.service_executable_path.is_none());
     assert_eq!(serde_json::to_value(&status).unwrap(), old);
-    status.service_executable_path = Some("/Applications/Rdesk Service.app/Contents/MacOS/mrd-service".into());
+    status.service_executable_path =
+        Some("/Applications/Rdesk Service.app/Contents/MacOS/mrd-service".into());
     let encoded = serde_json::to_value(&status).unwrap();
-    assert_eq!(encoded["service_executable_path"], status.service_executable_path.unwrap());
+    assert_eq!(
+        encoded["service_executable_path"],
+        status.service_executable_path.unwrap()
+    );
 }
