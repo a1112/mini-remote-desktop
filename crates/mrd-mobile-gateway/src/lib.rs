@@ -15,7 +15,7 @@ use axum::{
     Router,
 };
 use bytes::Bytes;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use serde::Deserialize;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +56,7 @@ struct PairingQuery {
     token: Option<String>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum DesktopControl {
@@ -697,7 +697,6 @@ mod tests {
 
     #[test]
     fn mobile_gateway_accepts_unicode_desktop_text_and_bounds_its_length() {
-        #[cfg(windows)]
         {
             let message =
                 serde_json::from_str::<DesktopControl>(r#"{"type":"text","value":"你好"}"#)
@@ -706,6 +705,36 @@ mod tests {
         }
         assert!(is_valid_desktop_text("你好"));
         assert!(!is_valid_desktop_text(&"a".repeat(513)));
+    }
+
+    #[test]
+    fn mobile_gateway_deserializes_desktop_control_fields() {
+        let parse = |text| serde_json::from_str::<DesktopControl>(text).unwrap();
+        assert!(matches!(
+            parse(r#"{"type":"pointer","x":0.25,"y":0.75,"action":"down"}"#),
+            DesktopControl::Pointer { x, y, action }
+                if map_pointer(x, y, 5, 5) == Ok((1, 3)) && action == "down"
+        ));
+        let DesktopControl::Wheel { delta } = parse(r#"{"type":"wheel","delta":-120}"#) else {
+            panic!("expected wheel control");
+        };
+        assert_eq!(delta, -120);
+        let DesktopControl::Key { code, pressed } =
+            parse(r#"{"type":"key","code":65,"pressed":true}"#)
+        else {
+            panic!("expected key control");
+        };
+        assert_eq!(code, 65);
+        assert!(pressed);
+        let DesktopControl::Ping { sent_us } = parse(r#"{"type":"ping","sent_us":123}"#) else {
+            panic!("expected ping control");
+        };
+        assert_eq!(sent_us, 123);
+        assert!(matches!(
+            parse(r#"{"type":"request_keyframe"}"#),
+            DesktopControl::RequestKeyframe
+        ));
+        assert!(matches!(parse(r#"{"type":"stop"}"#), DesktopControl::Stop));
     }
 
     #[test]
