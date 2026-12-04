@@ -74,8 +74,8 @@ def test_missing_target_missing_access_and_wrong_password_have_distinct_deny_sit
 
     assert verification_calls == [(True, False), (True, False), (False, False)]
     stages.clear()
-    response = _guest(api, session_id="valid-paired-after-denials", access_mode="paired")
+    response = _guest(api, session_id="valid-attended-after-denials", access_mode="attended")
     assert response.status_code == 200, response.text
-    assert response.json()["session"]["request"]["access_mode"] == "paired"
+    assert response.json()["session"]["request"]["access_mode"] == "attended"
     assert stages == ["verify_started", "verify_finished"]
     assert verification_calls[-1] == (False, True)
