@@ -644,7 +644,7 @@
       "source_mode": "100644",
       "source_git_blob": "4ccceb000baacaa3b6a08c0800202a6455747730",
       "target_path": "prototypes/rdesk/vite.config.ts",
-      "target_git_blob": "c8d5d98f1df3c309b9a4bf6f698b5812e8fc4a9b",
+      "target_git_blob": "1d83d9b7ebb789f9ac25f12fd5f2b10ab2156eb3",
       "disposition": "migrated_with_adjustment",
       "archive_path": "docs/repository-consolidation/Rdesk/originals/vite.config.ts.source.txt"
     }
