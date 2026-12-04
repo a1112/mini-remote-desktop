@@ -19,10 +19,12 @@ pub fn canonical_uuid(value: &str) -> Option<String> {
                 byte.is_ascii_hexdigit()
             }
         })
-        || bytes
-            .iter()
-            .filter(|byte| **byte != b'-')
-            .all(|byte| *byte == b'0')
+        || [b'0', b'f'].iter().any(|placeholder| {
+            bytes
+                .iter()
+                .filter(|byte| **byte != b'-')
+                .all(|byte| byte.to_ascii_lowercase() == *placeholder)
+        })
     {
         return None;
     }
@@ -210,6 +212,7 @@ mod tests {
         for bad in [
             "MacBook",
             "00000000-0000-0000-0000-000000000000",
+            "FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
             "../D43DA8ED-33EB-41DF-8E08-B6FC4CB18A59",
             "D43DA8ED_33EB_41DF_8E08_B6FC4CB18A59",
         ] {
