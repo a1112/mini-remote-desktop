@@ -201,6 +201,7 @@ mod tests {
         assert!(value["errno"].is_null());
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn broker_io_diagnostic_sink_failure_keeps_original_failure() {
         let mut calls = 0;
@@ -221,6 +222,7 @@ mod tests {
         assert_eq!(original.to_string(), "relay_broker_io_failed");
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn broker_io_diagnostic_actual_file_error_reports_errno_and_retains_iofailed() {
         let missing = std::env::temp_dir().join(format!(

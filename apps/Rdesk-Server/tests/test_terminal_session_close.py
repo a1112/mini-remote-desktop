@@ -101,13 +101,12 @@ def test_account_browser_can_close_terminal_after_principal_expiry(
 
 
 @pytest.mark.parametrize("terminal", TERMINAL_STATES)
-@pytest.mark.parametrize("access_mode", ["attended", "paired"])
 def test_guest_can_close_terminal_with_bound_live_token_but_expired_principal(
-    device_sessions_api, terminal, access_mode
+    device_sessions_api, terminal
 ):
     api = device_sessions_api
     assert _publish(api).status_code == 200
-    created = _guest(api, access_mode=access_mode)
+    created = _guest(api, access_mode="attended")
     assert created.status_code == 200, created.text
     auth = {"Authorization": "Bearer " + created.json()["http_credential"]["token"]}
     row = api.session.get(SessionRequest, "guest-session-1")
@@ -181,3 +180,10 @@ def test_terminal_cleanup_does_not_bypass_expired_active_browser_authority(
     assert api.client.post(path + "/close", headers=auth, json={}).status_code == 404
     api.session.refresh(row)
     assert row.status == "requested"
+
+
+def test_guest_rejects_paired_mode_before_creating_a_session(device_sessions_api):
+    api = device_sessions_api
+    assert _publish(api).status_code == 200
+    assert _guest(api, access_mode="paired").status_code == 400
+    assert api.session.get(SessionRequest, "guest-session-1") is None
