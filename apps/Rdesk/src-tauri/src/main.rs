@@ -4708,6 +4708,7 @@ fn main() {
 
     // Build the app
     tauri::Builder::default()
+        .plugin(project_window_chrome::init())
         .manage(AppState {
             settings_path,
             ui_preferences: std::sync::Arc::new(UiPreferencesCache::from_settings(&settings)),
@@ -4978,3 +4979,4 @@ fn main() {
 
 mod window_geometry;
 mod window_placement;
+mod project_window_chrome;
