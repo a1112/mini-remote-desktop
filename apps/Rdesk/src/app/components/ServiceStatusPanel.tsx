@@ -54,6 +54,17 @@ function serverHost(url: string | null): string {
 function connectionError(code: string | null): string | null {
   if (!code) return null;
   const known: Record<string, string> = {
+    public_self_enrollment_storage_unavailable: "无法读取已保存的设备身份，请检查本机服务的存储权限。",
+    public_self_enrollment_origin_invalid: "设备登记服务器地址无效，请核对公网配置。",
+    public_self_enrollment_transport: "无法连接设备登记服务，后台将自动重试。",
+    public_self_enrollment_conflict: "服务器上的设备身份与本机不匹配，请核对已有登记。",
+    public_self_enrollment_proof_rejected: "服务器拒绝了本机的身份证明，请核对已有登记。",
+    public_self_enrollment_rate_limited: "登记请求过于频繁，后台将稍后重试。",
+    public_self_enrollment_unavailable: "设备登记服务暂时不可用，后台将自动重试。",
+    public_self_enrollment_challenge_invalid: "服务器返回的身份验证请求无效。",
+    public_self_enrollment_response_invalid: "服务器返回的设备登记信息无效。",
+    public_self_enrollment_payload_invalid: "本机的设备登记信息不完整。",
+    public_self_enrollment_proof_unavailable: "本机服务暂时无法签署身份证明。",
     public_api_unreachable: "无法连接公网服务器，请检查网络后重试。",
     public_configuration_unavailable: "服务器接口可达，连接配置暂未就绪，请稍后重试。",
     public_credential_refresh_failed: "设备凭据刷新失败，正在重试；失效时请使用管理员恢复凭据。",

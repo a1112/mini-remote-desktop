@@ -51,7 +51,20 @@ fn validate_is_static_and_accepts_an_inline_secret_free_production_config() {
         .arg(&config_path)
         .output()
         .unwrap();
+    #[cfg(unix)]
+    let root_owned = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&config_path).unwrap().uid() == 0
+    };
     let _ = fs::remove_file(&config_path);
+    mrd_relay_agent::config::ProductionAgentConfig::from_slice(VALID_CONFIG).unwrap();
+    #[cfg(unix)]
+    if !root_owned {
+        assert_eq!(output.status.code(), Some(65));
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, b"relay_agent_config_invalid\n");
+        return;
+    }
     assert!(output.status.success(), "{:?}", output.stderr);
     assert!(output.stdout.is_empty());
     assert!(output.stderr.is_empty());
@@ -60,9 +73,13 @@ fn validate_is_static_and_accepts_an_inline_secret_free_production_config() {
 #[test]
 fn broker_cli_fails_closed_without_the_frozen_activation_contract() {
     let output = broker().output().unwrap();
-    assert_eq!(output.status.code(), Some(64));
+    #[cfg(any(windows, target_os = "linux"))]
+    let expected = (64, "relay_broker_cli_invalid\n");
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let expected = (69, "relay_broker_platform_unavailable\n");
+    assert_eq!(output.status.code(), Some(expected.0));
     assert!(output.stdout.is_empty());
-    assert_eq!(output.stderr, b"relay_broker_cli_invalid\n");
+    assert_eq!(output.stderr, expected.1.as_bytes());
 
     let output = broker().arg("--socket-activated").output().unwrap();
     assert!(!output.status.success());

@@ -246,6 +246,7 @@ def test_renewal_preserves_pending_guest_deadline_and_credentials(device_session
 
     renewed = _publish(api, expires_at_ms=expires_ms + 60_000)
     assert renewed.status_code == 200, renewed.text
+    assert renewed.json()["generation"] == body["session"]["temporary_access_generation"]
     api.session.refresh(row)
     api.session.refresh(principal)
     assert _durable_fields(row) == request_before

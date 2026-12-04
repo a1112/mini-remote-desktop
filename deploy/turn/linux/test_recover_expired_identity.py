@@ -102,7 +102,7 @@ class CurlTransportTests(unittest.TestCase):
     def test_tls_proxy_keylog_and_loader_environment_are_not_forwarded(self):
         variables = dict(HTTPS_PROXY='proxy-secret', ALL_PROXY='proxy-secret', NO_PROXY='proxy-secret',
                          SSL_CERT_FILE='extra-ca', SSL_CERT_DIR='extra-ca', CURL_CA_BUNDLE='extra-ca',
-                         SSLKEYLOGFILE='keylog', CURL_SSL_BACKEND='backend', LD_PRELOAD='loader',
+                         SSLKEYLOGFILE=str(Path(self.directory.name) / 'keylog'), CURL_SSL_BACKEND='backend', LD_PRELOAD='loader',
                          CURL_HOME='config-directory')
         with patch.dict(os.environ, variables):
             _, spawn = self.call(CurlProcess())
