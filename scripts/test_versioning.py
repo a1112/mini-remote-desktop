@@ -8,7 +8,7 @@ vm=importlib.util.module_from_spec(SPEC);sys.modules[SPEC.name]=vm;SPEC.loader.e
 
 class RepositoryVersionTests(unittest.TestCase):
  def fixture(self):
-  temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);dest=Path(temporary.name)
+  temporary=tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup);dest=Path(temporary.name).resolve()
   config=json.loads((ROOT/'versioning.json').read_text());paths={'versioning.json'}
   for unit in config['units'].values():
    paths.update(s['path'] for s in [unit['canonical'],*unit.get('mirrors',[]),*unit.get('assertions',[])])

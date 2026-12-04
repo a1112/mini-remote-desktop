@@ -20,7 +20,7 @@ def src(path, adapter='text', **kwargs):
 
 class Versions(unittest.TestCase):
     def test_strict_semver(self):
-        for value in ('1.2', 'v1.2.3', '1.02.3', '1.2.3-01', '1.2.3-', '1.2.3\n', '1.2.3+'): 
+        for value in ('1.2', 'v1.2.3', '1.02.3', '1.2.3-01', '1.2.3-', '1.2.3\n', '1.2.3+'):
             with self.subTest(value=value), self.assertRaises(vm.VersionError):
                 vm.Version.parse(value)
         self.assertEqual(vm.Version.parse('1.2.3-rc.9+build.01').render(), '1.2.3-rc.9+build.01')
@@ -62,7 +62,7 @@ class Versions(unittest.TestCase):
 class Repo(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.addCleanup(self.tmp.cleanup)
 
     def write(self, path, text):
