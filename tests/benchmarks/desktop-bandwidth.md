@@ -126,3 +126,14 @@ python3 tests/benchmarks/scripts/desktop_frame_preview.py --report target/region
 ```
 
 1000 是可替换的局部门限示例。预览命令要求与报告相同的可执行文件摘要，并在相同链路条件下重放。它输出同一源坐标的 256×128 原图及解码图、源与显示时间戳、RGB 摘要和 `crops.svg`。`fresh` 表示解出了该源时刻的新帧，`held` 会标明仍在显示的旧帧时间，`waiting` 表示尚无画面。预览单独运行，计时验收使用普通试次。
+
+### 逐帧定位过期画面
+
+采集时添加 `--frame-trace` 会在 `results.json` 的每个试次中记录所有源帧相对其计划采集时刻的纳秒数，包括开始生成画面、开始和结束编码、完整消息送达、开始和结束解码。限速连接另存消息传送区间内转发器实际处理的 UDP 字节和耗时。区间外的协议流量记录在整轮计数器中。编码器丢弃输入时交付字段为空，接收端尚无新图时解码结束时间为空。
+
+```sh
+python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --offline --frame-trace --link-kbps 500 \
+  --scenes color-pan mixed --policies adaptive-vt-regions-500k --repeat 3 --video-udp-kbps 500
+```
+
+逐帧记录在内存中留存，试次结束后写入。转发器按 UDP 包发送完成时计数，跨过采样边界的包会把整包服务时间记入完成时所在的区间。报告列出已解码但超时的源帧范围，并独立从时间戳重算按时帧数、各阶段 P50/P95/P99，再核对编码字节数、帧数和模式切换。跨报告比较要求两次采集使用相同的逐帧计时设置。

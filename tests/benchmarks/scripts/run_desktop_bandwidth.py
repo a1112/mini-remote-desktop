@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 import run_kernel_performance as perf
+import desktop_frame_timing as timing
 
 ROOT = perf.ROOT
 DEFAULT_SCENES = ("static", "typing", "scroll", "motion", "mixed")
@@ -45,7 +46,7 @@ BASE_METRICS = {
 }
 
 
-def validate_sample(sample, scene, policy, resources=None, link_kbps=None, reference_keys=False):
+def validate_sample(sample, scene, policy, resources=None, link_kbps=None, reference_keys=False, frame_trace=False):
     contracts = {name: signature for signature, names in BASE_METRICS.items() for name in names}
     if resources is None:
         resources = os.name == "posix"
@@ -67,6 +68,8 @@ def validate_sample(sample, scene, policy, resources=None, link_kbps=None, refer
     ctx = sample["context"]
     if ctx.get("preview_replay"):
         raise ValueError("visual replay cannot be used as a timing trial")
+    if type(frame_trace) is not bool or ("frame_trace" in ctx) != frame_trace:
+        raise ValueError("requested and recorded frame trace disagree")
     source = {LAYERED:"desktop-layered-nv12-v1"}.get(scene, "desktop-motion-nv12-v1" if scene in HELD_OUT else "desktop-nv12-v1")
     if (ctx.get("width"), ctx.get("height"), ctx.get("target_pace_hz"), ctx.get("frame_count"),
         ctx.get("source"), ctx.get("actual"), ctx.get("transport")) != (
@@ -218,6 +221,9 @@ def validate_sample(sample, scene, policy, resources=None, link_kbps=None, refer
                 or (policy in NATIVE and samples != maximum)):
             raise ValueError("missing samples from the exposed overlay trail")
 
+    if frame_trace:
+        timing.validate(ctx["frame_trace"], v, ctx)
+
 
 def trail_sample_count(first_picture):
     def position(i):
@@ -261,6 +267,7 @@ def transport_name(link_kbps):
 def metadata(args):
     probe = ROOT / "crates/mrd-codec-desktop"
     files = [ROOT / CORPUS, ROOT / MOTION_CORPUS, ROOT / LAYERED_CORPUS, Path(__file__).resolve(), ROOT / "Cargo.lock",
+             Path(timing.__file__).resolve(),
              ROOT / "crates/mrd-transport-quic-quinn/src/lib.rs", probe / "Cargo.toml",
              *sorted(probe.rglob("*.rs")), *sorted((ROOT / "crates/mrd-encode-openh264/src").glob("*.rs"))]
     if set(args.policies).intersection(NATIVE):
@@ -287,6 +294,7 @@ def metadata(args):
                     "scenes": sorted(args.scenes), "policies": sorted(args.policies),
                     "width": 1920, "height": 1080, "fps": 30, "frames": FRAMES,
                     "pace": "scheduled", "transport": transport_name(args.link_kbps),
+                    **({"frame_trace": True} if args.frame_trace else {}),
                     **({"link_kbps": args.link_kbps, "reference_keys": args.reference_keys} if args.link_kbps is not None else {}),
                     "corpus_sha256": digest(ROOT / CORPUS), "rustc": rustc, "build_flags": build_flags,
                     **({"motion_corpus_sha256": digest(ROOT / MOTION_CORPUS)}
@@ -321,7 +329,7 @@ def validate_report(r):
     for s in r["samples"]:
         _, scene, policy = s["scenario"].split(".")
         validate_sample(s, scene, policy, resources=resources, link_kbps=opts.get("link_kbps"),
-                        reference_keys=opts.get("reference_keys", False))
+                        reference_keys=opts.get("reference_keys", False), frame_trace=opts.get("frame_trace", False))
     recomputed = perf.aggregate(r["samples"])
     if r["summary"] != recomputed:
         raise ValueError("stored summary disagrees with measured trials")
@@ -330,6 +338,8 @@ def validate_report(r):
 
 
 def strict_compare(report, previous, limit):
+    if report["metadata"]["options"].get("frame_trace", False) != previous["metadata"]["options"].get("frame_trace", False):
+        raise ValueError("baseline used different per-frame instrumentation")
     if validate_report(report) != validate_report(previous):
         raise ValueError("baseline changed the set of metrics or their units or directions")
     comparison = perf.compare(report, previous, limit)
@@ -471,11 +481,14 @@ def collect(args, output, report):
                     command.append(str(args.link_kbps))
                     if args.reference_keys:
                         command.append("reference-keys")
+                if args.frame_trace:
+                    command.append("--frame-trace")
                 if perf.capture_command(command, log, env, 90):
                     raise RuntimeError("probe exited with an error")
                 measured, _ = perf.parse_output(log.read_text(encoding="utf-8"), [case])
                 sample.update(measured[case])
-                validate_sample(sample, scene, policy, link_kbps=args.link_kbps, reference_keys=args.reference_keys)
+                validate_sample(sample, scene, policy, link_kbps=args.link_kbps, reference_keys=args.reference_keys,
+                                frame_trace=args.frame_trace)
                 sample["status"] = "measured"
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
                 sample.update(status="failed", reason=str(error))
@@ -543,6 +556,16 @@ def render(report):
             tiles=" / ".join(map(str,r["tile_counts"]))
             lines.append(f"| {sample['scenario']} | {sample['run']} | {r['decoded_updates']} | {r['max_vectors']} | "
                          f"{r['largest_field_bytes']} | {tiles} | {r['repair_keys']} | {trail} |")
+    if opts.get("frame_trace"):
+        lines.extend(["", "## 逐帧诊断", "",
+                      "| 场景及策略 | 轮次 | 超时的源帧（从 0 开始） |",
+                      "|---|---:|---|"])
+        for sample in report["samples"]:
+            if sample["status"] == "measured":
+                ctx = sample["context"]
+                groups = timing.late_ranges(ctx["frame_trace"]["frames"], opts["fps"])
+                ranges = "、".join(str(a) if a == b else f"{a}–{b}" for a, b in groups)
+                lines.append(f"| {sample['scenario']} | {sample['run']} | {ranges or '无'} |")
     mixed = [s for s in report["samples"] if s["status"] == "measured"
              and s["scenario"] in {f"desktop.mixed.{p}" for p in ADAPTIVE}]
     if mixed:
@@ -586,6 +609,7 @@ def main(argv=None):
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--link-kbps", type=int, help="serialize this ephemeral connection's forward UDP datagrams at this capacity")
     parser.add_argument("--reference-keys", action="store_true", help="retain the level-1 desktop keyframe on the shaped link for comparison")
+    parser.add_argument("--frame-trace", action="store_true", help="record all per-input timestamps and observed forward-link service intervals")
     parser.add_argument("--target-dir", type=Path, default=ROOT / "target")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--baseline", type=Path)
@@ -601,6 +625,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.compare_policies and not args.check_report:
         parser.error("--compare-policies requires --check-report")
+    if args.frame_trace and (args.check_report or args.render):
+        parser.error("--frame-trace is a collection option; saved reports retain their trace setting")
     if args.link_kbps is not None and (not 0 < args.link_kbps <= 2**32 - 1 or args.check_report or args.render):
         parser.error("--link-kbps takes a positive 32-bit collection rate; offline reports retain their measured link")
     if args.reference_keys and args.link_kbps is None:

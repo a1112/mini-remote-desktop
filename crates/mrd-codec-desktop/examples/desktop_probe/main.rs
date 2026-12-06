@@ -8,6 +8,7 @@ mod desktop_scenes;
 mod link;
 mod preview;
 mod quality;
+mod trace;
 
 use bytes::Bytes;
 use desktop_scenes::{DesktopCorpus, FPS, FRAMES, H, W};
@@ -277,6 +278,10 @@ fn usage() -> Result<(f64, f64)> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
+    let trace_enabled = args.last().is_some_and(|arg| arg == "--frame-trace");
+    if trace_enabled {
+        args.pop();
+    }
     let crop = if let Some(position) = args.iter().position(|a| a == "--crop") {
         if args.len() != position + 3 {
             return Err("--crop requires FRAME and a new directory".into());
@@ -290,7 +295,7 @@ async fn main() -> Result<()> {
         None
     };
     if !(2..=4).contains(&args.len()) || args.get(3).is_some_and(|s| s != "reference-keys") {
-        return Err("usage: desktop_probe SCENE POLICY [FORWARD_UDP_KBPS [reference-keys]]".into());
+        return Err("usage: desktop_probe SCENE POLICY [FORWARD_UDP_KBPS [reference-keys]] [--crop FRAME DIR] [--frame-trace]".into());
     }
     let (scene, policy) = (&args[0], &args[1]);
     let layered = scene == desktop_layered_scene::NAME;
@@ -360,6 +365,7 @@ async fn main() -> Result<()> {
     #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
     let (mut peak_patch, mut peak_spatial_key) = (0, 0);
     let mut skipped_inputs = 0;
+    let mut frame_trace = trace_enabled.then(|| Vec::with_capacity(FRAMES));
     #[cfg(unix)]
     let before = usage()?;
     let start = Instant::now();
@@ -367,6 +373,7 @@ async fn main() -> Result<()> {
         frame.timestamp_us = (index * 1_000_000 / FPS) as u64;
         let due = start + Duration::from_micros(frame.timestamp_us);
         tokio::time::sleep_until(due.into()).await;
+        let capture = trace_enabled.then(Instant::now);
         if index > 0 && index.is_multiple_of(FPS) {
             let snapshot = pair.client.udp_bytes_sent();
             windows[index / FPS - 1] = snapshot - window_tx;
@@ -386,9 +393,20 @@ async fn main() -> Result<()> {
         let packet = codec.encode(&frame)?;
         let enc_end = Instant::now();
         encode.push(enc_end - enc_start);
+        let traced = capture.map(|capture| trace::Frame {
+            pts_us: frame.timestamp_us,
+            due,
+            capture,
+            encode_start: enc_start,
+            encoded: enc_end,
+            delivery: None,
+        });
         let Some(packet) = packet else {
             skipped_inputs += 1;
             quality.hold(index, &frame.data);
+            if let (Some(rows), Some(row)) = (&mut frame_trace, traced) {
+                rows.push(row);
+            }
             continue;
         };
         coded += 1;
@@ -420,6 +438,8 @@ async fn main() -> Result<()> {
             first_bytes = packet.codec_bytes;
         }
         let expected = packet.message;
+        let trace_link = link.as_ref().filter(|_| trace_enabled);
+        let before_wire = trace_link.map(link::ForwardLink::counters).transpose()?;
         let wire = transfer(&pair, expected.clone(), size.max_packet_len())
             .await
             .map_err(|e| {
@@ -430,11 +450,13 @@ async fn main() -> Result<()> {
                 )
             })?;
         let delivered = Instant::now();
+        let after_wire = trace_link.map(link::ForwardLink::counters).transpose()?;
         transport.push(delivered - enc_end);
         assert!(wire == expected, "QUIC delivery mismatch");
         received += 1;
         let dec_start = Instant::now();
-        if let Some(end) = codec.receive(&wire, &frame, index, scene == "typing", &mut quality)? {
+        let decoded_at = codec.receive(&wire, &frame, index, scene == "typing", &mut quality)?;
+        if let Some(end) = decoded_at {
             decoded += 1;
             decode.push(end - dec_start);
             total.push(end - due);
@@ -444,6 +466,19 @@ async fn main() -> Result<()> {
             on_time += usize::from(
                 end <= start + Duration::from_micros(((index + 1) * 1_000_000 / FPS) as u64),
             );
+        }
+        if let (Some(rows), Some(mut row)) = (&mut frame_trace, traced) {
+            row.delivery = Some(trace::Delivery {
+                mode: packet.mode,
+                key: packet.key,
+                codec_bytes: packet.codec_bytes,
+                message_bytes: expected.len(),
+                arrived: delivered,
+                decode_start: dec_start,
+                decoded: decoded_at,
+                link_counts: before_wire.zip(after_wire),
+            });
+            rows.push(row);
         }
     }
     if let Codec::H264(_, decoder) = &mut codec {
@@ -599,6 +634,9 @@ async fn main() -> Result<()> {
         "requested":policy,"actual":policy,"transport":"quic.persistent.loopback","frame_count":FRAMES,
         "forward_udp_bytes_by_media_second":windows,"mode_changes":modes,"fixture_process_cpu_definition":"both peers, corpus generation and pixel verification; one core = 100%"});
     context["codec_open_ms"] = json!(codec_open.as_secs_f64() * 1000.0);
+    if let Some(rows) = frame_trace {
+        context["frame_trace"] = json!({"version":1, "frames":rows.iter().map(trace::Frame::record).collect::<Vec<_>>()});
+    }
     if held_out {
         context["source"] = json!("desktop-motion-nv12-v1");
     }
