@@ -2190,7 +2190,7 @@ async fn shell_quit_ui_and_stop_service(
         .shutdown_and_wait(mrd_ipc::ShutdownMode::Graceful, 30)
         .await
         .map_err(|error| format!("{error:#}"))?;
-    request_app_exit(&app_handle, "user_quit");
+    request_app_exit(&app_handle, None);
     Ok(())
 }
 
@@ -2950,11 +2950,11 @@ async fn ipc_start_receiver(session_id: String) -> Result<String, String> {
 /// List sessions via IPC (migrated version)
 #[tauri::command]
 async fn ipc_list_sessions() -> Result<Vec<mrd_ipc::SessionInfo>, String> {
-    use mrd_ipc::{IpcRequest, IpcResponse};
+    use mrd_ipc::{status::StatusReadV1, IpcResponse};
 
     let mut client = mrd_ipc::client::IpcClient::new();
     let response = client
-        .send_request(IpcRequest::ListSessions)
+        .send_request(StatusReadV1::Sessions.ipc_request())
         .await
         .map_err(|e| e.to_string())?;
 
@@ -3199,11 +3199,11 @@ async fn ipc_audit_log(query: mrd_ipc::AuditLogQuery) -> Result<Vec<mrd_ipc::Aud
 /// Get structured local capability snapshot via IPC.
 #[tauri::command]
 async fn ipc_capability_snapshot() -> Result<mrd_ipc::CapabilitySnapshot, String> {
-    use mrd_ipc::{IpcRequest, IpcResponse};
+    use mrd_ipc::{status::StatusReadV1, IpcResponse};
 
     let mut client = mrd_ipc::client::IpcClient::new();
     let response = client
-        .send_request(IpcRequest::CapabilitySnapshot)
+        .send_request(StatusReadV1::Capabilities.ipc_request())
         .await
         .map_err(|e| e.to_string())?;
 
@@ -3240,10 +3240,13 @@ async fn ipc_peer_capability_snapshot(
 /// Service health check via IPC (migrated version)
 #[tauri::command]
 async fn ipc_service_health() -> Result<mrd_ipc::ServiceStatus, String> {
-    use mrd_ipc::{IpcRequest, IpcResponse};
+    use mrd_ipc::{status::StatusReadV1, IpcResponse};
 
     let response = mrd_ipc::client::IpcClient::management()
-        .send_request_with_timeout(IpcRequest::ServiceHealth, SERVICE_STATUS_IPC_TIMEOUT)
+        .send_request_with_timeout(
+            StatusReadV1::Service.ipc_request(),
+            SERVICE_STATUS_IPC_TIMEOUT,
+        )
         .await
         .map_err(status_ipc_error)?;
 
@@ -3789,17 +3792,6 @@ fn hide_main_window(app: &AppHandle) -> Result<(), String> {
     main_window(app)?.hide().map_err(|err| err.to_string())
 }
 
-fn detach_ui_async(reason: &'static str) {
-    std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Runtime::new() else {
-            return;
-        };
-        rt.block_on(async move {
-            let _ = shell_ui_detached(reason.to_string()).await;
-        });
-    });
-}
-
 fn claim_single_instance() -> Option<TcpListener> {
     let addr = single_instance_addr();
     match TcpListener::bind(&addr) {
@@ -3845,20 +3837,31 @@ fn spawn_single_instance_listener(listener: TcpListener, app: AppHandle) {
     });
 }
 
-fn request_app_exit(app: &AppHandle, reason: &'static str) {
+fn request_app_exit(app: &AppHandle, detach_reason: Option<&'static str>) {
     if APP_IS_QUITTING.swap(true, Ordering::SeqCst) {
         return;
     }
 
-    detach_ui_async(reason);
-    for window in app.webview_windows().into_values() {
-        let _ = window.close();
-    }
-    app.exit(0);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(reason) = detach_reason {
+            // Keep the signed process available while the service authenticates
+            // its detach request. A missing service must not block UI exit.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(400),
+                shell_ui_detached(reason.to_owned()),
+            )
+            .await;
+        }
+        for window in app.webview_windows().into_values() {
+            let _ = window.close();
+        }
+        app.exit(0);
 
-    std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(750));
-        std::process::exit(0);
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(750));
+            std::process::exit(0);
+        });
     });
 }
 
@@ -3921,7 +3924,7 @@ fn apply_tray_action(app: &AppHandle, action: TrayAction) -> Result<(), String> 
         TrayAction::HideWindow => hide_main_window(app),
         TrayAction::CenterWindow => main_window(app)?.center().map_err(|err| err.to_string()),
         TrayAction::QuitUi => {
-            request_app_exit(app, "user_quit");
+            request_app_exit(app, Some("user_quit"));
             Ok(())
         }
     }

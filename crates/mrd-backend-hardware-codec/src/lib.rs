@@ -31,7 +31,7 @@ fn encoder(
         Encoder::VideoToolboxHevc => Ok(Box::new(VideoToolboxHevcEncoder::new_with_bitrate(
             width, height, fps, bitrate,
         )?)),
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(windows)]
         Encoder::NvencH264AgentCapture => Ok(Box::new(
             NvencH264Encoder::new_max_speed_with_bitrate_and_access_unit_limit(
                 width,

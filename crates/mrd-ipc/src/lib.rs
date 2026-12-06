@@ -10,6 +10,8 @@
 pub mod client;
 /// Binary render-proxy framing used between Rdesk and mrd-service.
 pub mod render_proxy;
+/// Versioned local status contract shared by the desktop and local consumers.
+pub mod status;
 /// Transport abstractions used by IPC client/server implementations.
 pub mod transport;
 pub mod workbench;
