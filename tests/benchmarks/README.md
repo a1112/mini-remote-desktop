@@ -27,6 +27,17 @@ python3 tests/benchmarks/scripts/run_kernel_performance.py \
 
 Windows 和 Linux 可运行签名加载预检和回环传输；原生设备探针目前覆盖 macOS。Windows NVENC/NVDEC、4K 高刷和多机 LAN 使用下文现有矩阵，公网中继使用 `run_multi_region_relay.ps1` 及其现场前置条件。实屏会话阶段终点为接收端解码。物理屏幕呈现和跨机器测量使用相应的现场矩阵。
 
+## 1080p30 桌面内容与带宽
+
+用相同的合成画面比较 OpenH264 的固定刷新与桌面自适应刷新。每种场景输入 8 秒、240 帧，协商目标为 8 Mbps。用例统计包含首帧的 H.264 总字节、IDR 数和实际解码帧数，并在解码画面逐字核对打字样本。输出的 kbps 是按输入时长计算的视频载荷平均值。
+
+```sh
+cargo test --release --locked --offline -j1 -p mrd-encode-openh264 \
+  --test desktop_bandwidth -- --ignored --nocapture
+```
+
+桌面软件编码器在配置帧率不超过 30 时，根据最近预测帧的大小，在 1、2、4 秒之间选择周期关键帧间隔。持续小更新可以减少重复全画面编码。收到显式关键帧请求时立即请求 IDR。公网交互质量还需在实际链路上测量丢包恢复和首屏。
+
 ## 传输矩阵
 
 This directory contains the new mainline benchmark harness for transport comparisons.

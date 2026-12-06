@@ -1,3 +1,6 @@
+mod desktop_refresh;
+
+use desktop_refresh::DesktopRefresh;
 use mrd_pipeline_core::{
     CapturedFrame, EncodedAccessUnit, FramePixelFormat, PipelineError, VideoCodec, VideoEncoder,
 };
@@ -17,6 +20,7 @@ pub struct OpenH264Encoder {
     fps: u32,
     frame_index: u64,
     last_forced_intra_timestamp_us: Option<u64>,
+    desktop_refresh: Option<DesktopRefresh>,
     i420: Vec<u8>,
     max_access_unit_bytes: Option<usize>,
     rejected_access_unit: bool,
@@ -65,7 +69,7 @@ fn check_bounded_access_unit_size(
 
 impl OpenH264Encoder {
     pub fn new(width: usize, height: usize, fps: u32) -> Result<Self, PipelineError> {
-        Self::new_internal(width, height, fps, None, None)
+        Self::new_internal(width, height, fps, None, None, None)
     }
 
     pub fn new_with_bitrate(
@@ -74,7 +78,21 @@ impl OpenH264Encoder {
         fps: u32,
         bitrate: u32,
     ) -> Result<Self, PipelineError> {
-        Self::new_internal(width, height, fps, Some(bitrate.max(1)), None)
+        Self::new_internal(width, height, fps, Some(bitrate.max(1)), None, None)
+    }
+
+    /// Rate-controlled desktop video. At up to 30 fps, inexpensive predictive
+    /// frames can extend the interval between periodic IDRs.
+    pub fn new_for_desktop(
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate: u32,
+    ) -> Result<Self, PipelineError> {
+        let refresh = (1..=30)
+            .contains(&fps)
+            .then(|| DesktopRefresh::new(fps, bitrate));
+        Self::new_internal(width, height, fps, Some(bitrate.max(1)), None, refresh)
     }
 
     /// Applies an IDR-aware bitrate target for a bounded complete access unit.
@@ -99,6 +117,7 @@ impl OpenH264Encoder {
             fps,
             Some(bitrate),
             Some(max_access_unit_bytes),
+            None,
         )
     }
 
@@ -108,6 +127,7 @@ impl OpenH264Encoder {
         fps: u32,
         bitrate: Option<u32>,
         max_access_unit_bytes: Option<usize>,
+        desktop_refresh: Option<DesktopRefresh>,
     ) -> Result<Self, PipelineError> {
         validate_even_dimensions(width, height)?;
 
@@ -117,10 +137,13 @@ impl OpenH264Encoder {
             RateControlMode::Off
         };
 
+        let max_refresh_frames = desktop_refresh
+            .as_ref()
+            .map_or(fps.max(1), DesktopRefresh::max_frames);
         let mut config = EncoderConfig::new()
             .usage_type(openh264_usage_type())
             .max_frame_rate(FrameRate::from_hz(fps.max(1) as f32))
-            .intra_frame_period(IntraFramePeriod::from_num_frames(fps.max(1)))
+            .intra_frame_period(IntraFramePeriod::from_num_frames(max_refresh_frames))
             .rate_control_mode(rate_control_mode)
             .complexity(Complexity::Low)
             .num_threads(openh264_thread_count())
@@ -146,6 +169,7 @@ impl OpenH264Encoder {
             fps: fps.max(1),
             frame_index: 0,
             last_forced_intra_timestamp_us: None,
+            desktop_refresh,
             i420: vec![0; i420_len(width, height)?],
             max_access_unit_bytes,
             rejected_access_unit: false,
@@ -252,7 +276,6 @@ impl VideoEncoder for OpenH264Encoder {
             .encoder
             .encode(&yuv)
             .map_err(|error| PipelineError::message(format!("openh264 encode failed: {error}")))?;
-        self.frame_index += 1;
 
         let bytes = normalize_h264_bitstream(bitstream.to_vec());
         if let Err(error) = check_bounded_access_unit_size(bytes.len(), self.max_access_unit_bytes)
@@ -260,16 +283,20 @@ impl VideoEncoder for OpenH264Encoder {
             self.rejected_access_unit = true;
             return Err(error);
         }
-        Ok(encoded_access_units_from_bytes(
-            VideoCodec::H264,
-            frame.timestamp_us,
-            bytes,
-        ))
+        let units = encoded_access_units_from_bytes(VideoCodec::H264, frame.timestamp_us, bytes);
+        if let Some(refresh) = &mut self.desktop_refresh {
+            refresh.record(self.frame_index, frame.timestamp_us, units.first());
+        }
+        self.frame_index += 1;
+        Ok(units)
     }
 }
 
 impl OpenH264Encoder {
     fn should_force_intra(&mut self, timestamp_us: u64) -> bool {
+        if let Some(refresh) = &self.desktop_refresh {
+            return refresh.keyframe_due(self.frame_index, timestamp_us);
+        }
         let frame_interval_due =
             self.frame_index == 0 || self.frame_index.is_multiple_of(self.fps as u64);
         let recovery_interval_due = self
