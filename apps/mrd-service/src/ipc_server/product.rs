@@ -132,6 +132,8 @@ fn product_request_is_allowed(request: &IpcRequest) -> bool {
             | IpcRequest::RequestRemoteSession { .. }
             | IpcRequest::PresentIncomingConsent(_)
             | IpcRequest::RespondToConsent { .. }
+            | IpcRequest::ApproveApplicationView { .. }
+            | IpcRequest::ListApplicationShareSources
             | IpcRequest::SubscribeSessionEvents { .. }
             | IpcRequest::GetRouteEvidence { .. }
             | IpcRequest::RuntimeSnapshot

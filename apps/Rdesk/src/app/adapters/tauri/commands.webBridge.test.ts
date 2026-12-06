@@ -6,6 +6,8 @@ import {
   ipcCapabilitySnapshot,
   ipcPeerCapabilitySnapshot,
   ipcPresentIncomingConsent,
+  ipcListApplicationShareSources,
+  ipcApproveApplicationView,
   ipcStartLanRemoteSession,
   ipcUpdateMediaProfile,
   ipcListLocalCaptureSources,
@@ -26,6 +28,33 @@ describe('commands service bridge integration', () => {
     delete (window as Window & { __MRD_FORCE_WEB_BRIDGE__?: boolean }).__MRD_FORCE_WEB_BRIDGE__;
     resetServiceBridgeConfigForTest();
     vi.unstubAllGlobals();
+  });
+
+  it('sends exact application consent through the native IPC contract', async () => {
+    const nativeWindow = window as Window & { __TAURI_INTERNALS__?: unknown };
+    nativeWindow.__TAURI_INTERNALS__ = {};
+    try {
+      const invoke = getMockInvoke();
+      const pending = { session_id: 'incoming', policy_revision: '7', created_at_ms: 4, peer_key_id: 'peer' };
+      invoke.mockResolvedValueOnce({ type: 'LocalCaptureSourceList', sources: [] })
+        .mockResolvedValueOnce({ type: 'ConsentRecorded', session: pending });
+      expect(await ipcListApplicationShareSources()).toEqual({ ok: true, value: [] });
+      expect(await ipcApproveApplicationView(pending, 'fixture')).toEqual({ ok: true, value: pending });
+      expect(invoke).toHaveBeenCalledWith('ipc_secure_remote', { request: {
+        type: 'ApproveApplicationView', source_id: 'fixture', session_id: 'incoming',
+        expected_created_at_ms: 4, expected_policy_revision: '7', expected_peer_key_id: 'peer',
+      } });
+    } finally { delete nativeWindow.__TAURI_INTERNALS__; }
+  });
+
+  it('keeps application enumeration and approval on the target desktop', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const pending = { session_id: 'fixture', policy_revision: '1', created_at_ms: 1, peer_key_id: 'peer' };
+    for (const result of [await ipcListApplicationShareSources(), await ipcApproveApplicationView(pending, 'app')]) {
+      expect(result).toMatchObject({ ok: false, error: { code: 'E_NATIVE_ONLY' } });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('keeps native consent presentation off the browser bridge', async () => {

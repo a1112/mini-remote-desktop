@@ -54,6 +54,7 @@ pub struct VerifiedIncomingAuthorizationRequest {
 
 #[derive(Debug, Clone)]
 struct AuthorizationRecord {
+    application_view: Option<mrd_ipc::CaptureSource>,
     #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
     instance_id: u64,
     #[cfg(any(windows, test))]
@@ -107,6 +108,7 @@ fn new_authorization_record(
 ) -> AuthorizationRecord {
     let (cancellation, _) = watch::channel(false);
     AuthorizationRecord {
+        application_view: None,
         instance_id,
         #[cfg(any(windows, test))]
         native_prompt_claimed: false,
@@ -626,7 +628,7 @@ impl SessionAuthorizationRegistry {
 
     /// Private aggregate identity. A reused public session ID is never the same
     /// authorization instance, even with a frozen clock or matching peer fields.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) async fn product_audit_binding(
         &self,
         session_id: &SessionId,
@@ -679,6 +681,19 @@ impl SessionAuthorizationRegistry {
             .records
             .get(session_id)
             .map(|record| record.request.transport_kind.clone())
+    }
+
+    pub(crate) async fn application_view(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<mrd_ipc::CaptureSource> {
+        self.inner
+            .lock()
+            .await
+            .records
+            .get(session_id)?
+            .application_view
+            .clone()
     }
 
     pub async fn snapshot_at(
@@ -1536,8 +1551,23 @@ impl SessionAuthorizationRegistry {
 
     pub(crate) async fn respond_to_consent_for_instance_with_audit<F>(
         &self,
+        response: ConsentResponse,
+        expected_instance: Option<u64>,
+        decided_at_ms: u64,
+        audit: F,
+    ) -> Result<RemoteSessionSnapshot, ConsentResolutionError>
+    where
+        F: FnOnce(&RemoteSessionSnapshot, &ConsentResponse) -> bool,
+    {
+        self.resolve_local_consent(response, expected_instance, None, decided_at_ms, audit)
+            .await
+    }
+
+    pub(crate) async fn resolve_local_consent<F>(
+        &self,
         mut response: ConsentResponse,
         expected_instance: Option<u64>,
+        application_view: Option<mrd_ipc::CaptureSource>,
         decided_at_ms: u64,
         audit: F,
     ) -> Result<RemoteSessionSnapshot, ConsentResolutionError>
@@ -1636,6 +1666,26 @@ impl SessionAuthorizationRegistry {
             }
         };
 
+        if let Some(source) = application_view.as_ref() {
+            if expected_instance.is_none()
+                || source.platform != "macos"
+                || source.source_kind != "application"
+                || response.decision != ConsentDecision::Approve
+                || response.approved_scopes != [RemotePermissionScope::ScreenView]
+                || record.snapshot.role != mrd_ipc::RemoteSessionRole::Agent
+                || record.snapshot.access_mode != mrd_ipc::RemoteAccessMode::Attended
+                || record.snapshot.peer_device_id.0.starts_with("browser_")
+                || !matches!(
+                    record.request.transport_kind.as_str(),
+                    "quic" | "lan_quic" | "webrtc_relay"
+                )
+            {
+                return Err(ConsentResolutionError::Rejected(failure(
+                    RemoteReasonCode::ScopeDenied,
+                    "application sharing requires an attended native screen-view session",
+                )));
+            }
+        }
         if !audit(&record.snapshot, &response) {
             return Err(ConsentResolutionError::AuditUnavailable);
         }
@@ -1652,6 +1702,7 @@ impl SessionAuthorizationRegistry {
                 record.snapshot.updated_at_ms = decided_at_ms;
             }
             ConsentDecision::Approve => {
+                record.application_view = application_view;
                 record.snapshot.authorization_state = RemoteAuthorizationState::Authorizing;
                 record.snapshot.presentation_state = RemotePresentationState::Authenticating;
                 record.snapshot.granted_scopes = effective.expect("approved consent has scopes");
@@ -2933,6 +2984,84 @@ mod tests {
         request.machine_permission_ceiling = scopes.clone();
         request.runtime_capabilities = scopes;
         request
+    }
+
+    #[tokio::test]
+    async fn application_view_is_pinned_only_by_audited_view_only_consent_to_this_instance() {
+        let source = mrd_ipc::CaptureSource {
+            id: "macos:application:0x1:42:123".into(),
+            platform: "macos".into(),
+            source_kind: "application".into(),
+            title: "Fixture".into(),
+            class_name: "ScreenCaptureKitApplication".into(),
+            width: 640,
+            height: 360,
+            process_id: 42,
+            app_name: Some("Fixture".into()),
+            bundle_identifier: None,
+            preview_data_url: None,
+            preview_width: None,
+            preview_height: None,
+        };
+        for transport in ["quic", "webrtc_relay"] {
+            let registry = SessionAuthorizationRegistry::default();
+            let mut request = screen_and_pointer_request("app-instance");
+            request.transport_kind = transport.into();
+            let pending = registry.begin_verified_incoming(request).await.unwrap();
+            let (instance, _) = registry
+                .product_audit_binding(&pending.session_id)
+                .await
+                .unwrap();
+            let response = ConsentResponse {
+                session_id: pending.session_id.clone(),
+                decision: ConsentDecision::Approve,
+                approved_scopes: vec![RemotePermissionScope::ScreenView],
+                expected_policy_revision: pending.policy_revision,
+            };
+            let mut too_broad = response.clone();
+            too_broad
+                .approved_scopes
+                .push(RemotePermissionScope::InputPointer);
+            for (attempt, binding, audit_ok) in [
+                (response.clone(), None, true),
+                (response.clone(), Some(instance + 1), true),
+                (too_broad, Some(instance), true),
+                (response.clone(), Some(instance), false),
+            ] {
+                assert!(registry
+                    .resolve_local_consent(
+                        attempt,
+                        binding,
+                        Some(source.clone()),
+                        CREATED_AT_MS + 1,
+                        |_, _| audit_ok
+                    )
+                    .await
+                    .is_err());
+                assert!(registry
+                    .application_view(&pending.session_id)
+                    .await
+                    .is_none());
+            }
+            let consent = registry
+                .resolve_local_consent(
+                    response,
+                    Some(instance),
+                    Some(source.clone()),
+                    CREATED_AT_MS + 1,
+                    |_, _| true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(consent.granted_scopes, [RemotePermissionScope::ScreenView]);
+            assert_eq!(
+                registry
+                    .application_view(&pending.session_id)
+                    .await
+                    .as_ref(),
+                Some(&source)
+            );
+        }
     }
 
     async fn assert_controller_grant_exceeding_ceiling_is_rejected(

@@ -2153,6 +2153,16 @@ mod wire {
         PresentIncomingConsent(IncomingConsentPresentation),
         /// Record local attended consent for exact scopes and policy revision.
         RespondToConsent { response: ConsentResponse },
+        /// Application targets are visible only to the local macOS consent surface.
+        ListApplicationShareSources,
+        /// An older service must reject this operation rather than interpret it as full-screen consent.
+        ApproveApplicationView {
+            session_id: SessionId,
+            expected_policy_revision: DecimalU64,
+            expected_created_at_ms: u64,
+            expected_peer_key_id: String,
+            source_id: String,
+        },
         /// Enable unattended access under a non-secret local policy.
         EnableUnattendedAccess { policy: UnattendedAccessPolicy },
         /// Disable unattended access with optimistic policy concurrency.
@@ -2413,6 +2423,8 @@ mod wire {
                     | Self::SetSessionAudioMuted { .. }
                     | Self::RequestRemoteSession { .. }
                     | Self::RespondToConsent { .. }
+                    | Self::ApproveApplicationView { .. }
+                    | Self::ListApplicationShareSources
                     | Self::PresentIncomingConsent(_)
                     | Self::EnableUnattendedAccess { .. }
                     | Self::DisableUnattendedAccess { .. }

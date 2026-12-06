@@ -13,6 +13,8 @@ const adapter = vi.hoisted(() => ({
   getRemoteSession: vi.fn(),
   presentIncomingConsent: vi.fn(),
   respondToConsent: vi.fn(),
+  listApplications: vi.fn(),
+  approveApplication: vi.fn(),
   showWindow: vi.fn(),
   subscribeSessionEvents: vi.fn(),
 }));
@@ -25,6 +27,8 @@ vi.mock("../adapters/tauri", () => ({
   ipcGetRemoteSession: adapter.getRemoteSession,
   ipcPresentIncomingConsent: adapter.presentIncomingConsent,
   ipcRespondToConsent: adapter.respondToConsent,
+  ipcListApplicationShareSources: adapter.listApplications,
+  ipcApproveApplicationView: adapter.approveApplication,
   ipcSubscribeSessionEvents: adapter.subscribeSessionEvents,
   showWindow: adapter.showWindow,
 }));
@@ -123,6 +127,8 @@ describe("IncomingSessionConsentHost", () => {
     adapter.getRemoteSession.mockReset();
     adapter.presentIncomingConsent.mockReset();
     adapter.respondToConsent.mockReset();
+    adapter.listApplications.mockReset();
+    adapter.approveApplication.mockReset();
     adapter.showWindow.mockReset();
     adapter.subscribeSessionEvents.mockReset();
     windowApi.getLabel.mockReset();
@@ -792,6 +798,41 @@ describe("IncomingSessionConsentHost", () => {
       wait_timeout_ms: 15_000,
     });
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  });
+
+  it("requires a local selection and sends only the exact application consent", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const session = makeSession();
+      adapter.subscribeSessionEvents.mockResolvedValueOnce({ ok: true, value: subscription() })
+        .mockImplementation(() => new Promise(() => undefined));
+      adapter.getRemoteSession.mockResolvedValue({ ok: true, value: session });
+      const id = "macos:application:0x1:321:45678";
+      adapter.listApplications.mockResolvedValueOnce({ ok: true, value: [{ id, title: "Fixture · Display" }] })
+        .mockResolvedValueOnce({ ok: true, value: [] });
+      adapter.approveApplication.mockResolvedValueOnce({ ok: false, error: { message: "所选应用已退出" } });
+      render(<IncomingSessionConsentHost />);
+      const choose = await screen.findByRole("checkbox", { name: "仅查看一个应用" });
+      expect(adapter.listApplications).not.toHaveBeenCalled();
+      await userEvent.click(choose);
+      const approve = screen.getByRole("button", { name: "同意本次连接" });
+      expect(approve).toBeDisabled();
+      expect(screen.queryByRole("checkbox", { name: "控制本机鼠标" })).toBeNull();
+      await userEvent.selectOptions(screen.getByRole("combobox"), await screen.findByRole("option", { name: "Fixture · Display" }));
+      await userEvent.click(approve);
+      expect(adapter.approveApplication).toHaveBeenCalledExactlyOnceWith(session, id);
+      expect(await screen.findByText("所选应用已退出")).toBeInTheDocument();
+      expect(adapter.respondToConsent).not.toHaveBeenCalled();
+      await userEvent.click(screen.getByRole("button", { name: "刷新应用列表" }));
+      await screen.findByText("此显示器上没有可共享的应用窗口。");
+      expect(approve).toBeDisabled();
+      adapter.respondToConsent.mockResolvedValueOnce({ ok: true, value: session });
+      await userEvent.click(screen.getByRole("button", { name: "拒绝" }));
+      expect(adapter.respondToConsent).toHaveBeenCalledExactlyOnceWith({
+        session_id: session.session_id, expected_policy_revision: session.policy_revision,
+        decision: "deny", approved_scopes: [],
+      });
+    } finally { platform.mockRestore(); }
   });
 
   it("keeps the current request visible when consent IPC fails", async () => {

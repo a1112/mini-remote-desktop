@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
   ipcGetRemoteSession,
+  ipcApproveApplicationView,
   ipcPresentIncomingConsent,
   ipcRespondToConsent,
   ipcSubscribeSessionEvents,
@@ -227,8 +228,10 @@ function IncomingConsentPrompt({ session, onDismiss }: {
   });
   const [error, setError] = useState("");
   const [denying, setDenying] = useState(false);
-  const respond = async (response: ConsentResponse) => {
-    const result = await ipcRespondToConsent(response);
+  const respond = async (response: ConsentResponse, applicationSourceId?: string) => {
+    const result = applicationSourceId !== undefined && response.decision === "approve"
+      ? await ipcApproveApplicationView(session, applicationSourceId)
+      : await ipcRespondToConsent(response);
     if (!result.ok) {
       throw new Error(result.error.message);
     }

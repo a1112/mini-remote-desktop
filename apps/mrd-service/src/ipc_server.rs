@@ -165,6 +165,8 @@ impl IpcServer {
             | IpcRequest::ApproveLanPairing { .. }
             | IpcRequest::RequestRemoteSession { .. }
             | IpcRequest::RespondToConsent { .. }
+            | IpcRequest::ApproveApplicationView { .. }
+            | IpcRequest::ListApplicationShareSources
             | IpcRequest::SubscribeSessionEvents { .. }
             | IpcRequest::GetRemoteSession { .. }
             | IpcRequest::GetRouteEvidence { .. }

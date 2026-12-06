@@ -1,5 +1,25 @@
 # Benchmark Harness
 
+## macOS 单应用共享回环
+
+被控 Mac 收到有人值守的原生连接请求后，勾选“仅查看一个应用”，选择应用及显示器，再同意连接。本次授权只包含查看权限。该应用在所选显示器上新开的窗口也会共享，退出应用后需要重新选择并同意。
+
+回环测试需要已具备屏幕录制权限的 macOS 图形登录会话和 Xcode 命令行工具。在仓库根目录用独立的测试构建目录准备同版本的签名后端和服务测试程序。
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target/application-share-build"
+export CARGO_BUILD_JOBS=1 CARGO_NET_OFFLINE=true MACOSX_DEPLOYMENT_TARGET=13.0
+export MRD_MACOS_SIGNING_IDENTITY=- CARGO_PROFILE_RELEASE_STRIP=none
+node scripts/packaging/prepare-kernel.mjs --release --remote-control
+CARGO_TARGET_DIR="$CARGO_TARGET_DIR/mrd-remote-control" cargo test --release --offline --locked -p mrd-service --lib --no-run
+```
+
+将 `RDESK_SERVICE_TEST` 设为 Cargo 输出的测试可执行文件路径。测试会创建两个临时应用，在实际 H.264 解码帧上检查被遮挡的原窗口、新开的窗口和外部应用的颜色，随后退出并重开同一应用，检查旧会话已停止。日志记录颜色计数、解码尺寸和停播耗时。
+
+```sh
+python3 tests/benchmarks/scripts/run_application_share_loopback.py --service-test "$RDESK_SERVICE_TEST" --output application-share.log
+```
+
 ## 签名内核性能
 
 诊断单个能力或远控流水线时，可从[内核优化调试器](kernel-debugger.md)启动最小签名包的探针，并查看阶段延迟、帧预算和可比的旧结果。按下文命令运行全量性能矩阵。

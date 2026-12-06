@@ -42,6 +42,7 @@ fn now_ms() -> u64 {
 pub(super) async fn mark_session_failed(
     app_state: &Arc<AppState>,
     session_id: &SessionId,
+    code: RemoteReasonCode,
     reason: String,
 ) {
     let _authorization_guard = app_state.authorization_security_gate.lock().await;
@@ -58,9 +59,13 @@ pub(super) async fn mark_session_failed(
                 session_id,
                 RemoteAuthorizationState::Revoked,
                 RemoteFailure {
-                    code: RemoteReasonCode::RouteLost,
+                    code,
                     message: reason.clone(),
-                    suggested_action: Some("retry the LAN connection".to_string()),
+                    suggested_action: Some(if code == RemoteReasonCode::CaptureSourceLost {
+                        "重新打开所需应用并发起新的共享请求。".to_string()
+                    } else {
+                        "retry the LAN connection".to_string()
+                    }),
                 },
                 failed_at_ms,
             )
