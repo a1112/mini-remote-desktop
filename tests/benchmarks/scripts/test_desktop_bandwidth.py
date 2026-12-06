@@ -32,6 +32,24 @@ def report():
 
 
 class DesktopReports(unittest.TestCase):
+    def test_recorded_bottleneck_requires_actual_datagram_time_and_same_capacity(self):
+        sample = trial()
+        ctx = sample["context"]
+        ctx["transport"] = bench.transport_name(500)
+        ctx["forward_link"] = dict(capacity_kbps=500, forwarded_udp_bytes=10000, forwarded_datagrams=10,
+                                   key_budget_bytes=2083, smaller_keys=1,
+                                   serialization_ns=160_000_000, actual_service_ns=161_000_000, reverse="unshaped")
+        bench.validate_sample(sample, "static", "adaptive", link_kbps=500)
+        for capacity in (None, 499):
+            with self.assertRaises(ValueError):
+                bench.validate_sample(sample, "static", "adaptive", link_kbps=capacity)
+        for key,bad in (("forwarded_udp_bytes",1), ("forwarded_datagrams",0), ("serialization_ns",1), ("key_budget_bytes",None),
+                        ("actual_service_ns",150_000_000)):
+            changed=copy.deepcopy(sample)
+            changed["context"]["forward_link"][key]=bad
+            with self.assertRaises(ValueError):
+                bench.validate_sample(changed,"static","adaptive",link_kbps=500)
+
     def test_native_geometry_callbacks_hold_quality_and_limits(self):
         policy = "adaptive-vt-500k-half"
         r = report()

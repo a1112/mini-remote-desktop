@@ -150,6 +150,14 @@ impl HybridEncoder {
         self.hardware_evidence
     }
 
+    pub fn set_link_capacity(&mut self, kbps: u32, fps: u32) -> Result<(), CodecError> {
+        self.desktop.set_link_capacity(kbps, fps)
+    }
+
+    pub fn key_compression_stats(&self) -> Option<(u64, u64)> {
+        self.desktop.key_compression_stats()
+    }
+
     fn with_encoder(
         size: Nv12Size,
         video: Box<dyn VideoEncoder + Send>,

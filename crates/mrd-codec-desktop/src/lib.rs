@@ -74,6 +74,13 @@ pub struct DesktopEncoder {
     last_pts: Option<u64>,
     last_key_pts: u64,
     predict_scroll: bool,
+    compact_keys: Option<CompactKeys>,
+}
+
+struct CompactKeys {
+    frame_bytes: u64,
+    compressor: Compressor<'static>,
+    smaller_keys: u64,
 }
 
 impl DesktopEncoder {
@@ -87,12 +94,38 @@ impl DesktopEncoder {
             last_pts: None,
             last_key_pts: 0,
             predict_scroll: true,
+            compact_keys: None,
         })
     }
 
     /// Disabling the motion predictor emits wire-compatible literal row spans for A/B testing.
     pub fn set_scroll_prediction(&mut self, enabled: bool) {
         self.predict_scroll = enabled;
+    }
+
+    /// Spend extra work on a compressible independent picture only when its first
+    /// representation exceeds one frame's share of the available transport rate.
+    pub fn set_link_capacity(&mut self, kbps: u32, fps: u32) -> Result<(), CodecError> {
+        if kbps == 0 || fps == 0 {
+            return Err(CodecError::Invalid("link capacity or frame rate"));
+        }
+        let frame_bytes = u64::from(kbps) * 1000 / (8 * u64::from(fps));
+        if let Some(keys) = self.compact_keys.as_mut() {
+            keys.frame_bytes = frame_bytes;
+        } else {
+            self.compact_keys = Some(CompactKeys {
+                frame_bytes,
+                compressor: Compressor::new(12)?,
+                smaller_keys: 0,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn key_compression_stats(&self) -> Option<(u64, u64)> {
+        self.compact_keys
+            .as_ref()
+            .map(|k| (k.frame_bytes, k.smaller_keys))
     }
 
     pub fn encode(
@@ -140,7 +173,21 @@ impl DesktopEncoder {
             } else {
                 nv12
             };
-            packet.extend_from_slice(&self.compressor.compress(source)?);
+            let mut payload = self.compressor.compress(source)?;
+            if let Some(keys) = self.compact_keys.as_mut() {
+                // Skip dense video probes. The fast representation remains a valid fallback.
+                if kind == KEY
+                    && (HEADER + payload.len()) as u64 > keys.frame_bytes
+                    && payload.len() <= source.len() / 16
+                {
+                    let smaller = keys.compressor.compress(source)?;
+                    if smaller.len() < payload.len() {
+                        payload = smaller;
+                        keys.smaller_keys += 1;
+                    }
+                }
+            }
+            packet.extend_from_slice(&payload);
             self.previous.clear();
             self.previous.extend_from_slice(nv12);
         }

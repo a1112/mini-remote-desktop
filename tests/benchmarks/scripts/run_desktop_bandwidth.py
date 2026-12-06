@@ -37,7 +37,7 @@ BASE_METRICS = {
 }
 
 
-def validate_sample(sample, scene, policy, resources=None):
+def validate_sample(sample, scene, policy, resources=None, link_kbps=None, reference_keys=False):
     contracts = {name: signature for signature, names in BASE_METRICS.items() for name in names}
     if resources is None:
         resources = os.name == "posix"
@@ -55,7 +55,7 @@ def validate_sample(sample, scene, policy, resources=None):
     ctx = sample["context"]
     if (ctx.get("width"), ctx.get("height"), ctx.get("target_pace_hz"), ctx.get("frame_count"),
         ctx.get("source"), ctx.get("actual"), ctx.get("transport")) != (
-            1920, 1080, 30, FRAMES, "desktop-nv12-v1", policy, "quic.persistent.loopback"):
+            1920, 1080, 30, FRAMES, "desktop-nv12-v1", policy, transport_name(link_kbps)):
         raise ValueError("unexpected actual workload")
     if (any(isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) or n < 0 for n in v.values())
             or v["source_frames"] != FRAMES or v["received_frames"] != v["encoded_frames"]
@@ -67,6 +67,25 @@ def validate_sample(sample, scene, policy, resources=None):
             or not math.isclose(v["observed_decode_fps"] * v["wall_seconds"], v["decoded_frames"])
             or v["on_time_frames"] > v["decoded_frames"]):
         raise ValueError("invalid frame, quality or transport accounting")
+    if link_kbps is not None:
+        link = ctx.get("forward_link", {})
+        if type(link_kbps) is not int or link_kbps <= 0 or link.get("capacity_kbps") != link_kbps:
+            raise ValueError("invalid recorded UDP bottleneck capacity")
+        keys = ("forwarded_datagrams", "forwarded_udp_bytes", "serialization_ns", "actual_service_ns")
+        if any(type(link.get(k)) is not int or link[k] <= 0 for k in keys) or link.get("reverse") != "unshaped":
+            raise ValueError("missing UDP forwarding evidence")
+        packets, forwarded, reservation, elapsed = (link[k] for k in keys)
+        minimum = (forwarded * 8_000_000 + link_kbps - 1) // link_kbps
+        if (forwarded < v["codec_bytes"] or not minimum <= reservation < minimum + packets
+                or elapsed < reservation):
+            raise ValueError("forwarded bytes and measured UDP serialization disagree")
+        budgeted = not reference_keys and (policy in ADAPTIVE or policy.startswith("desktop"))
+        if (link.get("key_budget_bytes") != (link_kbps * 1000 // (8 * 30) if budgeted else None)
+                or type(link.get("smaller_keys")) is not int
+                or not 0 <= link["smaller_keys"] <= (FRAMES if budgeted else 0)):
+            raise ValueError("measured keyframe budget disagrees with the requested link policy")
+    elif "forward_link" in ctx:
+        raise ValueError("unexpected UDP bottleneck in unconstrained trial")
     windows = ctx.get("forward_udp_bytes_by_media_second", [])
     if (v["desktop_frames"] + v["h264_frames"] != v["encoded_frames"] or len(windows) != FRAMES // 30
             or any(not isinstance(n, int) or n < 0 for n in windows) or sum(windows) != v["forward_udp_bytes"]):
@@ -107,6 +126,10 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def transport_name(link_kbps):
+    return "quic.persistent.loopback" if link_kbps is None else "quic.persistent.loopback.serialized_udp"
+
+
 def metadata(args):
     probe = ROOT / "crates/mrd-codec-desktop"
     files = [ROOT / CORPUS, Path(__file__).resolve(), ROOT / "Cargo.lock",
@@ -135,7 +158,8 @@ def metadata(args):
         "options": {"suite": SUITE, "profile": "release", "repeat": args.repeat,
                     "scenes": sorted(args.scenes), "policies": sorted(args.policies),
                     "width": 1920, "height": 1080, "fps": 30, "frames": FRAMES,
-                    "pace": "scheduled", "transport": "quic.persistent.loopback",
+                    "pace": "scheduled", "transport": transport_name(args.link_kbps),
+                    **({"link_kbps": args.link_kbps, "reference_keys": args.reference_keys} if args.link_kbps is not None else {}),
                     "corpus_sha256": digest(ROOT / CORPUS), "rustc": rustc, "build_flags": build_flags},
     }
 
@@ -146,6 +170,9 @@ def validate_report(r):
             or not set(opts["scenes"]) <= set(SCENES) or not set(opts["policies"]) <= set(POLICIES)):
         raise ValueError("unsupported desktop measurement contract")
     resources = r["metadata"]["host"]["platform"] != "win32"
+    if opts.get("link_kbps") is not None and (opts.get("transport") != transport_name(opts["link_kbps"])
+                                              or type(opts.get("reference_keys")) is not bool):
+        raise ValueError("incomplete UDP link settings")
     expected = {(f"desktop.{s}.{p}", n) for s in opts["scenes"] for p in opts["policies"]
                 for n in range(1, opts["repeat"] + 1)}
     measured = [(s.get("scenario"), s.get("run")) for s in r["samples"] if s["status"] == "measured"]
@@ -154,7 +181,8 @@ def validate_report(r):
         raise ValueError("baseline comparison needs complete, unique trials for each scene and policy")
     for s in r["samples"]:
         _, scene, policy = s["scenario"].split(".")
-        validate_sample(s, scene, policy, resources=resources)
+        validate_sample(s, scene, policy, resources=resources, link_kbps=opts.get("link_kbps"),
+                        reference_keys=opts.get("reference_keys", False))
     recomputed = perf.aggregate(r["samples"])
     if r["summary"] != recomputed:
         raise ValueError("stored summary disagrees with measured trials")
@@ -258,11 +286,16 @@ def collect(args, output, report):
             print(f"[{run}/{args.repeat}] {scene} {policy}", flush=True)
             sample = {"case": "desktop", "scenario": case, "run": run, "log": log.name}
             try:
-                if perf.capture_command([str(binary), scene, policy], log, env, 90):
+                command = [str(binary), scene, policy]
+                if args.link_kbps is not None:
+                    command.append(str(args.link_kbps))
+                    if args.reference_keys:
+                        command.append("reference-keys")
+                if perf.capture_command(command, log, env, 90):
                     raise RuntimeError("probe exited with an error")
                 measured, _ = perf.parse_output(log.read_text(encoding="utf-8"), [case])
                 sample.update(measured[case])
-                validate_sample(sample, scene, policy)
+                validate_sample(sample, scene, policy, link_kbps=args.link_kbps, reference_keys=args.reference_keys)
                 sample["status"] = "measured"
             except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
                 sample.update(status="failed", reason=str(error))
@@ -326,6 +359,9 @@ def render(report):
               "CSV 提供每项的中位数、范围和样本数。"]
     if "office_udp_budget_kbps" in report:
         lines.extend(["", f"自动策略的静止、打字、滚动三项前向 UDP 中位数上限为 {report['office_udp_budget_kbps']:g} Kbps。"])
+    if opts.get("link_kbps"):
+        lines.extend(["",f"测试连接前向容量实际限制为 {opts['link_kbps']} Kbps。每个 UDP 包逐个等待自身发送时长后才转交接收端，"
+                      "反向 ACK 直接转发。原始数据保存转发包数、字节数、最低串行发送耗时和实际耗时。"])
     failures = [f"{s.get('scenario',s['case'])} {s['reason']}" for s in report["samples"] if s["status"] != "measured"]
     failures += report.get("gate_failures", [])
     if "comparison" in report:
@@ -345,6 +381,8 @@ def main(argv=None):
     parser.add_argument("--policies", nargs="+", choices=POLICIES, default=POLICIES[:3])
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--link-kbps", type=int, help="serialize this ephemeral connection's forward UDP datagrams at this capacity")
+    parser.add_argument("--reference-keys", action="store_true", help="retain the level-1 desktop keyframe on the shaped link for comparison")
     parser.add_argument("--target-dir", type=Path, default=ROOT / "target")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--baseline", type=Path)
@@ -355,6 +393,10 @@ def main(argv=None):
     parser.add_argument("--render", type=Path)
     parser.add_argument("--check-report", type=Path, help="validate saved trials and apply gates without rebuilding")
     args = parser.parse_args(argv)
+    if args.link_kbps is not None and (not 0 < args.link_kbps <= 2**32 - 1 or args.check_report or args.render):
+        parser.error("--link-kbps takes a positive 32-bit collection rate; offline reports retain their measured link")
+    if args.reference_keys and args.link_kbps is None:
+        parser.error("--reference-keys requires a measured link capacity")
     if args.render:
         print(render(json.loads(args.render.read_text(encoding="utf-8"))), end="")
         return 0

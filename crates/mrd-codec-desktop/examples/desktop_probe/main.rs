@@ -1,6 +1,7 @@
 //! One process per synthetic scene/policy trial. All sockets are literal loopback.
 #[path = "../../../../tests/benchmarks/fixtures/desktop_scenes.rs"]
 mod desktop_scenes;
+mod link;
 mod quality;
 
 use bytes::Bytes;
@@ -21,7 +22,7 @@ use std::{
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 enum Codec {
-    Desktop(DesktopEncoder, DesktopDecoder),
+    Desktop(Box<DesktopEncoder>, DesktopDecoder),
     H264(Box<OpenH264Encoder>, Box<Decoder>),
     Hybrid(Box<HybridEncoder>, Box<HybridDecoder>),
 }
@@ -63,7 +64,7 @@ impl Codec {
             "desktop" | "desktop-spans" => {
                 let mut encoder = DesktopEncoder::new(size)?;
                 encoder.set_scroll_prediction(policy == "desktop");
-                Ok(Self::Desktop(encoder, DesktopDecoder::new(size)?))
+                Ok(Self::Desktop(Box::new(encoder), DesktopDecoder::new(size)?))
             }
             "h264-8m" | "h264-500k" => {
                 let bitrate = if policy == "h264-500k" {
@@ -222,8 +223,8 @@ fn usage() -> Result<(f64, f64)> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.len() != 2 {
-        return Err("usage: desktop_probe SCENE POLICY".into());
+    if !(2..=4).contains(&args.len()) || args.get(3).is_some_and(|s| s != "reference-keys") {
+        return Err("usage: desktop_probe SCENE POLICY [FORWARD_UDP_KBPS [reference-keys]]".into());
     }
     let (scene, policy) = (&args[0], &args[1]);
     if !["static", "typing", "scroll", "motion", "mixed"].contains(&scene.as_str()) {
@@ -232,12 +233,26 @@ async fn main() -> Result<()> {
     let size = Nv12Size::new(W, H)?;
     let open_start = Instant::now();
     let mut codec = Codec::new(policy, size)?;
+    let capacity = args.get(2).map(|s| s.parse::<u32>()).transpose()?;
+    if let Some(kbps) = capacity.filter(|_| args.len() == 3) {
+        match &mut codec {
+            Codec::Hybrid(enc, _) => enc.set_link_capacity(kbps, FPS as u32)?,
+            Codec::Desktop(enc, _) => enc.set_link_capacity(kbps, FPS as u32)?,
+            Codec::H264(_, _) => {}
+        }
+    }
     let codec_open = open_start.elapsed();
-    let pair = QuinnDatagramPair::loopback().await?;
+    let (pair, link) = if let Some(kbps) = capacity {
+        let (pair, link) = link::ForwardLink::connect(kbps).await?;
+        (pair, Some(link))
+    } else {
+        (QuinnDatagramPair::loopback().await?, None)
+    };
     transfer(&pair, Bytes::from_static(b"warmup"), 32).await?;
     tokio::time::sleep(Duration::from_millis(60)).await;
     let start_tx = pair.client.udp_bytes_sent();
     let start_rx = pair.server.udp_bytes_sent();
+    let link_start = link.as_ref().map(|l| l.counters()).transpose()?;
     let corpus = DesktopCorpus::new();
     let mut frame =
         CapturedFrame::from_cpu(W, H, FramePixelFormat::Nv12, 0, vec![0; size.frame_len()]);
@@ -443,6 +458,19 @@ async fn main() -> Result<()> {
         "requested":policy,"actual":policy,"transport":"quic.persistent.loopback","frame_count":FRAMES,
         "forward_udp_bytes_by_media_second":windows,"mode_changes":modes,"fixture_process_cpu_definition":"both peers, corpus generation and pixel verification; one core = 100%"});
     context["codec_open_ms"] = json!(codec_open.as_secs_f64() * 1000.0);
+    if let (Some(link), Some(before), Some(kbps)) = (&link, link_start, capacity) {
+        let after = link.counters()?;
+        context["transport"] = json!("quic.persistent.loopback.serialized_udp");
+        let key_stats = match &codec {
+            Codec::Hybrid(enc, _) => enc.key_compression_stats(),
+            Codec::Desktop(enc, _) => enc.key_compression_stats(),
+            Codec::H264(_, _) => None,
+        };
+        context["forward_link"] = json!({"capacity_kbps":kbps,"forwarded_udp_bytes":after.bytes-before.bytes,
+            "key_budget_bytes":key_stats.map(|(budget,_)|budget),"smaller_keys":key_stats.map_or(0,|(_,count)|count),
+            "forwarded_datagrams":after.packets-before.packets,"serialization_ns":after.serialization_ns-before.serialization_ns,
+            "actual_service_ns":after.service_ns-before.service_ns,"reverse":"unshaped"});
+    }
     #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
     if let Codec::Hybrid(encoder, decoder) = &codec {
         if let Some(proof) = encoder.hardware_evidence() {

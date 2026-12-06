@@ -1,5 +1,48 @@
 use mrd_codec_desktop::{CodecError, DesktopDecoder, DesktopEncoder, Nv12Size};
 
+#[allow(dead_code)]
+#[path = "../../../tests/benchmarks/fixtures/desktop_scenes.rs"]
+mod scenes;
+
+#[test]
+fn limited_capacity_compacts_independent_keys_without_changing_the_decoder_or_refresh() {
+    let size = Nv12Size::new(scenes::W, scenes::H).unwrap();
+    let mut reference = DesktopEncoder::new(size).unwrap();
+    let mut limited = DesktopEncoder::new(size).unwrap();
+    let mut fast_link = DesktopEncoder::new(size).unwrap();
+    assert!(limited.set_link_capacity(0, 30).is_err());
+    limited.set_link_capacity(500, 30).unwrap();
+    fast_link.set_link_capacity(100_000, 30).unwrap();
+    let mut pixels = vec![0; size.frame_len()];
+    let corpus = scenes::DesktopCorpus::new();
+    for (index, pts, force) in [
+        (0, 0, false),
+        (5, 33_333, false),
+        (10, 66_666, true),
+        (15, 4_066_666, false),
+    ] {
+        corpus.draw("typing", index, &mut pixels);
+        let old = reference.encode(&pixels, pts, force).unwrap();
+        let packet = limited.encode(&pixels, pts, force).unwrap();
+        assert_eq!(
+            fast_link.encode(&pixels, pts, force).unwrap().bytes,
+            old.bytes
+        );
+        assert_eq!(packet.is_keyframe, old.is_keyframe);
+        if old.is_keyframe {
+            assert!(packet.bytes.len() < old.bytes.len());
+            let mut fresh = DesktopDecoder::new(size).unwrap();
+            let picture = fresh.decode(&packet.bytes).unwrap();
+            assert_eq!(picture.timestamp_us, pts);
+            assert!(picture.nv12 == pixels);
+        } else {
+            assert_eq!(packet.bytes, old.bytes);
+        }
+    }
+    assert_eq!(limited.key_compression_stats(), Some((2083, 3)));
+    assert_eq!(fast_link.key_compression_stats(), Some((416666, 0)));
+}
+
 const W: usize = 96;
 const H: usize = 64;
 
