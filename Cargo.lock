@@ -3502,6 +3502,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mrd-codec-desktop"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "libc",
+ "mrd-encode-openh264",
+ "mrd-pipeline-core",
+ "mrd-transport-quic-quinn",
+ "openh264",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
 name = "mrd-codec-videotoolbox"
 version = "0.1.0"
 dependencies = [

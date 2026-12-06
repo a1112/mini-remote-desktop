@@ -1,0 +1,390 @@
+//! One process per synthetic scene/policy trial. All sockets are literal loopback.
+#[path = "../../../../tests/benchmarks/fixtures/desktop_scenes.rs"]
+mod desktop_scenes;
+mod quality;
+
+use bytes::Bytes;
+use desktop_scenes::{DesktopCorpus, FPS, FRAMES, H, W};
+use mrd_codec_desktop::hybrid::{HybridDecoder, HybridEncoder, Mode, Picture};
+use mrd_codec_desktop::{DesktopDecoder, DesktopEncoder, Nv12Size};
+use mrd_encode_openh264::OpenH264Encoder;
+use mrd_pipeline_core::{CapturedFrame, FramePixelFormat, VideoEncoder};
+use mrd_transport_quic_quinn::QuinnDatagramPair;
+use openh264::decoder::Decoder;
+use quality::Quality;
+use serde_json::{json, Value};
+use std::{
+    error::Error,
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+enum Codec {
+    Desktop(DesktopEncoder, DesktopDecoder),
+    H264(Box<OpenH264Encoder>, Box<Decoder>),
+    Hybrid(Box<HybridEncoder>, Box<HybridDecoder>),
+}
+
+struct Packet {
+    message: Bytes,
+    codec_bytes: usize,
+    key: bool,
+    mode: Mode,
+}
+
+impl Codec {
+    fn new(policy: &str, size: Nv12Size) -> Result<Self> {
+        match policy {
+            "adaptive" => Ok(Self::Hybrid(
+                Box::new(HybridEncoder::new(size, FPS as u32, 8_000_000)?),
+                Box::new(HybridDecoder::new(size)?),
+            )),
+            "desktop" | "desktop-spans" => {
+                let mut encoder = DesktopEncoder::new(size)?;
+                encoder.set_scroll_prediction(policy == "desktop");
+                Ok(Self::Desktop(encoder, DesktopDecoder::new(size)?))
+            }
+            "h264-8m" | "h264-500k" => {
+                let bitrate = if policy == "h264-500k" {
+                    500_000
+                } else {
+                    8_000_000
+                };
+                Ok(Self::H264(
+                    Box::new(OpenH264Encoder::new_for_desktop(W, H, FPS as u32, bitrate)?),
+                    Box::new(Decoder::new()?),
+                ))
+            }
+            _ => Err("unknown codec policy".into()),
+        }
+    }
+
+    fn encode(&mut self, frame: &CapturedFrame) -> Result<Option<Packet>> {
+        match self {
+            Self::Desktop(enc, _) => {
+                let packet = enc.encode(&frame.data, frame.timestamp_us, false)?;
+                Ok(Some(Packet {
+                    mode: Mode::Desktop,
+                    key: packet.is_keyframe,
+                    codec_bytes: packet.bytes.len(),
+                    message: packet.bytes.into(),
+                }))
+            }
+            Self::H264(enc, _) => {
+                let mut aus = enc.encode(frame)?;
+                assert!(
+                    aus.len() <= 1,
+                    "expected one access unit per accepted input"
+                );
+                let Some(au) = aus.pop() else { return Ok(None) };
+                assert_eq!(au.timestamp_us, frame.timestamp_us);
+                let mut message = Vec::with_capacity(8 + au.bytes.len());
+                message.extend_from_slice(&au.timestamp_us.to_le_bytes());
+                message.extend_from_slice(&au.bytes);
+                Ok(Some(Packet {
+                    mode: Mode::H264,
+                    key: au.is_keyframe,
+                    codec_bytes: au.bytes.len(),
+                    message: message.into(),
+                }))
+            }
+            Self::Hybrid(enc, _) => Ok(enc.encode(frame, false)?.map(|u| Packet {
+                key: u.is_keyframe,
+                mode: u.mode,
+                codec_bytes: u.codec_len(),
+                message: u.bytes.into(),
+            })),
+        }
+    }
+
+    // Capture the decode endpoint before scoring pixels.
+    fn receive(
+        &mut self,
+        wire: &[u8],
+        frame: &CapturedFrame,
+        index: usize,
+        typing: bool,
+        quality: &mut Quality,
+    ) -> Result<Option<Instant>> {
+        match self {
+            Self::Hybrid(_, dec) => {
+                let Some(pic) = dec.decode(wire)? else {
+                    return Ok(None);
+                };
+                let end = Instant::now();
+                assert_eq!(pic.timestamp_us, frame.timestamp_us);
+                match pic.picture {
+                    Picture::Desktop(d) => quality.lossless(index, typing, &frame.data, d.nv12),
+                    Picture::H264(v) => quality.h264(index, typing, &frame.data, &v),
+                }
+                Ok(Some(end))
+            }
+            Self::Desktop(_, dec) => {
+                let pic = dec.decode(wire)?;
+                let end = Instant::now();
+                assert_eq!(
+                    (pic.sequence, pic.timestamp_us),
+                    (index as u64, frame.timestamp_us)
+                );
+                quality.lossless(index, typing, &frame.data, pic.nv12);
+                Ok(Some(end))
+            }
+            Self::H264(_, dec) => {
+                let (pts, au) = wire.split_at(8);
+                assert_eq!(u64::from_le_bytes(pts.try_into()?), frame.timestamp_us);
+                let Some(pic) = dec.decode(au)? else {
+                    return Ok(None);
+                };
+                let end = Instant::now();
+                quality.h264(index, typing, &frame.data, &pic);
+                Ok(Some(end))
+            }
+        }
+    }
+}
+
+async fn transfer(pair: &QuinnDatagramPair, bytes: Bytes, limit: usize) -> Result<Bytes> {
+    let (_, received) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            pair.client.send_reliable_message_persistent(bytes),
+            pair.server.read_reliable_message_persistent(limit)
+        )
+    })
+    .await??;
+    Ok(received)
+}
+
+#[derive(Default)]
+struct Times(Vec<f64>);
+impl Times {
+    fn push(&mut self, time: Duration) {
+        self.0.push(time.as_secs_f64() * 1000.0);
+    }
+    fn metrics(&mut self, name: &str, metrics: &mut Vec<Value>) {
+        self.0.sort_unstable_by(f64::total_cmp);
+        for p in [50, 95, 99] {
+            let rank = (p * self.0.len()).div_ceil(100) - 1;
+            metrics.push(metric(&format!("{name}_p{p}"), self.0[rank], "ms", "lower"));
+        }
+    }
+}
+
+fn metric(name: &str, value: f64, unit: &str, direction: &str) -> Value {
+    json!({"name":name,"value":value,"unit":unit,"direction":direction})
+}
+
+#[cfg(unix)]
+fn usage() -> Result<(f64, f64)> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // The kernel initializes rusage on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let u = unsafe { usage.assume_init() };
+    let seconds = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
+    let rss_unit = if cfg!(target_os = "macos") {
+        1.0
+    } else {
+        1024.0
+    };
+    Ok((
+        seconds(u.ru_utime) + seconds(u.ru_stime),
+        u.ru_maxrss as f64 * rss_unit / 1_048_576.0,
+    ))
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.len() != 2 {
+        return Err("usage: desktop_probe SCENE POLICY".into());
+    }
+    let (scene, policy) = (&args[0], &args[1]);
+    if !["static", "typing", "scroll", "motion", "mixed"].contains(&scene.as_str()) {
+        return Err("unknown scene".into());
+    }
+    let size = Nv12Size::new(W, H)?;
+    let mut codec = Codec::new(policy, size)?;
+    let pair = QuinnDatagramPair::loopback().await?;
+    transfer(&pair, Bytes::from_static(b"warmup"), 32).await?;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let start_tx = pair.client.udp_bytes_sent();
+    let start_rx = pair.server.udp_bytes_sent();
+    let corpus = DesktopCorpus::new();
+    let mut frame =
+        CapturedFrame::from_cpu(W, H, FramePixelFormat::Nv12, 0, vec![0; size.frame_len()]);
+    let mut quality = Quality::default();
+    let (mut encode, mut transport, mut decode, mut total) = (
+        Times::default(),
+        Times::default(),
+        Times::default(),
+        Times::default(),
+    );
+    let (mut keys, mut coded, mut received, mut decoded, mut on_time) = (0, 0, 0, 0, 0);
+    let (mut codec_bytes, mut first_bytes, mut peak_bytes) = (0usize, 0, 0);
+    let (mut first, mut last_pts, mut max_gap) = (None, 0u64, 0u64);
+    let mut windows = vec![0u64; FRAMES / FPS];
+    let mut window_tx = start_tx;
+    let mut modes = Vec::new();
+    let mut previous_mode = None;
+    let mut desktop_frames = 0;
+    #[cfg(unix)]
+    let before = usage()?;
+    let start = Instant::now();
+    for index in 0..FRAMES {
+        frame.timestamp_us = (index * 1_000_000 / FPS) as u64;
+        let due = start + Duration::from_micros(frame.timestamp_us);
+        tokio::time::sleep_until(due.into()).await;
+        if index > 0 && index.is_multiple_of(FPS) {
+            let snapshot = pair.client.udp_bytes_sent();
+            windows[index / FPS - 1] = snapshot - window_tx;
+            window_tx = snapshot;
+        }
+        corpus.draw(scene, index, &mut frame.data);
+        let enc_start = Instant::now();
+        let packet = codec.encode(&frame)?;
+        let enc_end = Instant::now();
+        encode.push(enc_end - enc_start);
+        let Some(packet) = packet else { continue };
+        coded += 1;
+        desktop_frames += usize::from(packet.mode == Mode::Desktop);
+        if previous_mode != Some(packet.mode) {
+            assert!(packet.key, "a mode transition must start with a keyframe");
+            modes.push(json!({"source_frame":index,"mode":format!("{:?}",packet.mode)}));
+            previous_mode = Some(packet.mode);
+        }
+        keys += usize::from(packet.key);
+        codec_bytes += packet.codec_bytes;
+        peak_bytes = peak_bytes.max(packet.codec_bytes);
+        if coded == 1 {
+            first_bytes = packet.codec_bytes;
+        }
+        let expected = packet.message;
+        let wire = transfer(&pair, expected.clone(), size.max_packet_len()).await?;
+        let delivered = Instant::now();
+        transport.push(delivered - enc_end);
+        assert!(wire == expected, "QUIC delivery mismatch");
+        received += 1;
+        let dec_start = Instant::now();
+        if let Some(end) = codec.receive(&wire, &frame, index, scene == "typing", &mut quality)? {
+            decoded += 1;
+            decode.push(end - dec_start);
+            total.push(end - due);
+            first.get_or_insert(end - start);
+            max_gap = max_gap.max(frame.timestamp_us - last_pts);
+            last_pts = frame.timestamp_us;
+            on_time += usize::from(
+                end <= start + Duration::from_micros(((index + 1) * 1_000_000 / FPS) as u64),
+            );
+        }
+    }
+    if let Codec::H264(_, decoder) = &mut codec {
+        assert!(
+            decoder.flush_remaining()?.is_empty(),
+            "unexpected delayed H.264 pictures"
+        );
+    }
+    if let Codec::Hybrid(_, decoder) = &mut codec {
+        assert!(
+            decoder.flush_video()?.is_empty(),
+            "unexpected buffered hybrid video"
+        );
+    }
+    let seconds = FRAMES as f64 / FPS as f64;
+    tokio::time::sleep_until((start + Duration::from_secs_f64(seconds)).into()).await;
+    let wall = start.elapsed().as_secs_f64();
+    #[cfg(unix)]
+    let after = usage()?;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let tx = pair.client.udp_bytes_sent() - start_tx;
+    let reverse = pair.server.udp_bytes_sent() - start_rx;
+    *windows.last_mut().unwrap() = pair.client.udp_bytes_sent() - window_tx;
+    assert_eq!(windows.iter().sum::<u64>(), tx);
+    assert!(coded > 0 && coded == received && decoded > 0 && tx >= codec_bytes as u64);
+    let rate = |bytes: f64| bytes * 8.0 / seconds / 1000.0;
+    let mut metrics = vec![
+        metric("source_frames", FRAMES as f64, "frames", "neutral"),
+        metric("encoded_frames", coded as f64, "frames", "higher"),
+        metric("received_frames", received as f64, "frames", "higher"),
+        metric("decoded_frames", decoded as f64, "frames", "higher"),
+        metric("keyframes", keys as f64, "frames", "neutral"),
+        metric("desktop_frames", desktop_frames as f64, "frames", "neutral"),
+        metric(
+            "h264_frames",
+            (coded - desktop_frames) as f64,
+            "frames",
+            "neutral",
+        ),
+        metric("codec_rate", rate(codec_bytes as f64), "kbps", "lower"),
+        metric("forward_udp_rate", rate(tx as f64), "kbps", "lower"),
+        metric("reverse_udp_rate", rate(reverse as f64), "kbps", "neutral"),
+        metric("forward_udp_bytes", tx as f64, "bytes", "neutral"),
+        metric("codec_bytes", codec_bytes as f64, "bytes", "neutral"),
+        metric("first_packet", first_bytes as f64, "bytes", "lower"),
+        metric("largest_packet", peak_bytes as f64, "bytes", "lower"),
+        metric("wall_seconds", wall, "s", "neutral"),
+        metric(
+            "observed_decode_fps",
+            decoded as f64 / wall,
+            "fps",
+            "higher",
+        ),
+        metric("on_time_frames", on_time as f64, "frames", "higher"),
+        metric(
+            "first_decoded",
+            first.ok_or("no decoded picture")?.as_secs_f64() * 1000.0,
+            "ms",
+            "lower",
+        ),
+        metric(
+            "longest_source_gap",
+            max_gap.max(((FRAMES - 1) * 1_000_000 / FPS) as u64 - last_pts) as f64 / 1000.0,
+            "ms",
+            "lower",
+        ),
+        metric("luma_mse", quality.luma_mse(), "levels_squared", "lower"),
+        metric(
+            "chroma_mse",
+            quality.chroma_mse(),
+            "levels_squared",
+            "lower",
+        ),
+    ];
+    if scene == "typing" {
+        metrics.push(metric(
+            "correct_glyphs",
+            quality.correct_glyphs() as f64,
+            "glyphs",
+            "higher",
+        ));
+        metrics.push(metric(
+            "glyph_errors",
+            quality.glyph_mismatches() as f64,
+            "samples",
+            "lower",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        metrics.push(metric(
+            "fixture_cpu",
+            (after.0 - before.0) * 100.0 / wall,
+            "%_one_core",
+            "lower",
+        ));
+        metrics.push(metric("fixture_peak_rss", after.1, "MiB", "lower"));
+    }
+    encode.metrics("encode", &mut metrics);
+    transport.metrics("transport", &mut metrics);
+    decode.metrics("decode", &mut metrics);
+    total.metrics("scheduled_to_decode", &mut metrics);
+    let context = json!({"width":W,"height":H,"source":"desktop-nv12-v1","pace":"scheduled","target_pace_hz":FPS,
+        "requested":policy,"actual":policy,"transport":"quic.persistent.loopback","frame_count":FRAMES,
+        "forward_udp_bytes_by_media_second":windows,"mode_changes":modes,"fixture_process_cpu_definition":"both peers, corpus generation and pixel verification; one core = 100%"});
+    println!(
+        "MRD_PERF_RESULT {}",
+        json!({"scenario":format!("desktop.{scene}.{policy}"),"context":context,"metrics":metrics})
+    );
+    Ok(())
+}

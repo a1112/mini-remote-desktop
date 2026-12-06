@@ -14,6 +14,7 @@ members = [
   "crates/mrd-capture-macos",
   "crates/mrd-capture-pipewire",
   "crates/mrd-capture-winrt",
+  "crates/mrd-codec-desktop",
   "crates/mrd-codec-videotoolbox",
   "crates/mrd-decode",
   "crates/mrd-decode-openh264",
