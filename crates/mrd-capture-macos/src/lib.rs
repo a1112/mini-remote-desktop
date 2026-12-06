@@ -646,6 +646,13 @@ fn display_scale_for_rect(frame: ScRect, displays: &[SCDisplay]) -> Option<f64> 
 }
 
 fn display_scale(display: &SCDisplay) -> f64 {
+    // Quartz mode point and pixel dimensions use the same orientation,
+    // unlike comparing the pixel mode directly with a rotated display frame.
+    if let Some(mode) = CGDisplay::new(display.display_id()).display_mode() {
+        let scale_x = mode.pixel_width() as f64 / mode.width().max(1) as f64;
+        let scale_y = mode.pixel_height() as f64 / mode.height().max(1) as f64;
+        return scale_x.max(scale_y).max(1.0);
+    }
     let frame = display.frame();
     let scale_x = display.width() as f64 / frame.width.max(1.0);
     let scale_y = display.height() as f64 / frame.height.max(1.0);
