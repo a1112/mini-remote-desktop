@@ -105,6 +105,9 @@ pub struct HybridEncoder {
 }
 
 impl HybridEncoder {
+    pub(crate) fn probe_desktop_on_next_input(&mut self) {
+        self.last_rejected = None;
+    }
     pub(crate) fn supports_viewport(&self, size: Nv12Size) -> bool {
         self.size == size && self.signature != b"MDH3"
     }

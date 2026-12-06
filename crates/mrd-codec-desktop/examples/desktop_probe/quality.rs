@@ -89,9 +89,11 @@ impl DisplayQuality {
 }
 
 pub struct Quality {
+    pub preview: Option<super::preview::Preview>,
     pub check_badge: bool,
     pub correct_overlays: usize,
     errors: GridErrors,
+    trail_errors: Option<Errors>,
     pub display: Option<DisplayQuality>,
     correct_glyphs: [bool; FRAMES.div_ceil(5)],
     glyph_mismatches: usize,
@@ -103,8 +105,10 @@ impl Default for Quality {
     fn default() -> Self {
         Self {
             check_badge: false,
+            preview: None,
             correct_overlays: 0,
             errors: GridErrors::default(),
+            trail_errors: None,
             display: None,
             correct_glyphs: [false; FRAMES.div_ceil(5)],
             glyph_mismatches: 0,
@@ -115,6 +119,48 @@ impl Default for Quality {
 }
 
 impl Quality {
+    pub fn enable_trail_quality(&mut self) {
+        self.trail_errors = Some(Errors::default());
+    }
+    pub fn trail_quality(&self) -> Option<(f64, u64)> {
+        self.trail_errors
+            .as_ref()
+            .filter(|e| e.count > 0)
+            .map(|e| (e.mse(), e.count))
+    }
+    fn sample_trail(
+        errors: &mut Errors,
+        index: usize,
+        source: &[u8],
+        pixels: &[u8],
+        stride: usize,
+    ) {
+        use super::desktop_motion_scenes::badge;
+        let (x, y) = badge(index);
+        for lag in [1, 3, 6] {
+            let Some(previous) = index.checked_sub(lag) else {
+                continue;
+            };
+            let (old_x, old_y) = badge(previous);
+            for py in (old_y + 2..old_y + 16).step_by(4) {
+                for px in (old_x + 2..old_x + 64).step_by(4) {
+                    if !(x..x + 64).contains(&px) || !(y..y + 16).contains(&py) {
+                        errors.observe(source[py * W + px], pixels[py * stride + px]);
+                    }
+                }
+            }
+        }
+    }
+    pub fn hold(&mut self, index: usize, source: &[u8]) {
+        if let Some(display) = &mut self.display {
+            display.hold(index, source);
+            if let Some(e) = &mut self.trail_errors {
+                if !display.last_nv12.is_empty() {
+                    Self::sample_trail(e, index, source, &display.last_nv12, display.pitch);
+                }
+            }
+        }
+    }
     pub fn lossless(&mut self, index: usize, typing: bool, source: &[u8], decoded: &[u8]) {
         assert_eq!(decoded.len(), source.len());
         assert!(decoded == source, "lossless NV12 mismatch at frame {index}");
@@ -124,7 +170,13 @@ impl Quality {
         };
         self.errors.y.count += samples(W, H);
         self.errors.uv.count += 2 * samples(W / 2, H / 2);
-        self.overlay(index, decoded, W);
+        self.overlay(index, source, decoded, W);
+        if let Some(c) = &mut self.preview {
+            let uv = &decoded[W * H..];
+            c.decoded(index, decoded, W, |y, x| {
+                (uv[y * W + 2 * x], uv[y * W + 2 * x + 1])
+            });
+        }
         if let Some(display) = &mut self.display {
             display.remember(decoded, W);
         }
@@ -185,14 +237,17 @@ impl Quality {
         stride: usize,
         chroma: impl Fn(usize, usize) -> (u8, u8),
     ) {
-        self.errors.sample(index, source, luma, stride, chroma);
-        self.overlay(index, luma, stride);
+        self.errors.sample(index, source, luma, stride, &chroma);
+        if let Some(c) = &mut self.preview {
+            c.decoded(index, luma, stride, chroma);
+        }
+        self.overlay(index, source, luma, stride);
         if typing {
             self.glyph(index, luma, stride);
         }
     }
 
-    fn overlay(&mut self, index: usize, pixels: &[u8], stride: usize) {
+    fn overlay(&mut self, index: usize, source: &[u8], pixels: &[u8], stride: usize) {
         if !self.check_badge {
             return;
         }
@@ -206,6 +261,9 @@ impl Quality {
             (sum >= 128 * 4) == badge_bit(index, bit)
         });
         self.correct_overlays += usize::from(correct);
+        if let Some(e) = &mut self.trail_errors {
+            Self::sample_trail(e, index, source, pixels, stride);
+        }
     }
 
     fn glyph(&mut self, index: usize, pixels: &[u8], stride: usize) {

@@ -5,8 +5,41 @@ use zstd::bulk::{Compressor, Decompressor};
 
 const TILE: usize = 32;
 const META: usize = 7;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Layout {
+    Interleaved,
+    Columns32,
+    Columns64,
+    Columns128,
+}
+impl Layout {
+    pub fn tile(self) -> usize {
+        match self {
+            Self::Interleaved | Self::Columns32 => TILE,
+            Self::Columns64 => 64,
+            Self::Columns128 => 128,
+        }
+    }
+    fn area_limit(self, size: Nv12Size) -> usize {
+        size.frame_len() / if self.tile() == TILE { 8 } else { 2 }
+    }
+}
 const STEPS: [usize; 10] = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32];
 const KEY_STEPS: [usize; 7] = [4, 6, 8, 10, 12, 16, 24];
+const LINEAR_KEY_STEPS: [usize; 10] = [4, 6, 8, 10, 12, 16, 24, 32, 48, 64];
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyFilter {
+    Blocks,
+    Linear,
+}
+impl KeyFilter {
+    fn steps(self) -> &'static [usize] {
+        match self {
+            Self::Blocks => &KEY_STEPS,
+            Self::Linear => &LINEAR_KEY_STEPS,
+        }
+    }
+}
 
 fn sample_len(size: Nv12Size, step: usize) -> usize {
     size.width.div_ceil(step) * size.height.div_ceil(step)
@@ -57,6 +90,7 @@ fn contains_flat_run(plane: &[u8], pitch: usize, r: Rect) -> bool {
 
 pub(super) struct Writer {
     compressor: Compressor<'static>,
+    tight_compressor: Option<Compressor<'static>>,
     rects: Vec<Rect>,
     raw: Vec<u8>,
     budget: usize,
@@ -68,11 +102,14 @@ impl Writer {
         size: Nv12Size,
         source: &[u8],
         max_bytes: usize,
+        filter: KeyFilter,
     ) -> Result<Option<(u8, Vec<u8>)>, CodecError> {
-        for step in KEY_STEPS {
+        for &step in filter.steps() {
             // Avoid repeated full-image filtering when even fourfold compression
             // of the sampled raster would exceed the allowed independent burst.
-            if sample_len(size, step) > max_bytes.saturating_mul(4) && step != 24 {
+            if sample_len(size, step) > max_bytes.saturating_mul(4)
+                && Some(&step) != filter.steps().last()
+            {
                 continue;
             }
             self.raw.clear();
@@ -117,6 +154,7 @@ impl Writer {
         let budget = (u64::from(bps) * 7 / (u64::from(fps) * 80)) as usize;
         Ok(Self {
             compressor: Compressor::new(1)?,
+            tight_compressor: None,
             rects: Vec::new(),
             raw: Vec::new(),
             budget,
@@ -138,7 +176,27 @@ impl Writer {
         old: &[u8],
         new: &[u8],
     ) -> Result<Option<(u8, Vec<u8>)>, CodecError> {
+        self.encode_with_overhead(
+            size,
+            old,
+            new,
+            super::DELTA_HEADER + super::HEADER,
+            Layout::Interleaved,
+        )
+    }
+    pub fn encode_with_overhead(
+        &mut self,
+        size: Nv12Size,
+        old: &[u8],
+        new: &[u8],
+        overhead: usize,
+        layout: Layout,
+    ) -> Result<Option<(u8, Vec<u8>)>, CodecError> {
+        if overhead >= self.budget {
+            return Ok(None);
+        }
         self.rects.clear();
+        let tile = layout.tile();
         let y_len = size.width * size.height;
         let mut area = 0;
         for (plane, start, width, height) in [
@@ -151,10 +209,10 @@ impl Writer {
             if prev == next {
                 continue;
             }
-            for y in (0..height).step_by(TILE) {
-                for x in (0..width).step_by(TILE) {
-                    let w = TILE.min(width - x);
-                    let h = TILE.min(height - y);
+            for y in (0..height).step_by(tile) {
+                for x in (0..width).step_by(tile) {
+                    let w = tile.min(width - x);
+                    let h = tile.min(height - y);
                     let (mut x0, mut x1, mut y0, mut y1) = (w, 0, h, 0);
                     for dy in 0..h {
                         let i = (y + dy) * size.width + x * c;
@@ -181,7 +239,7 @@ impl Writer {
                         };
                         rect.detail = contains_flat_run(next, size.width, rect);
                         area += rect.bytes(1);
-                        if area > size.frame_len() / 8 {
+                        if area > layout.area_limit(size) {
                             return Ok(None);
                         }
                         self.rects.push(rect);
@@ -190,13 +248,36 @@ impl Writer {
             }
         }
         for step in STEPS {
+            if tile > TILE && step < 8 {
+                continue;
+            }
             self.raw.clear();
-            for &r in &self.rects {
+            let count = self.rects.len();
+            if layout != Layout::Interleaved {
+                self.raw.extend_from_slice(&(count as u16).to_le_bytes());
+                self.raw.resize(2 + META * count, 0);
+            }
+            for (i, &r) in self.rects.iter().enumerate() {
                 let finer = r.detail && step > 4;
-                self.raw.push(r.plane as u8 | if finer { 0x80 } else { 0 });
-                self.raw.extend_from_slice(&(r.x as u16).to_le_bytes());
-                self.raw.extend_from_slice(&(r.y as u16).to_le_bytes());
-                self.raw.extend_from_slice(&[r.w as u8, r.h as u8]);
+                let [xl, xh] = (r.x as u16).to_le_bytes();
+                let [yl, yh] = (r.y as u16).to_le_bytes();
+                let head = [
+                    r.plane as u8 | if finer { 0x80 } else { 0 },
+                    xl,
+                    xh,
+                    yl,
+                    yh,
+                    r.w as u8,
+                    r.h as u8,
+                ];
+                match layout {
+                    Layout::Interleaved => self.raw.extend_from_slice(&head),
+                    _ => {
+                        for (col, v) in head.into_iter().enumerate() {
+                            self.raw[2 + col * count + i] = v;
+                        }
+                    }
+                }
                 let c = r.channels();
                 let data = &new[r.plane * y_len..];
                 let step = r.sample_step(step);
@@ -218,7 +299,13 @@ impl Writer {
                             }
                         }
                         let n = (w * h) as u32;
-                        let quantum = if step >= 4 { 4 } else { 1 };
+                        let quantum = if tile > TILE && step >= 8 {
+                            16
+                        } else if step >= 4 {
+                            4
+                        } else {
+                            1
+                        };
                         self.raw.extend(sum[..c].iter().map(|v| {
                             let mean = (v + n / 2) / n;
                             (((mean + quantum / 2) / quantum) * quantum).min(255) as u8
@@ -227,8 +314,25 @@ impl Writer {
                 }
             }
             let compressed = self.compressor.compress(&self.raw)?;
-            if compressed.len() + super::DELTA_HEADER + super::HEADER <= self.budget {
+            if compressed.len() + overhead <= self.budget {
                 return Ok(Some((step as u8, compressed)));
+            }
+            if layout != Layout::Interleaved
+                && step >= 4
+                && self.raw.len() <= 96 * 1024
+                && compressed.len() + overhead <= self.budget.saturating_mul(5) / 4
+            {
+                if self.tight_compressor.is_none() {
+                    self.tight_compressor = Some(Compressor::new(8)?);
+                }
+                let smaller = self
+                    .tight_compressor
+                    .as_mut()
+                    .unwrap()
+                    .compress(&self.raw)?;
+                if smaller.len() + overhead <= self.budget {
+                    return Ok(Some((step as u8, smaller)));
+                }
             }
         }
         Ok(None)
@@ -240,6 +344,58 @@ pub(super) struct Reader {
     raw: Vec<u8>,
     rects: Vec<(Rect, usize)>,
 }
+// The midpoint of the shorter right/bottom edge cell has a distinct spacing.
+fn axis(length: usize, step: usize) -> Vec<(usize, usize, u16)> {
+    let centers: Vec<_> = (0..length)
+        .step_by(step)
+        .map(|i| i + (i + step).min(length) - 1)
+        .collect();
+    let mut lo = 0;
+    (0..length)
+        .map(|x| {
+            let x = 2 * x;
+            while lo + 1 < centers.len() && centers[lo + 1] <= x {
+                lo += 1;
+            }
+            let hi = (lo + 1).min(centers.len() - 1);
+            let weight = if hi == lo || x <= centers[lo] {
+                0
+            } else {
+                let span = centers[hi] - centers[lo];
+                (256 * (x - centers[lo]) + span / 2) / span
+            };
+            (lo, hi, weight as u16)
+        })
+        .collect()
+}
+fn blend(a: u8, b: u8, weight: u16) -> u8 {
+    ((u16::from(a) * (256 - weight) + u16::from(b) * weight + 128) >> 8) as u8
+}
+fn expand_linear(samples: &[u8], out: &mut [u8], w: usize, h: usize, c: usize, step: usize) {
+    let cols = w.div_ceil(step);
+    let rows = h.div_ceil(step);
+    let pitch = w * c;
+    let mut expanded = vec![0; pitch * rows];
+    let horizontal = axis(w, step);
+    for (source, row) in samples
+        .chunks_exact(cols * c)
+        .zip(expanded.chunks_exact_mut(pitch))
+    {
+        for (&(lo, hi, weight), pixel) in horizontal.iter().zip(row.chunks_exact_mut(c)) {
+            for ch in 0..c {
+                pixel[ch] = blend(source[lo * c + ch], source[hi * c + ch], weight);
+            }
+        }
+    }
+    for ((lo, hi, weight), row) in axis(h, step).into_iter().zip(out.chunks_exact_mut(pitch)) {
+        let top = &expanded[lo * pitch..(lo + 1) * pitch];
+        let bottom = &expanded[hi * pitch..(hi + 1) * pitch];
+        for ((o, &a), &b) in row.iter_mut().zip(top).zip(bottom) {
+            *o = blend(a, b, weight);
+        }
+    }
+}
+
 impl Reader {
     pub fn spatial_key(
         &mut self,
@@ -247,8 +403,9 @@ impl Reader {
         canvas: &mut [u8],
         step: usize,
         bytes: &[u8],
+        filter: KeyFilter,
     ) -> Result<(), CodecError> {
-        if !KEY_STEPS.contains(&step) {
+        if !filter.steps().contains(&step) {
             return Err(CodecError::Invalid("viewport key sample size"));
         }
         let n = sample_len(size, step);
@@ -270,7 +427,13 @@ impl Reader {
             (1, 0, size.width, size.height),
             (2, size.width * size.height, size.width / 2, size.height / 2),
         ] {
-            let plane = &mut canvas[start..];
+            let plane = &mut canvas[start..start + w * h * c];
+            if filter == KeyFilter::Linear {
+                let n = w.div_ceil(step) * h.div_ceil(step) * c;
+                expand_linear(&self.raw[i..i + n], plane, w, h, c, step);
+                i += n;
+                continue;
+            }
             for y in (0..h).step_by(step) {
                 for x in (0..w).step_by(step) {
                     let (cols, rows) = (step.min(w - x), step.min(h - y));
@@ -303,9 +466,22 @@ impl Reader {
         step: usize,
         compressed: &[u8],
     ) -> Result<(), CodecError> {
-        let tiles_y = size.width.div_ceil(TILE) * size.height.div_ceil(TILE);
-        let tiles_uv = (size.width / 2).div_ceil(TILE) * (size.height / 2).div_ceil(TILE);
-        let limit = size.frame_len() / 8 + (tiles_y + tiles_uv) * META;
+        self.apply_layout(size, canvas, step, compressed, Layout::Interleaved)
+    }
+    pub fn apply_layout(
+        &mut self,
+        size: Nv12Size,
+        canvas: &mut [u8],
+        step: usize,
+        compressed: &[u8],
+        layout: Layout,
+    ) -> Result<(), CodecError> {
+        let tile_size = layout.tile();
+        let tiles_y = size.width.div_ceil(tile_size) * size.height.div_ceil(tile_size);
+        let tiles_uv = (size.width / 2).div_ceil(tile_size) * (size.height / 2).div_ceil(tile_size);
+        let limit = layout.area_limit(size)
+            + (tiles_y + tiles_uv) * META
+            + if layout != Layout::Interleaved { 2 } else { 0 };
         if !STEPS.contains(&step)
             || compressed.len() > zstd::zstd_safe::compress_bound(limit)
             || zstd::zstd_safe::find_frame_compressed_size(compressed).ok()
@@ -320,11 +496,29 @@ impl Reader {
             .decompress_to_buffer(compressed, &mut self.raw[..])?;
         let raw = &self.raw[..n];
         self.rects.clear();
-        let (mut i, mut area, mut last_tile) = (0, 0, None);
-        while i < raw.len() {
-            let head = raw
-                .get(i..i + META)
-                .ok_or(CodecError::Invalid("short viewport rectangle"))?;
+        let count = if layout != Layout::Interleaved {
+            let n = raw
+                .first_chunk::<2>()
+                .ok_or(CodecError::Invalid("short rectangle columns"))?;
+            let count = usize::from(u16::from_le_bytes(*n));
+            if count > tiles_y + tiles_uv || 2 + META * count > raw.len() {
+                return Err(CodecError::Invalid("rectangle column count"));
+            }
+            Some(count)
+        } else {
+            None
+        };
+        let (mut i, mut area, mut last_tile) = (count.map_or(0, |v| 2 + META * v), 0, None);
+        while count.map_or(i < n, |c| self.rects.len() < c) {
+            let head: [u8; META] = if let Some(count) = count {
+                std::array::from_fn(|col| raw[2 + col * count + self.rects.len()])
+            } else {
+                let v = raw
+                    .get(i..i + META)
+                    .ok_or(CodecError::Invalid("short viewport rectangle"))?;
+                i += META;
+                v.try_into().unwrap()
+            };
             let r = Rect {
                 plane: (head[0] & 0x7f) as usize,
                 detail: head[0] & 0x80 != 0,
@@ -339,17 +533,17 @@ impl Reader {
             let c = r.channels();
             if r.x + r.w > size.width / c
                 || r.y + r.h > size.height / c
-                || r.x / TILE != (r.x + r.w - 1) / TILE
-                || r.y / TILE != (r.y + r.h - 1) / TILE
+                || r.x / tile_size != (r.x + r.w - 1) / tile_size
+                || r.y / tile_size != (r.y + r.h - 1) / tile_size
             {
                 return Err(CodecError::Invalid("viewport rectangle outside tile"));
             }
-            let tile =
-                r.plane * tiles_y + r.y / TILE * (size.width / c).div_ceil(TILE) + r.x / TILE;
+            let tile = r.plane * tiles_y
+                + r.y / tile_size * (size.width / c).div_ceil(tile_size)
+                + r.x / tile_size;
             area += r.bytes(1);
-            i += META;
             if last_tile.is_some_and(|last| tile <= last)
-                || area > size.frame_len() / 8
+                || area > layout.area_limit(size)
                 || i + r.bytes(step) > n
             {
                 return Err(CodecError::Invalid(
@@ -359,6 +553,9 @@ impl Reader {
             last_tile = Some(tile);
             self.rects.push((r, i));
             i += r.bytes(step);
+        }
+        if i != n {
+            return Err(CodecError::Invalid("trailing viewport patch bytes"));
         }
         // All records have passed validation before the retained reference is touched.
         for &(r, mut i) in &self.rects {

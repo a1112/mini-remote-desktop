@@ -1,9 +1,12 @@
 //! One process per synthetic scene/policy trial. All sockets are literal loopback.
+#[path = "../../../../tests/benchmarks/fixtures/desktop_layered_scene.rs"]
+mod desktop_layered_scene;
 #[path = "../../../../tests/benchmarks/fixtures/desktop_motion_scenes.rs"]
 mod desktop_motion_scenes;
 #[path = "../../../../tests/benchmarks/fixtures/desktop_scenes.rs"]
 mod desktop_scenes;
 mod link;
+mod preview;
 mod quality;
 
 use bytes::Bytes;
@@ -53,7 +56,9 @@ impl Codec {
             | "adaptive-vt-500k"
             | "adaptive-vt-500k-half"
             | "adaptive-vt-pan"
-            | "adaptive-vt-pan-500k" => {
+            | "adaptive-vt-pan-500k"
+            | "adaptive-vt-regions"
+            | "adaptive-vt-regions-500k" => {
                 use mrd_codec_desktop::hybrid::VideoResolution;
                 let rate = if !policy.contains("500k") {
                     8_000_000
@@ -67,15 +72,17 @@ impl Codec {
                 };
                 let encoder = HybridEncoder::new_videotoolbox(size, FPS as u32, rate, resolution)?;
                 let decoder = HybridDecoder::new_videotoolbox(size, resolution)?;
-                if policy.contains("-pan") {
+                if policy.contains("-pan") || policy.contains("-regions") {
                     let mut encoder = StabilizedEncoder::new(size, encoder, rate, FPS as u32)?;
+                    let mut decoder = StabilizedDecoder::new(size, decoder)?;
+                    if policy.contains("-regions") {
+                        encoder.enable_regional_motion()?;
+                        decoder.enable_regional_motion()?;
+                    }
                     if policy.ends_with("-500k") {
                         encoder.set_spatial_key_budget(rate as usize / 32);
                     }
-                    Ok(Self::Stabilized(
-                        Box::new(encoder),
-                        Box::new(StabilizedDecoder::new(size, decoder)?),
-                    ))
+                    Ok(Self::Stabilized(Box::new(encoder), Box::new(decoder)))
                 } else {
                     Ok(Self::Hybrid(Box::new(encoder), Box::new(decoder)))
                 }
@@ -269,12 +276,26 @@ fn usage() -> Result<(f64, f64)> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    let crop = if let Some(position) = args.iter().position(|a| a == "--crop") {
+        if args.len() != position + 3 {
+            return Err("--crop requires FRAME and a new directory".into());
+        }
+        let suffix = args.split_off(position);
+        Some((
+            suffix[1].parse::<usize>()?,
+            std::path::PathBuf::from(&suffix[2]),
+        ))
+    } else {
+        None
+    };
     if !(2..=4).contains(&args.len()) || args.get(3).is_some_and(|s| s != "reference-keys") {
         return Err("usage: desktop_probe SCENE POLICY [FORWARD_UDP_KBPS [reference-keys]]".into());
     }
     let (scene, policy) = (&args[0], &args[1]);
-    let held_out = desktop_motion_scenes::NAMES.contains(&scene.as_str());
+    let layered = scene == desktop_layered_scene::NAME;
+    let motion_scene = desktop_motion_scenes::NAMES.contains(&scene.as_str());
+    let held_out = motion_scene || layered;
     if !held_out && !["static", "typing", "scroll", "motion", "mixed"].contains(&scene.as_str()) {
         return Err("unknown scene".into());
     }
@@ -305,11 +326,18 @@ async fn main() -> Result<()> {
     let start_rx = pair.server.udp_bytes_sent();
     let link_start = link.as_ref().map(|l| l.counters()).transpose()?;
     let corpus = DesktopCorpus::new();
-    let motion_corpus = held_out.then(desktop_motion_scenes::MotionCorpus::new);
+    let motion_corpus = motion_scene.then(desktop_motion_scenes::MotionCorpus::new);
+    let layered_corpus = layered.then(desktop_layered_scene::LayeredPanes::new);
     let mut frame =
         CapturedFrame::from_cpu(W, H, FramePixelFormat::Nv12, 0, vec![0; size.frame_len()]);
     let mut quality = Quality::default();
     quality.check_badge = held_out;
+    if let Some((target, dir)) = crop {
+        quality.preview = Some(preview::Preview::new(target, dir, held_out)?);
+    }
+    if layered {
+        quality.enable_trail_quality();
+    }
     if policy.starts_with("adaptive-vt") {
         quality.display = Some(quality::DisplayQuality::default());
     }
@@ -344,10 +372,15 @@ async fn main() -> Result<()> {
             windows[index / FPS - 1] = snapshot - window_tx;
             window_tx = snapshot;
         }
-        if let Some(c) = &motion_corpus {
+        if let Some(c) = &layered_corpus {
+            c.draw(index, &mut frame.data);
+        } else if let Some(c) = &motion_corpus {
             c.draw(scene, index, &mut frame.data);
         } else {
             corpus.draw(scene, index, &mut frame.data);
+        }
+        if let Some(c) = &mut quality.preview {
+            c.source(index, &frame.data);
         }
         let enc_start = Instant::now();
         let packet = codec.encode(&frame)?;
@@ -355,9 +388,7 @@ async fn main() -> Result<()> {
         encode.push(enc_end - enc_start);
         let Some(packet) = packet else {
             skipped_inputs += 1;
-            if let Some(display) = &mut quality.display {
-                display.hold(index, &frame.data);
-            }
+            quality.hold(index, &frame.data);
             continue;
         };
         coded += 1;
@@ -389,7 +420,15 @@ async fn main() -> Result<()> {
             first_bytes = packet.codec_bytes;
         }
         let expected = packet.message;
-        let wire = transfer(&pair, expected.clone(), size.max_packet_len()).await?;
+        let wire = transfer(&pair, expected.clone(), size.max_packet_len())
+            .await
+            .map_err(|e| {
+                format!(
+                    "frame {index}, mode {:?}, {} bytes on {capacity:?} Kbps link: {e}",
+                    packet.mode,
+                    expected.len()
+                )
+            })?;
         let delivered = Instant::now();
         transport.push(delivered - enc_end);
         assert!(wire == expected, "QUIC delivery mismatch");
@@ -522,6 +561,20 @@ async fn main() -> Result<()> {
             "higher",
         ));
     }
+    if let Some((mse, count)) = quality.trail_quality() {
+        metrics.push(metric(
+            "overlay_trail_luma_mse",
+            mse,
+            "levels_squared",
+            "lower",
+        ));
+        metrics.push(metric(
+            "overlay_trail_samples",
+            count as f64,
+            "samples",
+            "neutral",
+        ));
+    }
     if let Some(display) = &quality.display {
         let (y, uv) = display.mse_with_delivered(&quality);
         metrics.push(metric("timeline_luma_mse", y, "levels_squared", "lower"));
@@ -549,6 +602,9 @@ async fn main() -> Result<()> {
     if held_out {
         context["source"] = json!("desktop-motion-nv12-v1");
     }
+    if layered {
+        context["source"] = json!("desktop-layered-nv12-v1");
+    }
     if let (Some(link), Some(before), Some(kbps)) = (&link, link_start, capacity) {
         let after = link.counters()?;
         context["transport"] = json!("quic.persistent.loopback.serialized_udp");
@@ -575,6 +631,14 @@ async fn main() -> Result<()> {
                 "spatial_keys":spatial_frames,"spatial_key_steps":dec.spatial_key_steps,
                 "replaced_video_keys":enc.replaced_video_keys,"update_budget_bytes":update_budget,
                 "key_budget_bytes":key_budget,"largest_update_bytes":peak_patch,"largest_spatial_key_bytes":peak_spatial_key});
+            if let Some(stats) = enc.regional_stats() {
+                context["viewport"]["format"] = json!("MVP1+MVR1");
+                context["viewport"]["regional"] = json!({"detected_inputs":stats.detected_inputs,
+                    "sent_updates":stats.frames,"decoded_updates":dec.decoded_regional_updates(),
+                    "largest_field_bytes":stats.largest_field_bytes,"max_vectors":stats.max_vectors,
+                    "budget_fallbacks":stats.budget_fallbacks,"repair_keys":stats.repair_keys,"tile_counts":stats.tile_counts,
+                    "compressed_fields":stats.compressed_fields,"reference_format":"MVK2"});
+            }
             Some((enc.inner(), dec.inner()))
         }
         _ => None,
@@ -586,6 +650,10 @@ async fn main() -> Result<()> {
                 "rate_control_dropped_inputs":skipped_inputs,
                 "verified_video_callback_frames":quality.native_callbacks,"last_decoded_source_pts_us":last_pts});
         }
+    }
+    if let Some(c) = quality.preview.take() {
+        c.write(scene, policy, capacity)?;
+        context["preview_replay"] = json!(true);
     }
     println!(
         "MRD_PERF_RESULT {}",

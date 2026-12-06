@@ -103,3 +103,26 @@ python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --offline --link-kbps 
 ```
 
 同一报告的策略对照返回同一场景同轮候选减基线的差、单位、性能方向和差值中位数，同时附报告与可执行文件摘要。可用 `--max-timeline-luma-mse` 对画质设独立门限。整轮源帧、真实网络发送量、峰值、截止时间、标记和质量门限分别保留。
+
+## 多窗口运动与窄带画质
+
+探针两端可选 `adaptive-vt-regions`（8 Mbps 编码目标）或 `adaptive-vt-regions-500k`（500 Kbps 编码目标）。编码器根据相邻图像寻找多个位移，用 32×16 像素网格描述各区域如何从前一幅图预测。它分别处理亮度和色度，在遮挡边缘及新露出的区域发送修正像素。场景名和窗口坐标只供生成测试输入使用。静止、打字、整页滚动和整屏平移继续走原有策略。
+
+接收端通过 `MVR1` 的基准和当前时间戳校验参考图，先验证位移表、修正区域和像素，再替换显示帧。更新可选用 32、64 或 128 像素的修正块，每次按整包核对预算。无法装入增量时可用独立的 `MVK2` 空间参考，接收端按采样块的中心插值恢复到原尺寸。连续一秒内的普通修复遵守单帧更新预算。周期刷新和明确要求的关键帧仍有独立的突发预算。窄带参考会损失纹理和颜色细节。
+
+除四个等分区域各自运动的 `independent-windows` 外，`layered-panes` 包含背景、两个非网格对齐且互相遮挡的窗口，以及独立移动的四位标记。两种窗口样本每轮还须实际解码至少 216 个带位移表的更新。原有 240 帧完整解码、29.5 fps、228 帧按时、末帧以及 228 个标记正确的门限继续生效。报告另列位移数、修正块尺寸、包长和预算回退次数。
+
+`overlay_trail_luma_mse` 比较移动标记经过 1、3、6 帧后露出的背景与同一时刻源图的亮度。240 帧从首帧即有图时共取 36,197 个样本。遇到保持旧画面的时刻仍计入误差。整屏亮度、色度和此处的局部误差分别记录，数值越低越好。
+
+```sh
+python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --offline --link-kbps 500 \
+  --scenes independent-windows layered-panes --policies adaptive-vt-regions-500k \
+  --repeat 3 --video-udp-kbps 500 --output target/regions-500
+python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --check-report target/regions-500/results.json \
+  --max-trail-luma-mse 1000
+python3 tests/benchmarks/scripts/desktop_frame_preview.py --report target/regions-500/results.json \
+  --binary target/release/examples/desktop_probe --scene layered-panes \
+  --policies adaptive-vt-regions-500k --frame 90 --output target/regions-frame90
+```
+
+1000 是可替换的局部门限示例。预览命令要求与报告相同的可执行文件摘要，并在相同链路条件下重放。它输出同一源坐标的 256×128 原图及解码图、源与显示时间戳、RGB 摘要和 `crops.svg`。`fresh` 表示解出了该源时刻的新帧，`held` 会标明仍在显示的旧帧时间，`waiting` 表示尚无画面。预览单独运行，计时验收使用普通试次。

@@ -17,14 +17,17 @@ import run_kernel_performance as perf
 
 ROOT = perf.ROOT
 DEFAULT_SCENES = ("static", "typing", "scroll", "motion", "mixed")
-HELD_OUT = ("color-pan", "independent-windows")
+LAYERED = "layered-panes"
+HELD_OUT = ("color-pan", "independent-windows", LAYERED)
 SCENES = (*DEFAULT_SCENES, *HELD_OUT)
-VIEWPORT = ("adaptive-vt-pan", "adaptive-vt-pan-500k")
+REGIONAL = ("adaptive-vt-regions", "adaptive-vt-regions-500k")
+VIEWPORT = ("adaptive-vt-pan", "adaptive-vt-pan-500k", *REGIONAL)
 NATIVE = ("adaptive-vt", "adaptive-vt-500k", "adaptive-vt-500k-half", *VIEWPORT)
 ADAPTIVE = ("adaptive", *NATIVE)
 POLICIES = ("h264-8m", "h264-500k", "adaptive", "desktop", "desktop-spans", *NATIVE)
 CORPUS = "tests/benchmarks/fixtures/desktop_scenes.rs"
 MOTION_CORPUS = "tests/benchmarks/fixtures/desktop_motion_scenes.rs"
+LAYERED_CORPUS = "tests/benchmarks/fixtures/desktop_layered_scene.rs"
 SUITE = "desktop-bandwidth-v1"
 FRAMES = 240
 BASE_METRICS = {
@@ -52,6 +55,8 @@ def validate_sample(sample, scene, policy, resources=None, link_kbps=None, refer
         contracts.update(correct_glyphs=("glyphs", "higher"), glyph_errors=("samples", "lower"))
     if scene in HELD_OUT:
         contracts.update(correct_overlay_frames=("frames", "higher"))
+    if scene == LAYERED:
+        contracts.update(overlay_trail_luma_mse=("levels_squared","lower"),overlay_trail_samples=("samples","neutral"))
     if policy in NATIVE:
         contracts.update(timeline_luma_mse=("levels_squared", "lower"), timeline_chroma_mse=("levels_squared", "lower"),
                          held_source_frames=("frames", "lower"), initial_no_picture_frames=("frames", "lower"))
@@ -60,9 +65,12 @@ def validate_sample(sample, scene, policy, resources=None, link_kbps=None, refer
         raise ValueError(f"invalid metric contract for {scene}/{policy}")
     v = {m["name"]: m["value"] for m in sample["metrics"]}
     ctx = sample["context"]
+    if ctx.get("preview_replay"):
+        raise ValueError("visual replay cannot be used as a timing trial")
+    source = {LAYERED:"desktop-layered-nv12-v1"}.get(scene, "desktop-motion-nv12-v1" if scene in HELD_OUT else "desktop-nv12-v1")
     if (ctx.get("width"), ctx.get("height"), ctx.get("target_pace_hz"), ctx.get("frame_count"),
         ctx.get("source"), ctx.get("actual"), ctx.get("transport")) != (
-            1920, 1080, 30, FRAMES, "desktop-motion-nv12-v1" if scene in HELD_OUT else "desktop-nv12-v1",
+            1920, 1080, 30, FRAMES, source,
             policy, transport_name(link_kbps)):
         raise ValueError("unexpected actual workload")
     if (any(isinstance(n, bool) or not isinstance(n, (int, float)) or not math.isfinite(n) or n < 0 for n in v.values())
@@ -100,10 +108,15 @@ def validate_sample(sample, scene, policy, resources=None, link_kbps=None, refer
     if policy in VIEWPORT:
         counts = ("moving_inputs", "uncertain_inputs", "shifted_decoded_frames", "exact_updates",
                   "sampled_updates", "transmitted_updates", "spatial_keys", "replaced_video_keys")
-        if (not isinstance(viewport, dict) or viewport.get("format") != "MVP1"
+        expected_format = "MVP1+MVR1" if policy in REGIONAL else "MVP1"
+        if (not isinstance(viewport, dict) or viewport.get("format") != expected_format
                 or any(type(viewport.get(k)) is not int or not 0 <= viewport[k] <= FRAMES for k in counts)):
             raise ValueError("invalid viewport evidence")
         patches, keys = viewport["transmitted_updates"], viewport["spatial_keys"]
+        if policy in REGIONAL:
+            check_regions(viewport, patches, FRAMES)
+        elif "regional" in viewport:
+            raise ValueError("regional field reported without the negotiated format")
         nominal = 500_000 if policy.endswith("-500k") else 8_000_000
         update_budget = nominal * 7 // (80 * 30)
         key_budget = nominal // 32 if policy.endswith("-500k") else None
@@ -119,7 +132,10 @@ def validate_sample(sample, scene, policy, resources=None, link_kbps=None, refer
         if viewport.get("update_budget_bytes") != update_budget or viewport.get("key_budget_bytes") != key_budget:
             raise ValueError("viewport byte budgets disagree with selected policy and link")
         steps = viewport.get("spatial_key_steps")
-        if (not isinstance(steps, dict) or any(k not in {"4","6","8","10","12","16","24"}
+        key_steps = {"4","6","8","10","12","16","24"}
+        if policy in REGIONAL:
+            key_steps.update(("32","48","64"))
+        if (not isinstance(steps, dict) or any(k not in key_steps
                 or type(n) is not int or n <= 0 for k,n in steps.items()) or sum(steps.values()) != keys
                 or viewport["replaced_video_keys"] > keys or keys > v["keyframes"]
                 or viewport["exact_updates"] + viewport["sampled_updates"] != patches
@@ -129,7 +145,7 @@ def validate_sample(sample, scene, policy, resources=None, link_kbps=None, refer
                 or (scene in ("motion", "color-pan") and viewport["moving_inputs"] < 0.95 * FRAMES)
                 or (scene == "motion" and patches < 0.90 * FRAMES)
                 or (scene == "color-pan" and not patches)
-                or (scene == "independent-windows" and (patches or viewport["moving_inputs"]))):
+                or (scene == "independent-windows" and policy not in REGIONAL and (patches or viewport["moving_inputs"]))):
             raise ValueError("viewport modes, references or motion evidence disagree")
         custom = patches + keys
         mode_frames = dict(Desktop=v["desktop_frames"], H264=v["h264_frames"], MotionPatch=patches, SpatialKey=keys)
@@ -195,6 +211,43 @@ def validate_sample(sample, scene, policy, resources=None, link_kbps=None, refer
                     or not 120 <= ctx["mode_changes"][1]["source_frame"] < 180
                     or ctx["mode_changes"][-1]["source_frame"] != 180))):
             raise ValueError("native codec identity, callback timestamp, frame count or scene switch invalid")
+    if scene == LAYERED:
+        samples = v["overlay_trail_samples"]
+        maximum = trail_sample_count(int(v.get("initial_no_picture_frames",0)))
+        if (samples <= 0 or samples != int(samples) or samples > maximum
+                or (policy in NATIVE and samples != maximum)):
+            raise ValueError("missing samples from the exposed overlay trail")
+
+
+def trail_sample_count(first_picture):
+    def position(i):
+        return 40 + (i * 11) % (1920 - 160), 28 + (i * 5) % (1080 - 96)
+    count = 0
+    for i in range(first_picture,FRAMES):
+        x,y = position(i)
+        for lag in (1,3,6):
+            if i >= lag:
+                ox,oy = position(i-lag)
+                count += sum(not (x <= px < x+64 and y <= py < y+16)
+                             for py in range(oy+2,oy+16,4) for px in range(ox+2,ox+64,4))
+    return count
+
+
+def check_regions(viewport, patches, frames):
+    r = viewport.get("regional")
+    names = ("detected_inputs","sent_updates","decoded_updates","largest_field_bytes","max_vectors","budget_fallbacks",
+             "repair_keys","compressed_fields")
+    if not isinstance(r,dict) or any(type(r.get(k)) is not int or r[k]<0 for k in names):
+        raise ValueError("incomplete regional motion evidence")
+    sent = r["sent_updates"]
+    tiles = r.get("tile_counts")
+    if (r.get("reference_format") != "MVK2" or sent != r["decoded_updates"] or sent > patches or r["detected_inputs"] >= frames
+            or sent+r["budget_fallbacks"] > r["detected_inputs"]
+            or r["compressed_fields"]>sent or r["repair_keys"]>min(r["budget_fallbacks"],viewport["spatial_keys"])
+            or not isinstance(tiles,list) or len(tiles)!=3 or any(type(n) is not int or n<0 for n in tiles)
+            or sum(tiles)!=sent or (not sent and (r["max_vectors"] or r["largest_field_bytes"]))
+            or (sent and (not 2<=r["max_vectors"]<=8 or not 0<r["largest_field_bytes"]<viewport.get("largest_update_bytes",0)))):
+        raise ValueError("motion field counts, limits or delivered updates disagree")
 
 
 def digest(path):
@@ -207,7 +260,7 @@ def transport_name(link_kbps):
 
 def metadata(args):
     probe = ROOT / "crates/mrd-codec-desktop"
-    files = [ROOT / CORPUS, ROOT / MOTION_CORPUS, Path(__file__).resolve(), ROOT / "Cargo.lock",
+    files = [ROOT / CORPUS, ROOT / MOTION_CORPUS, ROOT / LAYERED_CORPUS, Path(__file__).resolve(), ROOT / "Cargo.lock",
              ROOT / "crates/mrd-transport-quic-quinn/src/lib.rs", probe / "Cargo.toml",
              *sorted(probe.rglob("*.rs")), *sorted((ROOT / "crates/mrd-encode-openh264/src").glob("*.rs"))]
     if set(args.policies).intersection(NATIVE):
@@ -237,7 +290,8 @@ def metadata(args):
                     **({"link_kbps": args.link_kbps, "reference_keys": args.reference_keys} if args.link_kbps is not None else {}),
                     "corpus_sha256": digest(ROOT / CORPUS), "rustc": rustc, "build_flags": build_flags,
                     **({"motion_corpus_sha256": digest(ROOT / MOTION_CORPUS)}
-                       if set(args.scenes).intersection(HELD_OUT) else {})},
+                       if set(args.scenes).intersection(HELD_OUT) else {}),
+                    **({"layered_corpus_sha256":digest(ROOT/LAYERED_CORPUS)} if LAYERED in args.scenes else {})},
     }
 
 
@@ -247,10 +301,13 @@ def validate_report(r):
             or not set(opts["scenes"]) <= set(SCENES) or not set(opts["policies"]) <= set(POLICIES)):
         raise ValueError("unsupported desktop measurement contract")
     resources = r["metadata"]["host"]["platform"] != "win32"
-    if set(opts["scenes"]).intersection(HELD_OUT):
-        fingerprint = opts.get("motion_corpus_sha256")
+    corpus_contracts = [(set(HELD_OUT), "motion_corpus_sha256", MOTION_CORPUS), ({LAYERED},"layered_corpus_sha256",LAYERED_CORPUS)]
+    for scenes,key,path in corpus_contracts:
+        if not scenes.intersection(opts["scenes"]):
+            continue
+        fingerprint = opts.get(key)
         if (not isinstance(fingerprint,str) or len(fingerprint)!=64 or any(c not in "0123456789abcdef" for c in fingerprint)
-                or fingerprint != r["metadata"].get("probe_source_sha256",{}).get(MOTION_CORPUS)):
+                or fingerprint != r["metadata"].get("probe_source_sha256",{}).get(path)):
             raise ValueError("missing or inconsistent motion corpus digest")
     if opts.get("link_kbps") is not None and (opts.get("transport") != transport_name(opts["link_kbps"])
                                               or type(opts.get("reference_keys")) is not bool):
@@ -325,18 +382,27 @@ def office_failures(report, budget):
     return failures
 
 
-def evaluate(report, baseline, limit, budget, video_budget=None, max_timeline_mse=None):
+def evaluate(report, baseline, limit, budget, video_budget=None, max_timeline_mse=None, max_trail_mse=None):
     result = {"gate_failures": []}
     try:
         validate_report(report)
-        for label, ceiling in (("video_udp_budget_kbps", video_budget), ("max_timeline_luma_mse", max_timeline_mse)):
+        for label, ceiling in (("video_udp_budget_kbps", video_budget), ("max_timeline_luma_mse", max_timeline_mse),
+                               ("max_trail_luma_mse",max_trail_mse)):
             if ceiling is not None:
                 if isinstance(ceiling, bool) or not isinstance(ceiling,(float,int)) or not math.isfinite(ceiling) or ceiling < 0:
                     raise ValueError(f"invalid {label}")
                 result[label] = ceiling
         measured_video = False
         for sample in report["samples"]:
-            policy = sample["scenario"].split(".")[-1]
+            _,scene,policy = sample["scenario"].split(".")
+            if scene==LAYERED and max_trail_mse is not None:
+                trail=next(m["value"] for m in sample["metrics"] if m["name"]=="overlay_trail_luma_mse")
+                if trail>max_trail_mse:
+                    result["gate_failures"].append(f"{sample['scenario']} run {sample['run']} · overlay_trail_luma_mse {trail:.2f} > {max_trail_mse:g}")
+            if policy in REGIONAL and scene in ("independent-windows",LAYERED):
+                measured=sample["context"]["viewport"]["regional"]["decoded_updates"]
+                if measured<0.90*FRAMES:
+                    result["gate_failures"].append(f"{sample['scenario']} run {sample['run']} · {measured}/{FRAMES} regional updates")
             if policy in NATIVE:
                 v = {m["name"]: m["value"] for m in sample["metrics"]}
                 if (v["decoded_frames"] != FRAMES or v["observed_decode_fps"] < 29.5
@@ -356,6 +422,8 @@ def evaluate(report, baseline, limit, budget, video_budget=None, max_timeline_ms
                                                            f"{v[metric]:.2f} > {ceiling:g}")
         if not measured_video and (video_budget is not None or max_timeline_mse is not None):
             raise ValueError("video bandwidth and quality gates require measured video or viewport updates")
+        if max_trail_mse is not None and LAYERED not in report["metadata"]["options"]["scenes"]:
+            raise ValueError("trail quality gate requires layered-panes")
         if budget is not None:
             if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(budget) or budget <= 0:
                 raise ValueError("invalid stored office bandwidth budget")
@@ -464,6 +532,17 @@ def render(report):
             steps = "，".join(f"{k}×{n}" for k,n in vp["spatial_key_steps"].items()) or "—"
             lines.append(f"| {sample['scenario']} | {sample['run']} | {vp['moving_inputs']} | "
                          f"{vp['exact_updates']} / {vp['sampled_updates']} | {steps} | {marks} |")
+    regional_rows=[s for s in viewport_rows if "regional" in s["context"]["viewport"]]
+    if regional_rows:
+        lines.extend(["","## 分区运动与遮挡","",
+                      "| 场景及策略 | 轮次 | 分区更新帧 | 最多位移方向 | 最大位移表 B | 32 / 64 / 128 像素块帧数 | 预算恢复帧 | 旧标记区域 Y 误差 |",
+                      "|---|---:|---:|---:|---:|---|---:|---:|"])
+        for sample in regional_rows:
+            r=sample["context"]["viewport"]["regional"]
+            trail=next((f"{m['value']:.2f}" for m in sample["metrics"] if m["name"]=="overlay_trail_luma_mse"),"—")
+            tiles=" / ".join(map(str,r["tile_counts"]))
+            lines.append(f"| {sample['scenario']} | {sample['run']} | {r['decoded_updates']} | {r['max_vectors']} | "
+                         f"{r['largest_field_bytes']} | {tiles} | {r['repair_keys']} | {trail} |")
     mixed = [s for s in report["samples"] if s["status"] == "measured"
              and s["scenario"] in {f"desktop.mixed.{p}" for p in ADAPTIVE}]
     if mixed:
@@ -514,6 +593,7 @@ def main(argv=None):
     parser.add_argument("--office-udp-kbps", type=float, help="maximum median for adaptive static, typing and scroll")
     parser.add_argument("--video-udp-kbps", type=float, help="maximum trial-average forward UDP Kbps for video or viewport updates")
     parser.add_argument("--max-timeline-luma-mse", type=float, help="maximum timeline luma MSE for video or viewport updates")
+    parser.add_argument("--max-trail-luma-mse", type=float, help="maximum exposed overlay trail luma MSE on layered-panes")
     parser.add_argument("--render", type=Path)
     parser.add_argument("--check-report", type=Path, help="validate saved trials and apply gates without rebuilding")
     parser.add_argument("--compare-policies", nargs=2, metavar=("REFERENCE","CANDIDATE"), choices=POLICIES,
@@ -534,7 +614,7 @@ def main(argv=None):
         parser.error("invalid repeat, duplicate cases or invalid regression threshold")
     if args.office_udp_kbps is not None and (not math.isfinite(args.office_udp_kbps) or args.office_udp_kbps <= 0):
         parser.error("office budget must be finite and positive")
-    for value in (args.video_udp_kbps, args.max_timeline_luma_mse):
+    for value in (args.video_udp_kbps, args.max_timeline_luma_mse,args.max_trail_luma_mse):
         if value is not None and (not math.isfinite(value) or value < 0):
             parser.error("video bandwidth and quality limits must be finite and nonnegative")
     if args.check_report:
@@ -543,7 +623,8 @@ def main(argv=None):
             budget = args.office_udp_kbps if args.office_udp_kbps is not None else saved.get("office_udp_budget_kbps")
             video_budget = args.video_udp_kbps if args.video_udp_kbps is not None else saved.get("video_udp_budget_kbps")
             quality_limit = args.max_timeline_luma_mse if args.max_timeline_luma_mse is not None else saved.get("max_timeline_luma_mse")
-            receipt = evaluate(saved, args.baseline, args.max_regression_pct, budget, video_budget, quality_limit)
+            trail_limit = args.max_trail_luma_mse if args.max_trail_luma_mse is not None else saved.get("max_trail_luma_mse")
+            receipt = evaluate(saved, args.baseline, args.max_regression_pct, budget, video_budget, quality_limit,trail_limit)
             receipt["report_sha256"] = digest(args.check_report)
             if args.compare_policies:
                 receipt["paired_comparison"] = paired_policies(saved, *args.compare_policies)
@@ -567,7 +648,7 @@ def main(argv=None):
         report["samples"].append({"case": "setup", "status": "failed", "reason": str(error)})
     report["summary"] = perf.aggregate(report["samples"])
     report.update(evaluate(report, args.baseline, args.max_regression_pct, args.office_udp_kbps,
-                           args.video_udp_kbps, args.max_timeline_luma_mse))
+                           args.video_udp_kbps, args.max_timeline_luma_mse,args.max_trail_luma_mse))
     perf.persist(output, report, render)
     print(output / "report.md", flush=True)
     return int(not report["passed"])

@@ -55,17 +55,32 @@ fn sparse_records_round_trip_both_planes_and_fail_atomically() {
         assert!(reader.apply(size, &mut previous, 1, &payload).is_err());
         assert_eq!(previous, old);
     }
-    let (step, key) = writer.spatial_key(size, &old, 1000).unwrap().unwrap();
+    let (step, key) = writer
+        .spatial_key(size, &old, 1000, patch::KeyFilter::Blocks)
+        .unwrap()
+        .unwrap();
     let mut frame = vec![0; size.frame_len()];
     reader
-        .spatial_key(size, &mut frame, usize::from(step), &key)
+        .spatial_key(
+            size,
+            &mut frame,
+            usize::from(step),
+            &key,
+            patch::KeyFilter::Blocks,
+        )
         .unwrap();
     assert!(frame.iter().all(|v| *v == 72));
     let mut extra = key.clone();
     extra.extend_from_slice(&key);
     let retained = frame.clone();
     assert!(reader
-        .spatial_key(size, &mut frame, usize::from(step), &extra)
+        .spatial_key(
+            size,
+            &mut frame,
+            usize::from(step),
+            &extra,
+            patch::KeyFilter::Blocks
+        )
         .is_err());
     assert_eq!(frame, retained);
 }

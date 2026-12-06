@@ -11,8 +11,11 @@ const HEADER: usize = 8;
 const DELTA_MAGIC: &[u8; 4] = b"MVD1";
 const DELTA_HEADER: usize = 21;
 const KEY_MAGIC: &[u8; 4] = b"MVK1";
+const LINEAR_KEY_MAGIC: &[u8; 4] = b"MVK2";
 const KEY_HEADER: usize = 17;
 mod patch;
+mod regions;
+pub use regions::RegionalStats;
 #[cfg(test)]
 mod tests;
 const SEARCH: i32 = 24;
@@ -189,7 +192,7 @@ fn rotate_nv12(
 pub struct StabilizedEncoder {
     size: Nv12Size,
     inner: HybridEncoder,
-    previous_luma: Vec<u8>,
+    previous_input: Vec<u8>,
     stable: CapturedFrame,
     origin: Origin,
     hint: Shift,
@@ -204,6 +207,8 @@ pub struct StabilizedEncoder {
     key_budget: Option<usize>,
     link_key_limit: Option<usize>,
     pub replaced_video_keys: usize,
+    regions: Option<regions::Encoder>,
+    region_active: bool,
 }
 
 pub struct ViewportUnit {
@@ -211,6 +216,37 @@ pub struct ViewportUnit {
     pub mode: Mode,
     pub is_keyframe: bool,
     pub codec_bytes: usize,
+}
+
+fn spatial_unit(
+    size: Nv12Size,
+    origin: Origin,
+    pts: u64,
+    step: u8,
+    compressed: Vec<u8>,
+    filter: patch::KeyFilter,
+) -> ViewportUnit {
+    let codec_bytes = KEY_HEADER + compressed.len();
+    let mut bytes = Vec::with_capacity(HEADER + codec_bytes);
+    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(&(origin.x as u16).to_le_bytes());
+    bytes.extend_from_slice(&(origin.y as u16).to_le_bytes());
+    bytes.extend_from_slice(if filter == patch::KeyFilter::Linear {
+        LINEAR_KEY_MAGIC
+    } else {
+        KEY_MAGIC
+    });
+    bytes.extend_from_slice(&(size.width as u16).to_le_bytes());
+    bytes.extend_from_slice(&(size.height as u16).to_le_bytes());
+    bytes.extend_from_slice(&pts.to_le_bytes());
+    bytes.push(step);
+    bytes.extend(compressed);
+    ViewportUnit {
+        bytes,
+        mode: Mode::SpatialKey,
+        is_keyframe: true,
+        codec_bytes,
+    }
 }
 
 impl StabilizedEncoder {
@@ -226,7 +262,7 @@ impl StabilizedEncoder {
         Ok(Self {
             size,
             inner,
-            previous_luma: Vec::new(),
+            previous_input: Vec::new(),
             stable: CapturedFrame::from_cpu(
                 size.width,
                 size.height,
@@ -247,11 +283,102 @@ impl StabilizedEncoder {
             key_budget: None,
             link_key_limit: None,
             replaced_video_keys: 0,
+            regions: None,
+            region_active: false,
         })
     }
 
     pub fn inner(&self) -> &HybridEncoder {
         &self.inner
+    }
+    /// Both peers must enable this optional field extension before the first input.
+    pub fn enable_regional_motion(&mut self) -> Result<(), CodecError> {
+        if self.last_pts.is_some() {
+            return Err(CodecError::Invalid("regional profile already started"));
+        }
+        if self.regions.is_none() {
+            self.regions = Some(regions::Encoder::new(self.size)?);
+        }
+        Ok(())
+    }
+    pub fn regional_stats(&self) -> Option<&RegionalStats> {
+        self.regions.as_ref().map(|r| &r.stats)
+    }
+
+    fn remember(&mut self, frame: &CapturedFrame) {
+        self.previous_input.clear();
+        let len = if self.regions.is_some() {
+            frame.data.len()
+        } else {
+            self.size.width * self.size.height
+        };
+        self.previous_input.extend_from_slice(&frame.data[..len]);
+        self.last_pts = Some(frame.timestamp_us);
+    }
+
+    fn try_regional(
+        &mut self,
+        frame: &CapturedFrame,
+        force_key: bool,
+    ) -> Result<Option<ViewportUnit>, CodecError> {
+        let key_budget = self.budgets().1;
+        let Some(r) = &mut self.regions else {
+            return Ok(None);
+        };
+        let Some(base) = self.ref_pts.filter(|pts| Some(*pts) == self.last_pts) else {
+            return Ok(None);
+        };
+        let size = self.size;
+        if !r.detect(size, &self.previous_input, &frame.data) {
+            return Ok(None);
+        }
+        let age = frame.timestamp_us - self.last_key;
+        let refresh = force_key || age >= super::REFRESH_US;
+        let patch = if refresh {
+            None
+        } else {
+            r.encode(size, &self.previous_input, frame, base, &mut self.updates)?
+        };
+        let unit = if let Some(unit) = patch {
+            unit
+        } else {
+            let Some(burst) = key_budget else {
+                return Ok(None);
+            };
+            // Repeated repairs fit an ordinary update. A separate burst is
+            // available after one second, on periodic refresh or on request.
+            let budget = if refresh || age >= 1_000_000 {
+                burst
+            } else {
+                self.updates.budget().min(burst)
+            };
+            let filter = patch::KeyFilter::Linear;
+            let Some((step, bytes)) =
+                self.updates
+                    .spatial_key(size, &frame.data, budget, filter)?
+            else {
+                return Ok(None);
+            };
+            self.last_key = frame.timestamp_us;
+            self.last_canvas.clear();
+            self.last_canvas.extend_from_slice(&frame.data);
+            r.stats.repair_keys += usize::from(!refresh);
+            spatial_unit(
+                size,
+                Origin::default(),
+                frame.timestamp_us,
+                step,
+                bytes,
+                filter,
+            )
+        };
+        self.region_active = !unit.is_keyframe;
+        self.in_updates = true;
+        self.origin = Origin::default();
+        self.hint = (0, 0);
+        self.ref_pts = Some(frame.timestamp_us);
+        self.remember(frame);
+        Ok(Some(unit))
     }
     /// Allow an independently decodable spatial reference within a single burst.
     pub fn set_spatial_key_budget(&mut self, bytes: usize) {
@@ -296,10 +423,17 @@ impl StabilizedEncoder {
         {
             return Err(CodecError::Invalid("viewport source or timestamp").into());
         }
+        if let Some(unit) = self.try_regional(frame, force_key)? {
+            return Ok(Some(unit));
+        }
+        if self.region_active && self.last_pts == self.ref_pts {
+            self.inner.probe_desktop_on_next_input();
+        }
+        let force_key = force_key || self.region_active;
         let previously_panning = self.in_updates && self.hint != (0, 0);
         let y = &frame.data[..size.width * size.height];
         if self.last_pts.is_some() {
-            if let Some(shift) = find_shift(size, &self.previous_luma, y, self.hint) {
+            if let Some(shift) = find_shift(size, &self.previous_input[..y.len()], y, self.hint) {
                 self.hint = shift;
                 self.origin.step(size, shift);
                 self.moving_inputs += usize::from(shift != (0, 0));
@@ -309,9 +443,7 @@ impl StabilizedEncoder {
                 self.hint = (0, 0);
             }
         }
-        self.previous_luma.clear();
-        self.previous_luma.extend_from_slice(y);
-        self.last_pts = Some(frame.timestamp_us);
+        self.remember(frame);
         let input = if self.origin == Origin::default() {
             frame
         } else {
@@ -380,30 +512,30 @@ impl StabilizedEncoder {
                     u.mode == BaseMode::H264 && u.is_keyframe && HEADER + u.bytes.len() > budget
                 });
             if next_key || replace_video || (cut_after_pan && native.is_none()) {
+                let filter = if self.regions.is_some() {
+                    patch::KeyFilter::Linear
+                } else {
+                    patch::KeyFilter::Blocks
+                };
                 if let Some((step, compressed)) =
-                    self.updates.spatial_key(size, &input.data, budget)?
+                    self.updates
+                        .spatial_key(size, &input.data, budget, filter)?
                 {
-                    let codec_bytes = KEY_HEADER + compressed.len();
-                    let mut bytes = Vec::with_capacity(HEADER + codec_bytes);
-                    prefix(&mut bytes);
-                    bytes.extend_from_slice(KEY_MAGIC);
-                    bytes.extend_from_slice(&(size.width as u16).to_le_bytes());
-                    bytes.extend_from_slice(&(size.height as u16).to_le_bytes());
-                    bytes.extend_from_slice(&frame.timestamp_us.to_le_bytes());
-                    bytes.push(step);
-                    bytes.extend(compressed);
                     self.in_updates = true;
+                    self.region_active = false;
                     self.last_key = frame.timestamp_us;
                     self.ref_pts = Some(frame.timestamp_us);
                     self.last_canvas.clear();
                     self.last_canvas.extend_from_slice(&input.data);
                     self.replaced_video_keys += usize::from(replace_video);
-                    return Ok(Some(ViewportUnit {
-                        bytes,
-                        mode: Mode::SpatialKey,
-                        is_keyframe: true,
-                        codec_bytes,
-                    }));
+                    return Ok(Some(spatial_unit(
+                        size,
+                        self.origin,
+                        frame.timestamp_us,
+                        step,
+                        compressed,
+                        filter,
+                    )));
                 }
             }
         }
@@ -417,6 +549,7 @@ impl StabilizedEncoder {
             return Err(CodecError::NeedKeyframe.into());
         }
         self.in_updates = false;
+        self.region_active = false;
         if unit.is_keyframe {
             self.last_key = frame.timestamp_us;
         }
@@ -449,6 +582,8 @@ pub struct StabilizedDecoder {
     pub exact_updates: usize,
     pub sampled_updates: usize,
     pub spatial_key_steps: std::collections::BTreeMap<u8, usize>,
+    regions: Option<regions::Decoder>,
+    region_active: bool,
 }
 
 pub struct ViewportPicture<'a> {
@@ -475,15 +610,59 @@ impl StabilizedDecoder {
             exact_updates: 0,
             sampled_updates: 0,
             spatial_key_steps: Default::default(),
+            regions: None,
+            region_active: false,
         })
     }
     pub fn inner(&self) -> &HybridDecoder {
         &self.inner
     }
+    pub fn enable_regional_motion(&mut self) -> Result<(), CodecError> {
+        if self.last_pts.is_some() {
+            return Err(CodecError::Invalid("regional profile already started"));
+        }
+        if self.regions.is_none() {
+            self.regions = Some(regions::Decoder::new(self.size)?);
+        }
+        Ok(())
+    }
+    pub fn decoded_regional_updates(&self) -> usize {
+        self.regions.as_ref().map_or(0, |r| r.frames)
+    }
     pub fn flush_is_empty(&mut self) -> Result<bool, HybridError> {
         Ok(self.inner.flush_video()?.is_empty())
     }
     pub fn decode(&mut self, wire: &[u8]) -> Result<Option<ViewportPicture<'_>>, HybridError> {
+        if wire.starts_with(regions::MAGIC) {
+            let r = self
+                .regions
+                .as_mut()
+                .ok_or(CodecError::Invalid("regional format not selected"))?;
+            if !matches!(
+                self.last_mode,
+                Some(Mode::MotionPatch | Mode::SpatialKey | Mode::H264)
+            ) {
+                return Err(CodecError::NeedKeyframe.into());
+            }
+            let (pts, step) = r.decode(
+                self.size,
+                &mut self.output,
+                self.last_pts,
+                wire,
+                &mut self.updates,
+            )?;
+            self.last_pts = Some(pts);
+            self.last_mode = Some(Mode::MotionPatch);
+            self.region_active = true;
+            self.exact_updates += usize::from(step == 1);
+            self.sampled_updates += usize::from(step != 1);
+            return Ok(Some(ViewportPicture {
+                timestamp_us: pts,
+                nv12: &self.output,
+                mode: Mode::MotionPatch,
+                native_timestamp: None,
+            }));
+        }
         if wire.len() <= HEADER
             || wire.len() > self.size.max_packet_len() + HEADER + 13
             || &wire[..4] != MAGIC
@@ -499,7 +678,8 @@ impl StabilizedDecoder {
             return Err(CodecError::Geometry.into());
         }
         let body = &wire[HEADER..];
-        let (pts, mode, native_timestamp) = if body.starts_with(KEY_MAGIC) {
+        let linear = body.starts_with(LINEAR_KEY_MAGIC) && self.regions.is_some();
+        let (pts, mode, native_timestamp) = if body.starts_with(KEY_MAGIC) || linear {
             if body.len() <= KEY_HEADER
                 || u16::from_le_bytes([body[4], body[5]]) as usize != size.width
                 || u16::from_le_bytes([body[6], body[7]]) as usize != size.height
@@ -516,6 +696,11 @@ impl StabilizedDecoder {
                 &mut self.canvas,
                 usize::from(step),
                 &body[KEY_HEADER..],
+                if linear {
+                    patch::KeyFilter::Linear
+                } else {
+                    patch::KeyFilter::Blocks
+                },
             )?;
             *self.spatial_key_steps.entry(step).or_default() += 1;
             (pts, Mode::SpatialKey, None)
@@ -525,7 +710,8 @@ impl StabilizedDecoder {
             }
             let base = u64::from_le_bytes(body[4..12].try_into().unwrap());
             let pts = u64::from_le_bytes(body[12..20].try_into().unwrap());
-            if self.last_pts != Some(base)
+            if self.region_active
+                || self.last_pts != Some(base)
                 || pts <= base
                 || !matches!(
                     self.last_mode,
@@ -605,6 +791,7 @@ impl StabilizedDecoder {
         self.shifted_outputs += usize::from(origin != Origin::default());
         self.last_pts = Some(pts);
         self.last_mode = Some(mode);
+        self.region_active = false;
         Ok(Some(ViewportPicture {
             timestamp_us: pts,
             nv12: &self.output,
