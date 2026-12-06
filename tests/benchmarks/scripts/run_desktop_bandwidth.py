@@ -35,9 +35,11 @@ BASE_METRICS = {
 }
 
 
-def validate_sample(sample, scene, policy):
+def validate_sample(sample, scene, policy, resources=None):
     contracts = {name: signature for signature, names in BASE_METRICS.items() for name in names}
-    if os.name == "posix":
+    if resources is None:
+        resources = os.name == "posix"
+    if resources:
         contracts.update(fixture_cpu=("%_one_core", "lower"), fixture_peak_rss=("MiB", "lower"))
     if scene == "typing":
         contracts.update(correct_glyphs=("glyphs", "higher"), glyph_errors=("samples", "lower"))
@@ -54,6 +56,7 @@ def validate_sample(sample, scene, policy):
             or v["source_frames"] != FRAMES or v["received_frames"] != v["encoded_frames"]
             or not 0 < v["decoded_frames"] <= v["received_frames"] <= FRAMES
             or not 0 < v["codec_bytes"] <= v["forward_udp_bytes"]
+            or not math.isclose(v["codec_bytes"] * 8 / (FRAMES / 30) / 1000, v["codec_rate"])
             or not math.isclose(v["forward_udp_bytes"] * 8 / (FRAMES / 30) / 1000, v["forward_udp_rate"])
             or not 0 < v["keyframes"] <= v["encoded_frames"]
             or not math.isclose(v["observed_decode_fps"] * v["wall_seconds"], v["decoded_frames"])
@@ -108,30 +111,71 @@ def metadata(args):
     }
 
 
-def strict_compare(report, previous, limit):
-    def signatures(r):
-        opts = r["metadata"]["options"]
-        expected = {(f"desktop.{s}.{p}", n) for s in opts["scenes"] for p in opts["policies"]
-                    for n in range(1, opts["repeat"] + 1)}
-        measured = [(s.get("scenario"), s.get("run")) for s in r["samples"] if s["status"] == "measured"]
-        if (not expected or len(measured) != len(r["samples"])
-                or set(measured) != expected or len(measured) != len(expected)):
-            raise ValueError("baseline comparison needs complete, unique trials for each scene and policy")
-        for s in r["samples"]:
-            _, scene, policy = s["scenario"].split(".")
-            validate_sample(s, scene, policy)
-        recomputed = perf.aggregate(r["samples"])
-        if r["summary"] != recomputed:
-            raise ValueError("stored summary disagrees with measured trials")
-        return [(row["case"], row["scenario"], row["metric"], row["unit"], row["direction"])
-                for row in recomputed]
+def validate_report(r):
+    opts = r["metadata"]["options"]
+    if (r["schema_version"] != 1 or opts.get("suite") != SUITE
+            or not set(opts["scenes"]) <= set(SCENES) or not set(opts["policies"]) <= set(POLICIES)):
+        raise ValueError("unsupported desktop measurement contract")
+    resources = r["metadata"]["host"]["platform"] != "win32"
+    expected = {(f"desktop.{s}.{p}", n) for s in opts["scenes"] for p in opts["policies"]
+                for n in range(1, opts["repeat"] + 1)}
+    measured = [(s.get("scenario"), s.get("run")) for s in r["samples"] if s["status"] == "measured"]
+    if (not expected or len(measured) != len(r["samples"])
+            or set(measured) != expected or len(measured) != len(expected)):
+        raise ValueError("baseline comparison needs complete, unique trials for each scene and policy")
+    for s in r["samples"]:
+        _, scene, policy = s["scenario"].split(".")
+        validate_sample(s, scene, policy, resources=resources)
+    recomputed = perf.aggregate(r["samples"])
+    if r["summary"] != recomputed:
+        raise ValueError("stored summary disagrees with measured trials")
+    return [(row["case"], row["scenario"], row["metric"], row["unit"], row["direction"])
+            for row in recomputed]
 
-    if signatures(report) != signatures(previous):
+
+def strict_compare(report, previous, limit):
+    if validate_report(report) != validate_report(previous):
         raise ValueError("baseline changed the set of metrics or their units or directions")
     comparison = perf.compare(report, previous, limit)
     if not comparison or any(c["status"] == "different_actual_workload" for c in comparison):
         raise ValueError("baseline has no complete comparison for this workload")
     return comparison
+
+
+def office_failures(report, budget):
+    scenarios = {f"desktop.{s}.adaptive" for s in ("static", "typing", "scroll")}
+    rates = {r["scenario"]: r["median"] for r in report["summary"]
+             if r["scenario"] in scenarios and r["metric"] == "forward_udp_rate"}
+    if rates.keys() != scenarios:
+        return ["office gate requires measured adaptive static, typing and scroll trials"]
+    failures = [f"{name} UDP {rate:.1f} > {budget:g} Kbps" for name, rate in rates.items() if rate > budget]
+    for s in report["samples"]:
+        if s.get("scenario") in scenarios and s["status"] == "measured":
+            v = {m["name"]: m["value"] for m in s["metrics"]}
+            if v["observed_decode_fps"] < 29.5 or v["on_time_frames"] < 0.95 * FRAMES:
+                failures.append(f"{s['scenario']} run {s['run']} · {v['observed_decode_fps']:.2f} fps"
+                                f" · {v['on_time_frames']:g}/{FRAMES} frames on time")
+    return failures
+
+
+def evaluate(report, baseline, limit, budget):
+    result = {"gate_failures": []}
+    try:
+        validate_report(report)
+        if budget is not None:
+            if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(budget) or budget <= 0:
+                raise ValueError("invalid stored office bandwidth budget")
+            result["office_udp_budget_kbps"] = budget
+            result["gate_failures"].extend(office_failures(report, budget))
+        if baseline:
+            previous = json.loads(baseline.read_text(encoding="utf-8"))
+            result["baseline_sha256"] = digest(baseline)
+            result["comparison"] = strict_compare(report, previous, limit)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        result["gate_failures"].append(str(error))
+    result["passed"] = not result["gate_failures"] and not any(
+        r["status"] == "regression" for r in result.get("comparison", []))
+    return result
 
 
 def collect(args, output, report):
@@ -229,6 +273,7 @@ def main(argv=None):
     parser.add_argument("--max-regression-pct", type=float, default=15)
     parser.add_argument("--office-udp-kbps", type=float, help="maximum median for adaptive static, typing and scroll")
     parser.add_argument("--render", type=Path)
+    parser.add_argument("--check-report", type=Path, help="validate saved trials and apply gates without rebuilding")
     args = parser.parse_args(argv)
     if args.render:
         print(render(json.loads(args.render.read_text(encoding="utf-8"))), end="")
@@ -237,10 +282,20 @@ def main(argv=None):
             or len(set(args.policies)) != len(args.policies)
             or not math.isfinite(args.max_regression_pct) or args.max_regression_pct < 0):
         parser.error("invalid repeat, duplicate cases or invalid regression threshold")
+    if args.office_udp_kbps is not None and (not math.isfinite(args.office_udp_kbps) or args.office_udp_kbps <= 0):
+        parser.error("office budget must be finite and positive")
+    if args.check_report:
+        try:
+            saved = json.loads(args.check_report.read_text(encoding="utf-8"))
+            budget = args.office_udp_kbps if args.office_udp_kbps is not None else saved.get("office_udp_budget_kbps")
+            receipt = evaluate(saved, args.baseline, args.max_regression_pct, budget)
+            receipt["report_sha256"] = digest(args.check_report)
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            receipt = {"passed": False, "gate_failures": [str(error)]}
+        print(json.dumps(receipt, ensure_ascii=False, allow_nan=False))
+        return int(not receipt["passed"])
     if args.office_udp_kbps is not None and (
-        not math.isfinite(args.office_udp_kbps) or args.office_udp_kbps <= 0 or
-        "adaptive" not in args.policies or not {"static", "typing", "scroll"} <= set(args.scenes)
-    ):
+        "adaptive" not in args.policies or not {"static", "typing", "scroll"} <= set(args.scenes)):
         parser.error("office budget needs a positive rate and all three office scenes with adaptive")
     args.target_dir = args.target_dir.resolve()
     output = (args.output or ROOT / "target" / "desktop-bandwidth" /
@@ -252,22 +307,10 @@ def main(argv=None):
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         report["samples"].append({"case": "setup", "status": "failed", "reason": str(error)})
     report["summary"] = perf.aggregate(report["samples"])
-    if args.office_udp_kbps is not None:
-        report["office_udp_budget_kbps"] = args.office_udp_kbps
-        for r in report["summary"]:
-            if (r["scenario"] in {f"desktop.{s}.adaptive" for s in ("static", "typing", "scroll")}
-                    and r["metric"] == "forward_udp_rate" and r["median"] > args.office_udp_kbps):
-                report["gate_failures"].append(f"{r['scenario']} UDP {r['median']:.1f} > {args.office_udp_kbps:g} Kbps")
-    if args.baseline:
-        try:
-            previous = json.loads(args.baseline.read_text(encoding="utf-8"))
-            report["comparison"] = strict_compare(report, previous, args.max_regression_pct)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            report["gate_failures"].append(str(error))
+    report.update(evaluate(report, args.baseline, args.max_regression_pct, args.office_udp_kbps))
     perf.persist(output, report, render)
     print(output / "report.md", flush=True)
-    return int(bool(report["gate_failures"]) or any(s["status"] != "measured" for s in report["samples"]) or
-               any(c["status"] == "regression" for c in report.get("comparison", [])))
+    return int(not report["passed"])
 
 
 if __name__ == "__main__":

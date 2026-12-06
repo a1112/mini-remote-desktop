@@ -15,6 +15,8 @@ python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --offline \
   --scenes scroll --policies desktop-spans desktop --baseline target/scroll-reference/results.json
 ```
 
+已有多轮报告可直接交给 `--check-report 路径/results.json --office-udp-kbps 500`，也可同时提供 `--baseline`。该入口从原始试次重算汇总，输出带文件摘要的 JSON 回执。办公室门限要求三种场景的每轮实解码至少 29.5 fps，并且 95% 以上的帧在下一个采集时刻前解码完成。
+
 ## 输入与测量
 
 | 项目 | 约定 |

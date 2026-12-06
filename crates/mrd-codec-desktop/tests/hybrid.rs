@@ -15,6 +15,8 @@ fn picture_content_switches_modes_at_keys_and_resumes_exact_nv12() {
         CapturedFrame::from_cpu(w, h, FramePixelFormat::Nv12, 0, vec![96; size.frame_len()]);
     let mut seed = 20261206_u32;
     let mut modes = Vec::new();
+    let mut recoveries = Vec::new();
+    let mut need_recovery = false;
     for idx in 0..48 {
         frame.timestamp_us = idx * 1_000_000 / 30;
         if (8..24).contains(&idx) {
@@ -25,15 +27,21 @@ fn picture_content_switches_modes_at_keys_and_resumes_exact_nv12() {
         } else {
             frame.data.fill(96);
         }
-        let Some(unit) = enc.encode(&frame, idx == 44).unwrap() else {
+        if idx == 12 || idx == 44 {
+            dec = HybridDecoder::new(size).unwrap();
+            need_recovery = true;
+        }
+        let Some(unit) = enc.encode(&frame, idx == 12 || idx == 44).unwrap() else {
             continue;
         };
         if modes.last() != Some(&unit.mode) {
             assert!(unit.is_keyframe);
             modes.push(unit.mode);
         }
-        if idx == 44 {
+        if need_recovery {
             assert!(unit.is_keyframe);
+            recoveries.push(unit.mode);
+            need_recovery = false;
         }
         let image = dec.decode(&unit.bytes).unwrap().unwrap();
         assert_eq!(image.timestamp_us, frame.timestamp_us);
@@ -43,6 +51,7 @@ fn picture_content_switches_modes_at_keys_and_resumes_exact_nv12() {
         }
     }
     assert_eq!(modes, [Mode::Desktop, Mode::H264, Mode::Desktop]);
+    assert_eq!(recoveries, [Mode::H264, Mode::Desktop]);
     assert!(dec.flush_video().unwrap().is_empty());
 }
 

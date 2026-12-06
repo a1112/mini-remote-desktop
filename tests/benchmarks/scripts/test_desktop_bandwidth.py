@@ -1,6 +1,7 @@
 import copy
 import math
 import os
+import sys
 import unittest
 
 import run_desktop_bandwidth as bench
@@ -12,7 +13,7 @@ def trial():
     if os.name == "posix":
         contracts.update(fixture_cpu=("%_one_core", "lower"), fixture_peak_rss=("MiB", "lower"))
     values = dict(source_frames=240, encoded_frames=240, received_frames=240, decoded_frames=240,
-                  desktop_frames=240, h264_frames=0, keyframes=2, on_time_frames=240, codec_bytes=8000,
+                  desktop_frames=240, h264_frames=0, keyframes=2, on_time_frames=240, codec_bytes=8000, codec_rate=8,
                   forward_udp_bytes=10000, forward_udp_rate=10, luma_mse=0, chroma_mse=0,
                   observed_decode_fps=30, wall_seconds=8)
     return {"scenario": "desktop.static.adaptive", "case": "desktop", "run": 1, "status": "measured",
@@ -25,12 +26,26 @@ def trial():
 
 def report():
     sample = trial()
-    return {"schema_version": 1, "metadata": {"host": {"model": "test"}, "options": {
+    return {"schema_version": 1, "metadata": {"host": {"model": "test", "platform": sys.platform}, "options": {"suite": bench.SUITE,
         "repeat": 1, "scenes": ["static"], "policies": ["adaptive"], "corpus_sha256": "fixture"}},
         "samples": [sample], "summary": perf.aggregate([sample])}
 
 
 class DesktopReports(unittest.TestCase):
+    def test_office_budget_also_requires_realtime_delivery(self):
+        r = report()
+        for scene in ("typing", "scroll"):
+            sample = trial()
+            sample["scenario"] = f"desktop.{scene}.adaptive"
+            r["samples"].append(sample)
+        r["summary"] = perf.aggregate(r["samples"])
+        self.assertEqual(bench.office_failures(r, 500), [])
+        self.assertEqual(len(bench.office_failures(r, 5)), 3)
+        next(m for m in r["samples"][0]["metrics"] if m["name"] == "on_time_frames")["value"] = 227
+        self.assertEqual(len(bench.office_failures(r, 500)), 1)
+        r["summary"] = []
+        self.assertTrue(bench.office_failures(r, 500))
+
     def test_exact_baseline_and_regression(self):
         baseline = report()
         results = bench.strict_compare(baseline, baseline, 15)
