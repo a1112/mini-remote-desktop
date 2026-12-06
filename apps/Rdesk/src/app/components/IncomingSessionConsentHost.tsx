@@ -14,7 +14,7 @@ import type {
 import { IncomingSessionDialog } from "./IncomingSessionDialog";
 import { getTauriWindowLabel } from "../utils/tauriWindow";
 import { isTauriRuntime } from '../utils/runtime';
-import { recordConnectionClosed, recordConnectionSnapshot } from "../services/connectionHistoryService";
+import { createConnectionHistoryRecorder } from "../services/connectionHistoryService";
 import { AlertDialog, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogTitle } from "./ui/alert-dialog";
 import { Button } from "./ui/button";
 
@@ -52,6 +52,10 @@ export function IncomingSessionConsentHost() {
     let stopped = false;
     let timer: number | undefined;
     let cursor: string | null = null;
+    const history = createConnectionHistoryRecorder(async (sessionId) => {
+      const current = await ipcGetRemoteSession(sessionId);
+      return current.ok ? current.value : undefined;
+    }, () => stopped);
 
     const schedule = (delayMs: number) => {
       if (stopped) {
@@ -100,6 +104,7 @@ export function IncomingSessionConsentHost() {
         if (expires <= now) dismissedUntil.current.delete(key);
       }
       if (page.cursor_state === "reset_required") {
+        history.resetCursor();
         const authoritativePending = (page.pending_sessions ?? []).filter(
           snapshot => isPendingAttendedAgent(snapshot) && !dismissedUntil.current.has(requestKey(snapshot)),
         );
@@ -119,17 +124,6 @@ export function IncomingSessionConsentHost() {
       for (const envelope of page.events) {
         if (stopped) {
           continue;
-        }
-        if (envelope.event.kind === "media_changed" && envelope.event.state === "streaming") {
-          try {
-            const current = await ipcGetRemoteSession(envelope.session_id);
-            if (!stopped && current.ok) recordConnectionSnapshot(current.value, envelope.timestamp_ms);
-          } catch {
-            // A failed history lookup must not block consent handling.
-          }
-        }
-        if (envelope.event.kind === "session_closed") {
-          recordConnectionClosed(envelope.session_id, envelope.timestamp_ms);
         }
         if (
           envelope.event.kind === "consent_resolved" ||
@@ -169,6 +163,9 @@ export function IncomingSessionConsentHost() {
         enqueuePendingSession(snapshotResult.value);
       }
 
+      // History keeps its own bounded metadata retries while authorization advances its cursor.
+      void history.recordPage(page.events);
+      if (stopped) return;
       if (snapshotLookupFailed) {
         schedule(RETRY_AFTER_ERROR_MS);
         return;
@@ -189,6 +186,7 @@ export function IncomingSessionConsentHost() {
     void start();
     return () => {
       stopped = true;
+      history.dispose();
       if (timer !== undefined) {
         window.clearTimeout(timer);
       }

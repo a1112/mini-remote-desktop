@@ -1,6 +1,6 @@
 //! Background answer-side dispatcher for authenticated relay migration offers.
 
-use super::{RelayFailoverCoordinator, RelayMigrationOffer};
+use super::{RelayFailoverCoordinator, RelayMigrationOffer, RelayRecoveryOutcome};
 use crate::AppState;
 use std::sync::Arc;
 use tokio::{sync::oneshot, task::JoinSet};
@@ -32,6 +32,7 @@ pub fn spawn_relay_migration_responder(
     coordinator: Arc<RelayFailoverCoordinator>,
 ) -> ServiceRelayResponderTask {
     let mut inbound = app_state.relay_signaling.subscribe();
+    let app_state = Arc::downgrade(&app_state);
     let (shutdown, mut shutdown_requested) = oneshot::channel();
     let join = tokio::spawn(async move {
         let mut migrations = JoinSet::new();
@@ -47,8 +48,21 @@ pub fn spawn_relay_migration_responder(
                         continue;
                     };
                     let coordinator = Arc::clone(&coordinator);
+                    let app_state = app_state.clone();
                     migrations.spawn(async move {
-                        let _ = coordinator.accept_remote_offer(offer).await;
+                        let session_id = offer.session_id.clone();
+                        if matches!(
+                            coordinator.accept_remote_offer(offer).await,
+                            Ok(RelayRecoveryOutcome::Migrated { .. })
+                        ) {
+                            if let Some(app_state) = app_state.upgrade() {
+                                let _ = crate::wan_session::service::reconcile_wan_session(
+                                    &app_state,
+                                    &session_id,
+                                )
+                                .await;
+                            }
+                        }
                     });
                 }
             }

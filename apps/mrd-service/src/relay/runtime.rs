@@ -1,10 +1,10 @@
-//! Production registration boundary for an already connected relay-only WebRTC session.
+//! Production registration boundary for an already connected WAN WebRTC session.
 
 use super::{RelayAccessContext, RelayFailoverConfigError, VerifiedRelayAccess};
 use crate::{transports::webrtc::ServiceWebRtcTransportError, AppState};
 use mrd_application::ports::TransportMuxPort;
 use mrd_proto::SessionId;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -19,8 +19,7 @@ pub enum RelaySessionInstallError {
     Coordinator(#[from] RelayFailoverConfigError),
 }
 
-/// Register a connected WebRTC session only after generation-zero selected-pair evidence
-/// proves that both endpoints are relay candidates from the exact signed-directory URL set.
+/// Register a connected WebRTC session using the selected pair and signed directory.
 pub async fn install_connected_relay_session(
     app_state: &Arc<AppState>,
     context: RelayAccessContext,
@@ -77,6 +76,7 @@ pub async fn install_connected_relay_session(
             Arc::clone(&app_state.webrtc_host),
             coordinator,
             session_id,
+            Arc::downgrade(app_state),
         );
     }
     Ok(())
@@ -86,6 +86,7 @@ fn spawn_controller_health_monitor(
     host: Arc<crate::transports::webrtc::ServiceWebRtcTransportHost>,
     coordinator: Arc<super::RelayFailoverCoordinator>,
     session_id: SessionId,
+    app_state: Weak<AppState>,
 ) {
     tokio::spawn(async move {
         loop {
@@ -101,7 +102,15 @@ fn spawn_controller_health_monitor(
                 )
                 .await;
             match outcome {
-                Ok(super::RelayRecoveryOutcome::Migrated { .. }) => continue,
+                Ok(super::RelayRecoveryOutcome::Migrated { .. }) => {
+                    if let Some(app_state) = app_state.upgrade() {
+                        let _ = crate::wan_session::service::reconcile_wan_session(
+                            &app_state,
+                            &session_id,
+                        )
+                        .await;
+                    }
+                }
                 Ok(super::RelayRecoveryOutcome::Terminal { .. }) | Err(_) => break,
                 Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(250)).await,
             }

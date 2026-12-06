@@ -203,10 +203,26 @@ pub(crate) async fn reconcile_wan_session_under_security_gate(
     if state.phase().is_terminal() {
         publish_terminal_wan_state(app_state, &state, None).await;
     } else {
-        if state.phase() == WanSessionPhase::Streaming {
+        if let (WanSessionPhase::Streaming, Some(proof)) = (state.phase(), state.route_proof()) {
+            // A committed replacement generation is verified by the relay failover coordinator.
+            let using_relay = if proof.has_relay_candidate() {
+                true
+            } else if let Some(failover) = app_state.relay_failover_coordinator() {
+                failover
+                    .snapshot(session_id)
+                    .await
+                    .is_ok_and(|snapshot| snapshot.generation > 0)
+            } else {
+                false
+            };
+            let route = if using_relay {
+                RemoteRouteKind::WebRtcRelay
+            } else {
+                RemoteRouteKind::WebRtcDirect
+            };
             let _ = app_state
                 .session_authorizations
-                .mark_streaming(session_id, now_unix_ms())
+                .mark_wan_streaming(session_id, route, now_unix_ms())
                 .await;
         }
         project_wan_session_state(app_state, &state).await;

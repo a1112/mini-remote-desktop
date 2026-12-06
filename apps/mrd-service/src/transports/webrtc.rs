@@ -23,7 +23,7 @@ use mrd_transport_api::webrtc::{
     WebRtcPeerConnection,
 };
 use thiserror::Error;
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{watch, Mutex, OwnedMutexGuard, RwLock};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::{quic, SessionMuxCore, TransportMuxConfig};
@@ -813,6 +813,43 @@ impl ServiceWebRtcTransportHost {
     pub(crate) async fn active_wan_generation(&self, session_id: &SessionId) -> Option<u64> {
         let session = self.session_entry(session_id).await.ok()?;
         Some(session.peer.current_generation().await)
+    }
+
+    pub(crate) async fn lock_route_commit(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<OwnedMutexGuard<()>, ServiceWebRtcTransportError> {
+        Ok(self
+            .session_entry(session_id)
+            .await?
+            .replacement_gate
+            .lock_owned()
+            .await)
+    }
+
+    /// Keep the proven physical generation stable until the caller finishes one input operation.
+    pub(crate) async fn lock_verified_control_mux(
+        &self,
+        session_id: &SessionId,
+        generation: u64,
+        kind: TransportRouteKind,
+        bound_mux: &Arc<dyn TransportMuxPort>,
+    ) -> Result<OwnedMutexGuard<()>, ServiceWebRtcTransportError> {
+        let session = self.session_entry(session_id).await?;
+        let guard = session.replacement_gate.lock_owned().await;
+        let route = session.mux.core.snapshot().await;
+        let mux: Arc<dyn TransportMuxPort> = session.mux;
+        if !Arc::ptr_eq(&mux, bound_mux)
+            || session.peer.current_generation().await != generation
+            || route.session_id != *session_id
+            || route.kind != kind
+            || route.closed
+            || (kind == TransportRouteKind::WebRtcDirect
+                && (generation != 0 || !session.verified_direct_first.load(Ordering::Acquire)))
+        {
+            return Err(ServiceWebRtcTransportError::ReplacementEvidenceMismatch);
+        }
+        Ok(guard)
     }
 
     /// Return the stable media mux only while it still represents the exact

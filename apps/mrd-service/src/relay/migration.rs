@@ -44,7 +44,6 @@ pub trait RelayInputBarrier: Send + Sync {
 
 pub struct ServiceRelayInputBarrier {
     registry: Arc<Mutex<ControlInputRegistry>>,
-    #[cfg(windows)]
     state: std::sync::Weak<AppState>,
 }
 
@@ -52,7 +51,6 @@ impl ServiceRelayInputBarrier {
     pub fn new(app_state: &Arc<AppState>) -> Self {
         Self {
             registry: app_state.control_input(),
-            #[cfg(windows)]
             state: Arc::downgrade(app_state),
         }
     }
@@ -61,13 +59,18 @@ impl ServiceRelayInputBarrier {
 #[async_trait]
 impl RelayInputBarrier for ServiceRelayInputBarrier {
     async fn freeze_after_release(&self, session_id: &SessionId) -> Result<(), ()> {
+        let state = self.state.upgrade();
+        let _route_guard = match state.as_ref() {
+            Some(state) => state.webrtc_host.lock_route_commit(session_id).await.ok(),
+            None => None,
+        };
         let mut registry = self.registry.lock().await;
         registry
             .freeze_session_for_migration(session_id)
             .map_err(|_| ())?;
         #[cfg(windows)]
         {
-            let state = self.state.upgrade().ok_or(())?;
+            let state = state.ok_or(())?;
             if state.console_capture.is_enabled() {
                 state
                     .console_capture
@@ -1113,6 +1116,24 @@ impl RelayFailoverCoordinator {
             .get(session_id)
             .map(|state| Arc::clone(&state.active_mux))
             .ok_or(RelayFailoverConfigError::SessionMissing)
+    }
+
+    pub(crate) async fn control_generation(
+        &self,
+        session_id: &SessionId,
+        policy_revision: u64,
+        peer_device_id: &DeviceId,
+        mux: &Arc<dyn TransportMuxPort>,
+    ) -> Option<u64> {
+        let sessions = self.sessions.lock().await;
+        let state = sessions.get(session_id)?;
+        (state.phase == RelayMigrationPhase::Idle
+            && state.health == RelayConnectionHealth::Connected
+            && state.terminal_reason.is_none()
+            && state.context.policy_revision == policy_revision
+            && state.context.intended_peer_id == peer_device_id.0
+            && Arc::ptr_eq(&state.active_mux, mux))
+        .then_some(state.generation)
     }
 
     async fn terminalize(
