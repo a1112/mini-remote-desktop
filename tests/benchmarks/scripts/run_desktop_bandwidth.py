@@ -170,6 +170,10 @@ def evaluate(report, baseline, limit, budget):
         if baseline:
             previous = json.loads(baseline.read_text(encoding="utf-8"))
             result["baseline_sha256"] = digest(baseline)
+            before = previous["metadata"].get("binary_sha256")
+            after = report["metadata"].get("binary_sha256")
+            result["same_binary"] = bool(before and before == after)
+            result["max_regression_pct"] = limit
             result["comparison"] = strict_compare(report, previous, limit)
     except (OSError, ValueError, KeyError, TypeError) as error:
         result["gate_failures"].append(str(error))
@@ -255,6 +259,8 @@ def render(report):
     if "comparison" in report:
         regressions = [c for c in report["comparison"] if c["status"] == "regression"]
         lines.extend(["", f"基线已比较 {len(report['comparison'])} 项，有 {len(regressions)} 项超过阈值。"])
+        if report.get("same_binary"):
+            lines.append("两次测试的可执行文件 SHA-256 相同，超阈值项反映同一构建的复跑差异。")
         failures += [f"{c['scenario']} {c['metric']} · {c['baseline']:.4g} → {c['current']:.4g}" for c in regressions]
     if failures:
         lines.extend(["", "## 未通过", "", *[f"- {message}" for message in failures]])

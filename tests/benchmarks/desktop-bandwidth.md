@@ -32,6 +32,10 @@ python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --offline \
 
 当前探针终点是内存中的已解码画面。真实屏幕呈现、输入反馈、音频、无线网络和 TURN 由对应会话基准与双机验收独立计量。现有签名 VideoToolbox H.264/HEVC 性能入口见[内核性能说明](README.md)。
 
+## 同画面的硬件编码参考
+
+macOS 上可运行 `python3 tests/benchmarks/scripts/run_videotoolbox_scene_reference.py`。需要本机已有带 VideoToolbox 的 FFmpeg、ffprobe 和 rustc。它以同一批打字和高运动 NV12 输入比较硬件 H.264/HEVC 的 500 Kbps 和 8 Mbps 目标，各测一轮。每个编码文件须包含全部 240 个有序时间戳，硬件解码后逐像素计算误差并核对新字。此项单列视频载荷和离线解码帧数，可与同素材的实时 QUIC 报告配套阅读。
+
 ## 实验格式与切换
 
 `mrd-codec-desktop` 实现桌面预测、封装和解码。独立关键帧和扫描行更新使用 Zstandard 1 级压缩。重复帧只携带帧头。编码器分别查找亮度和色度平面的垂直偏移，逐行比较预测像素，传输每个发生变化的扫描行的最小连续字节区间。密集改动可生成新的独立关键帧。时间戳来自采集时钟，正常每四秒刷新，显式刷新可立即发出关键帧。
