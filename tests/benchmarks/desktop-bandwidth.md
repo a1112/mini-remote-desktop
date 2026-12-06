@@ -45,3 +45,27 @@ macOS 上可运行 `python3 tests/benchmarks/scripts/run_videotoolbox_scene_refe
 `hybrid` 功能使用 `MDH1` 封装，包含类型 u8 和采集微秒 u64。桌面流有 500 Kbps 应用字节预算与 64 KiB 初始突发额度，单个增量预算为 4 KiB。超出额度可切入已有 OpenH264 桌面编码器。视频目标在此试验为 8 Mbps。安静片段会触发桌面探测，持续运动时也会定期重试。两种模式均从可独立解码的图像开始，解码端拒绝未知版本、时间倒退和缺少参考的切换。
 
 此格式通过显式实验入口运行。Rdesk 产品会话继续协商现有编解码器。接入正式客户端需要双方声明版本与格式、设置消息尺寸上限，处理显式请求关键帧和重连，并在渲染、实际拥塞与已授权异网会话中验证。
+
+## 同一 QUIC 流中的硬件视频
+
+macOS 上可以比较三种策略。三者均从 1920×1080 的源画布取样，在桌面片段完整保留原始像素，进入视频时使用 VideoToolbox 低延迟 H.264 High。解码端只接受双方选择的封装和尺寸。
+
+| 策略 | 视频编码目标 | 视频编码尺寸 | 封装 |
+|---|---:|---|---|
+| `adaptive-vt` | 8 Mbps | 1920×1080 | MDH2 |
+| `adaptive-vt-500k` | 500 Kbps | 1920×1080 | MDH2 |
+| `adaptive-vt-500k-half` | 500 Kbps | 960×540 | MDH3 |
+
+```sh
+python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --offline \
+  --policies adaptive-vt --office-udp-kbps 500 --output target/desktop-quality
+python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --offline \
+  --scenes motion mixed --policies adaptive-vt-500k adaptive-vt-500k-half \
+  --video-udp-kbps 500 --output target/desktop-low-rate
+```
+
+接收端核对每个原生编解码回调的采集微秒和解码尺寸。编码会话创建时强制硬件，支持查询的系统另外记录硬件属性。解码会话必须返回实际硬件标记。首次建立编码器的耗时保存在 `codec_open_ms`。首帧指标包含延迟建立解码器的时间。每次提交最多等待回调一秒，整个探针由独立子进程限时 90 秒。系统原生提交和销毁函数的耗时也受进程超时覆盖。[Apple 低延迟模式](https://developer.apple.com/videos/play/wwdc2021/10158/)
+
+硬件主动丢帧会保留在结果中。报告同时给出成功解码帧的画质，以及丢帧时继续显示上一张实际画面的时间线误差。首次出图前无图的数量单列。半尺寸模式对视频模式下的整幅图像降采样，发送端对亮度和两个色度通道各做 2×2 平均，接收端按最近邻还原至 1080p 后核对。切回文档后恢复全分辨率无损。持续视频每四秒请求独立关键帧，进入视频和显式恢复立即请求。
+
+硬件定时验收要求每轮解码全部 240 帧、至少 29.5 fps、至少 228 帧赶上下个采集时刻，并交付末帧。可给现有报告追加 `--check-report 路径/results.json --video-udp-kbps 500 --max-timeline-luma-mse 20` 复核。这里的 20 是可选画质门限示例。视频带宽门限按包含视频的整个试次平均计算，混合场景另列每秒的突发。门限失败保留原始测量，并以非零状态退出。

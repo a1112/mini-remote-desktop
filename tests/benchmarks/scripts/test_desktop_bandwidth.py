@@ -32,6 +32,50 @@ def report():
 
 
 class DesktopReports(unittest.TestCase):
+    def test_native_geometry_callbacks_hold_quality_and_limits(self):
+        policy = "adaptive-vt-500k-half"
+        r = report()
+        s = r["samples"][0]
+        s["scenario"] = f"desktop.motion.{policy}"
+        r["metadata"]["options"].update(scenes=["motion"], policies=[policy])
+        ctx = s["context"]
+        ctx.update(actual=policy, native_video=dict(wire="MDH3",coded_dimensions=[960,540],
+                   encoder_evidence="hardware_required_session_created",decoder_property_confirmed=True,
+                   rate_control_dropped_inputs=0,verified_video_callback_frames=240,last_decoded_source_pts_us=7966666))
+        for m in s["metrics"]:
+            if m["name"] == "desktop_frames":
+                m["value"] = 0
+            elif m["name"] == "h264_frames":
+                m["value"] = 240
+        for name, unit in (("timeline_luma_mse","levels_squared"),("timeline_chroma_mse","levels_squared"),
+                           ("held_source_frames","frames"),("initial_no_picture_frames","frames")):
+            s["metrics"].append(dict(name=name, unit=unit, direction="lower", value=0))
+        r["summary"]=perf.aggregate([s])
+        self.assertTrue(bench.evaluate(r,None,15,None,video_budget=11,max_timeline_mse=0)["passed"])
+        self.assertFalse(bench.evaluate(r,None,15,None,video_budget=9)["passed"])
+        for key, bad in (("encoder_evidence","software"),("decoder_property_confirmed",False),
+                         ("coded_dimensions",[1920,1080]),("wire","MDH2"),("verified_video_callback_frames",239)):
+            with self.subTest(field=key):
+                changed=copy.deepcopy(s)
+                changed["context"]["native_video"][key]=bad
+                with self.assertRaises(ValueError):
+                    bench.validate_sample(changed,"motion",policy)
+        for m in s["metrics"]:
+            if m["name"] in ("decoded_frames","encoded_frames","h264_frames","received_frames","on_time_frames"):
+                m["value"]=239
+            elif m["name"]=="observed_decode_fps":
+                m["value"]=239/8
+            elif m["name"]=="held_source_frames":
+                m["value"]=1
+            elif m["name"]=="timeline_luma_mse":
+                m["value"]=100
+        ctx["native_video"].update(rate_control_dropped_inputs=1,verified_video_callback_frames=239)
+        r["summary"]=perf.aggregate([s])
+        receipt=bench.evaluate(r,None,15,None,max_timeline_mse=10)
+        self.assertFalse(receipt["passed"])
+        self.assertTrue(any("frames on time" in f for f in receipt["gate_failures"]))
+        self.assertTrue(any("timeline_luma_mse" in f for f in receipt["gate_failures"]))
+
     def test_office_budget_also_requires_realtime_delivery(self):
         r = report()
         for scene in ("typing", "scroll"):

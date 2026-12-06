@@ -18,20 +18,94 @@ impl Errors {
     }
 }
 
-pub struct Quality {
+#[derive(Default)]
+struct GridErrors {
     y: Errors,
     uv: Errors,
+}
+
+impl GridErrors {
+    fn sample(
+        &mut self,
+        index: usize,
+        source: &[u8],
+        luma: &[u8],
+        stride: usize,
+        chroma: impl Fn(usize, usize) -> (u8, u8),
+    ) {
+        // Rotating 8x8 grid samples all spatial phases in 64 frames.
+        for y in (index % 8..H).step_by(8) {
+            for x in (index / 8 % 8..W).step_by(8) {
+                self.y.observe(source[y * W + x], luma[y * stride + x]);
+            }
+        }
+        for y in (index % 8..H / 2).step_by(8) {
+            for x in (index / 8 % 8..W / 2).step_by(8) {
+                let p = W * H + y * W + 2 * x;
+                let (u, v) = chroma(y, x);
+                self.uv.observe(source[p], u);
+                self.uv.observe(source[p + 1], v);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct DisplayQuality {
+    last_nv12: Vec<u8>,
+    pitch: usize,
+    held_errors: GridErrors,
+    pub held_frames: usize,
+    pub waiting_for_first: usize,
+}
+
+impl DisplayQuality {
+    fn remember(&mut self, bytes: &[u8], pitch: usize) {
+        self.last_nv12.clear();
+        self.last_nv12.extend_from_slice(bytes);
+        self.pitch = pitch;
+    }
+    pub fn hold(&mut self, index: usize, source: &[u8]) {
+        if self.last_nv12.is_empty() {
+            self.waiting_for_first += 1;
+            return;
+        }
+        let (y, uv) = self.last_nv12.split_at(self.pitch * H);
+        self.held_errors
+            .sample(index, source, y, self.pitch, |row, x| {
+                let p = row * self.pitch + 2 * x;
+                (uv[p], uv[p + 1])
+            });
+        self.held_frames += 1;
+    }
+    pub fn mse_with_delivered(&self, quality: &Quality) -> (f64, f64) {
+        let merge =
+            |a: &Errors, b: &Errors| (a.squared + b.squared) as f64 / (a.count + b.count) as f64;
+        (
+            merge(&self.held_errors.y, &quality.errors.y),
+            merge(&self.held_errors.uv, &quality.errors.uv),
+        )
+    }
+}
+
+pub struct Quality {
+    errors: GridErrors,
+    pub display: Option<DisplayQuality>,
     correct_glyphs: [bool; FRAMES.div_ceil(5)],
     glyph_mismatches: usize,
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    pub native_callbacks: usize,
 }
 
 impl Default for Quality {
     fn default() -> Self {
         Self {
-            y: Errors::default(),
-            uv: Errors::default(),
+            errors: GridErrors::default(),
+            display: None,
             correct_glyphs: [false; FRAMES.div_ceil(5)],
             glyph_mismatches: 0,
+            #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+            native_callbacks: 0,
         }
     }
 }
@@ -44,8 +118,11 @@ impl Quality {
         let samples = |w: usize, h: usize| {
             ((w - index / 8 % 8).div_ceil(8) * (h - index % 8).div_ceil(8)) as u64
         };
-        self.y.count += samples(W, H);
-        self.uv.count += 2 * samples(W / 2, H / 2);
+        self.errors.y.count += samples(W, H);
+        self.errors.uv.count += 2 * samples(W / 2, H / 2);
+        if let Some(display) = &mut self.display {
+            display.remember(decoded, W);
+        }
         if typing {
             self.glyph(index, decoded, W);
         }
@@ -54,21 +131,46 @@ impl Quality {
     pub fn h264(&mut self, index: usize, typing: bool, source: &[u8], pic: &DecodedYUV<'_>) {
         assert_eq!(pic.dimensions(), (W, H));
         let (ys, us, vs) = pic.strides();
-        // Rotating 8x8 grid samples all spatial phases in 64 frames.
-        for y in (index % 8..H).step_by(8) {
-            for x in (index / 8 % 8..W).step_by(8) {
-                self.y.observe(source[y * W + x], pic.y()[y * ys + x]);
-            }
+        self.lossy_grid(index, typing, source, pic.y(), ys, |y, x| {
+            (pic.u()[y * us + x], pic.v()[y * vs + x])
+        });
+    }
+
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    pub fn native_nv12(
+        &mut self,
+        index: usize,
+        typing: bool,
+        source: &[u8],
+        pic: &mrd_pipeline_core::DecodedFrame,
+    ) {
+        assert_eq!((pic.width, pic.height), (W, H));
+        self.native_callbacks += 1;
+        let mrd_pipeline_core::DecodedFrameData::CpuNv12 { data, pitch } = &pic.data else {
+            panic!("NV12 readback required")
+        };
+        if let Some(display) = &mut self.display {
+            display.remember(data, *pitch);
         }
-        for y in (index % 8..H / 2).step_by(8) {
-            for x in (index / 8 % 8..W / 2).step_by(8) {
-                let p = W * H + y * W + 2 * x;
-                self.uv.observe(source[p], pic.u()[y * us + x]);
-                self.uv.observe(source[p + 1], pic.v()[y * vs + x]);
-            }
-        }
+        let (y, uv) = data.split_at(pitch * H);
+        self.lossy_grid(index, typing, source, y, *pitch, |row, x| {
+            let p = row * pitch + x * 2;
+            (uv[p], uv[p + 1])
+        });
+    }
+
+    fn lossy_grid(
+        &mut self,
+        index: usize,
+        typing: bool,
+        source: &[u8],
+        luma: &[u8],
+        stride: usize,
+        chroma: impl Fn(usize, usize) -> (u8, u8),
+    ) {
+        self.errors.sample(index, source, luma, stride, chroma);
         if typing {
-            self.glyph(index, pic.y(), ys);
+            self.glyph(index, luma, stride);
         }
     }
 
@@ -89,10 +191,10 @@ impl Quality {
     }
 
     pub fn luma_mse(&self) -> f64 {
-        self.y.mse()
+        self.errors.y.mse()
     }
     pub fn chroma_mse(&self) -> f64 {
-        self.uv.mse()
+        self.errors.uv.mse()
     }
     pub fn correct_glyphs(&self) -> usize {
         self.correct_glyphs.iter().filter(|&&v| v).count()

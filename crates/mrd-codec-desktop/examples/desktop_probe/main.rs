@@ -40,6 +40,26 @@ impl Codec {
                 Box::new(HybridEncoder::new(size, FPS as u32, 8_000_000)?),
                 Box::new(HybridDecoder::new(size)?),
             )),
+            #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+            "adaptive-vt" | "adaptive-vt-500k" | "adaptive-vt-500k-half" => {
+                use mrd_codec_desktop::hybrid::VideoResolution;
+                let rate = if policy == "adaptive-vt" {
+                    8_000_000
+                } else {
+                    500_000
+                };
+                let resolution = if policy.ends_with("-half") {
+                    VideoResolution::Half
+                } else {
+                    VideoResolution::Full
+                };
+                Ok(Self::Hybrid(
+                    Box::new(HybridEncoder::new_videotoolbox(
+                        size, FPS as u32, rate, resolution,
+                    )?),
+                    Box::new(HybridDecoder::new_videotoolbox(size, resolution)?),
+                ))
+            }
             "desktop" | "desktop-spans" => {
                 let mut encoder = DesktopEncoder::new(size)?;
                 encoder.set_scroll_prediction(policy == "desktop");
@@ -117,6 +137,11 @@ impl Codec {
                 match pic.picture {
                     Picture::Desktop(d) => quality.lossless(index, typing, &frame.data, d.nv12),
                     Picture::H264(v) => quality.h264(index, typing, &frame.data, &v),
+                    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+                    Picture::VideoToolbox(v) => {
+                        assert_eq!(v.timestamp_us, frame.timestamp_us, "native callback PTS");
+                        quality.native_nv12(index, typing, &frame.data, &v);
+                    }
                 }
                 Ok(Some(end))
             }
@@ -205,7 +230,9 @@ async fn main() -> Result<()> {
         return Err("unknown scene".into());
     }
     let size = Nv12Size::new(W, H)?;
+    let open_start = Instant::now();
     let mut codec = Codec::new(policy, size)?;
+    let codec_open = open_start.elapsed();
     let pair = QuinnDatagramPair::loopback().await?;
     transfer(&pair, Bytes::from_static(b"warmup"), 32).await?;
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -215,6 +242,9 @@ async fn main() -> Result<()> {
     let mut frame =
         CapturedFrame::from_cpu(W, H, FramePixelFormat::Nv12, 0, vec![0; size.frame_len()]);
     let mut quality = Quality::default();
+    if policy.starts_with("adaptive-vt") {
+        quality.display = Some(quality::DisplayQuality::default());
+    }
     let (mut encode, mut transport, mut decode, mut total) = (
         Times::default(),
         Times::default(),
@@ -229,6 +259,7 @@ async fn main() -> Result<()> {
     let mut modes = Vec::new();
     let mut previous_mode = None;
     let mut desktop_frames = 0;
+    let mut skipped_inputs = 0;
     #[cfg(unix)]
     let before = usage()?;
     let start = Instant::now();
@@ -246,7 +277,13 @@ async fn main() -> Result<()> {
         let packet = codec.encode(&frame)?;
         let enc_end = Instant::now();
         encode.push(enc_end - enc_start);
-        let Some(packet) = packet else { continue };
+        let Some(packet) = packet else {
+            skipped_inputs += 1;
+            if let Some(display) = &mut quality.display {
+                display.hold(index, &frame.data);
+            }
+            continue;
+        };
         coded += 1;
         desktop_frames += usize::from(packet.mode == Mode::Desktop);
         if previous_mode != Some(packet.mode) {
@@ -301,7 +338,13 @@ async fn main() -> Result<()> {
     let reverse = pair.server.udp_bytes_sent() - start_rx;
     *windows.last_mut().unwrap() = pair.client.udp_bytes_sent() - window_tx;
     assert_eq!(windows.iter().sum::<u64>(), tx);
-    assert!(coded > 0 && coded == received && decoded > 0 && tx >= codec_bytes as u64);
+    assert!(
+        coded > 0
+            && skipped_inputs + coded == FRAMES
+            && coded == received
+            && decoded > 0
+            && tx >= codec_bytes as u64
+    );
     let rate = |bytes: f64| bytes * 8.0 / seconds / 1000.0;
     let mut metrics = vec![
         metric("source_frames", FRAMES as f64, "frames", "neutral"),
@@ -376,12 +419,40 @@ async fn main() -> Result<()> {
         metrics.push(metric("fixture_peak_rss", after.1, "MiB", "lower"));
     }
     encode.metrics("encode", &mut metrics);
+    if let Some(display) = &quality.display {
+        let (y, uv) = display.mse_with_delivered(&quality);
+        metrics.push(metric("timeline_luma_mse", y, "levels_squared", "lower"));
+        metrics.push(metric("timeline_chroma_mse", uv, "levels_squared", "lower"));
+        metrics.push(metric(
+            "held_source_frames",
+            display.held_frames as f64,
+            "frames",
+            "lower",
+        ));
+        metrics.push(metric(
+            "initial_no_picture_frames",
+            display.waiting_for_first as f64,
+            "frames",
+            "lower",
+        ));
+    }
     transport.metrics("transport", &mut metrics);
     decode.metrics("decode", &mut metrics);
     total.metrics("scheduled_to_decode", &mut metrics);
-    let context = json!({"width":W,"height":H,"source":"desktop-nv12-v1","pace":"scheduled","target_pace_hz":FPS,
+    let mut context = json!({"width":W,"height":H,"source":"desktop-nv12-v1","pace":"scheduled","target_pace_hz":FPS,
         "requested":policy,"actual":policy,"transport":"quic.persistent.loopback","frame_count":FRAMES,
         "forward_udp_bytes_by_media_second":windows,"mode_changes":modes,"fixture_process_cpu_definition":"both peers, corpus generation and pixel verification; one core = 100%"});
+    context["codec_open_ms"] = json!(codec_open.as_secs_f64() * 1000.0);
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    if let Codec::Hybrid(encoder, decoder) = &codec {
+        if let Some(proof) = encoder.hardware_evidence() {
+            let (format, dimensions) = encoder.video_format();
+            context["native_video"] = json!({"wire":format,"coded_dimensions":dimensions,"encoder_evidence":proof,
+                "decoder_property_confirmed":decoder.hardware_decoder_active(),
+                "rate_control_dropped_inputs":skipped_inputs,
+                "verified_video_callback_frames":quality.native_callbacks,"last_decoded_source_pts_us":last_pts});
+        }
+    }
     println!(
         "MRD_PERF_RESULT {}",
         json!({"scenario":format!("desktop.{scene}.{policy}"),"context":context,"metrics":metrics})

@@ -13,6 +13,10 @@ openh264 = { version = "0.8", optional = true }
 
 [features]
 hybrid = ["dep:mrd-encode-openh264", "dep:mrd-pipeline-core", "dep:openh264"]
+videotoolbox = ["hybrid", "dep:mrd-codec-videotoolbox"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mrd-codec-videotoolbox = { path = "../mrd-codec-videotoolbox", optional = true, features = ["realtime-h264"] }
 
 [[example]]
 name = "desktop_probe"

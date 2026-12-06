@@ -13,6 +13,8 @@ use mrd_pipeline_core::{
 mod imp {
     use super::*;
     use shiguredo_video_toolbox as vt;
+    #[cfg(feature = "realtime-h264")]
+    pub mod realtime;
     use std::{collections::VecDeque, ffi::c_void, num::NonZeroU32, ptr, slice, sync::Mutex};
 
     const CV_SUCCESS: i32 = 0;
@@ -1758,6 +1760,19 @@ mod imp {
         uv_plane: &[u8],
         options: &vt::EncodeOptions,
     ) -> Result<(), PipelineError> {
+        copy_nv12_into_pixel_buffer(pixel_buffer, width, height, y_plane, uv_plane)?;
+        unsafe { encoder.encode_pixel_buffer(pixel_buffer, options) }.map_err(|error| {
+            PipelineError::message(format!("VideoToolbox H.264 encode failed: {error}"))
+        })
+    }
+
+    fn copy_nv12_into_pixel_buffer(
+        pixel_buffer: *mut c_void,
+        width: usize,
+        height: usize,
+        y_plane: &[u8],
+        uv_plane: &[u8],
+    ) -> Result<(), PipelineError> {
         let status = unsafe { CVPixelBufferLockBaseAddress(pixel_buffer, 0) };
         if status != CV_SUCCESS {
             return Err(PipelineError::message(format!(
@@ -1770,18 +1785,14 @@ mod imp {
                 .and_then(|_| copy_nv12_plane(pixel_buffer, 1, uv_plane, width, height.div_ceil(2)))
         };
         let unlock_status = unsafe { CVPixelBufferUnlockBaseAddress(pixel_buffer, 0) };
-        if let Err(error) = copy_result {
-            return Err(error);
-        }
+        copy_result?;
         if unlock_status != CV_SUCCESS {
             return Err(PipelineError::message(format!(
                 "CVPixelBufferUnlockBaseAddress(NV12) failed: status={unlock_status}"
             )));
         }
 
-        unsafe { encoder.encode_pixel_buffer(pixel_buffer, options) }.map_err(|error| {
-            PipelineError::message(format!("VideoToolbox H.264 encode failed: {error}"))
-        })
+        Ok(())
     }
 
     unsafe fn copy_nv12_plane(
@@ -2024,7 +2035,7 @@ mod imp {
                 "{backend} frame dimensions must be non-zero, got {width}x{height}"
             )));
         }
-        if width % 2 != 0 || height % 2 != 0 {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(PipelineError::message(format!(
                 "{backend} requires even frame dimensions, got {width}x{height}"
             )));
@@ -2901,6 +2912,8 @@ mod imp {
     pub struct VideoToolboxPixelBufferFrame;
 }
 
+#[cfg(all(target_os = "macos", feature = "realtime-h264"))]
+pub use imp::realtime::{RealtimeH264Decoder, RealtimeH264Encoder};
 pub use imp::{
     VideoToolboxH264Decoder, VideoToolboxH264Encoder, VideoToolboxH264PixelBufferDecoder,
     VideoToolboxHevcDecoder, VideoToolboxHevcEncoder, VideoToolboxHevcPixelBufferDecoder,

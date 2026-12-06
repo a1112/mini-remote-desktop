@@ -16,7 +16,9 @@ import run_kernel_performance as perf
 
 ROOT = perf.ROOT
 SCENES = ("static", "typing", "scroll", "motion", "mixed")
-POLICIES = ("h264-8m", "h264-500k", "adaptive", "desktop", "desktop-spans")
+NATIVE = ("adaptive-vt", "adaptive-vt-500k", "adaptive-vt-500k-half")
+ADAPTIVE = ("adaptive", *NATIVE)
+POLICIES = ("h264-8m", "h264-500k", "adaptive", "desktop", "desktop-spans", *NATIVE)
 CORPUS = "tests/benchmarks/fixtures/desktop_scenes.rs"
 SUITE = "desktop-bandwidth-v1"
 FRAMES = 240
@@ -43,6 +45,9 @@ def validate_sample(sample, scene, policy, resources=None):
         contracts.update(fixture_cpu=("%_one_core", "lower"), fixture_peak_rss=("MiB", "lower"))
     if scene == "typing":
         contracts.update(correct_glyphs=("glyphs", "higher"), glyph_errors=("samples", "lower"))
+    if policy in NATIVE:
+        contracts.update(timeline_luma_mse=("levels_squared", "lower"), timeline_chroma_mse=("levels_squared", "lower"),
+                         held_source_frames=("frames", "lower"), initial_no_picture_frames=("frames", "lower"))
     actual = {m["name"]: (m["unit"], m["direction"]) for m in sample["metrics"]}
     if actual != contracts or len(sample["metrics"]) != len(contracts):
         raise ValueError(f"invalid metric contract for {scene}/{policy}")
@@ -67,15 +72,35 @@ def validate_sample(sample, scene, policy, resources=None):
             or any(not isinstance(n, int) or n < 0 for n in windows) or sum(windows) != v["forward_udp_bytes"]):
         raise ValueError("mode or one-second UDP totals disagree with the measured stream")
     office = scene in ("static", "typing", "scroll")
-    if (policy.startswith("desktop") or (policy == "adaptive" and office)) and (
+    if (policy.startswith("desktop") or (policy in ADAPTIVE and office)) and (
         v["decoded_frames"] != FRAMES or v["luma_mse"] != 0 or v["chroma_mse"] != 0
         or v["desktop_frames"] != FRAMES
         or (scene == "typing" and (v["correct_glyphs"] != 48 or v["glyph_errors"] != 0))
     ):
         raise ValueError("lossless reconstruction or typing coverage failed")
-    if policy == "adaptive" and scene == "mixed":
+    if policy in ADAPTIVE and scene == "mixed":
         if [event["mode"] for event in ctx.get("mode_changes", [])] != ["Desktop", "H264", "Desktop"]:
             raise ValueError("mixed trial failed to enter video and recover lossless desktop")
+    if policy in NATIVE:
+        native = ctx.get("native_video", {})
+        half = policy.endswith("-half")
+        if (native.get("wire") != ("MDH3" if half else "MDH2")
+                or native.get("coded_dimensions") != ([960, 540] if half else [1920, 1080])
+                or native.get("encoder_evidence") not in ("session_hardware_property", "hardware_required_session_created")
+                or native.get("decoder_property_confirmed") is not (v["h264_frames"] > 0)
+                or native.get("verified_video_callback_frames") != v["h264_frames"]
+                or native.get("last_decoded_source_pts_us") not in {i * 1_000_000 // 30 for i in range(FRAMES)}
+                or native.get("rate_control_dropped_inputs") != FRAMES - v["encoded_frames"]
+                or v["held_source_frames"] + v["initial_no_picture_frames"] + v["decoded_frames"] != FRAMES
+                or (not v["held_source_frames"] and (v["timeline_luma_mse"] != v["luma_mse"]
+                                                    or v["timeline_chroma_mse"] != v["chroma_mse"]))
+                or v["decoded_frames"] != v["received_frames"]
+                or (scene == "motion" and v["h264_frames"] != v["encoded_frames"])
+                or (scene == "mixed" and (
+                    ctx["mode_changes"][0]["source_frame"] != 0
+                    or not 120 <= ctx["mode_changes"][1]["source_frame"] < 180
+                    or ctx["mode_changes"][2]["source_frame"] != 180))):
+            raise ValueError("native codec identity, callback timestamp, frame count or scene switch invalid")
 
 
 def digest(path):
@@ -87,6 +112,10 @@ def metadata(args):
     files = [ROOT / CORPUS, Path(__file__).resolve(), ROOT / "Cargo.lock",
              ROOT / "crates/mrd-transport-quic-quinn/src/lib.rs", probe / "Cargo.toml",
              *sorted(probe.rglob("*.rs")), *sorted((ROOT / "crates/mrd-encode-openh264/src").glob("*.rs"))]
+    if set(args.policies).intersection(NATIVE):
+        vt = ROOT / "crates/mrd-codec-videotoolbox"
+        files += [vt / "Cargo.toml", vt / "build.rs", *sorted((vt / "src").rglob("*.rs")),
+                  *sorted((vt / "native").glob("*.m"))]
     host = {"platform": sys.platform, "architecture": platform.machine(),
             "model": platform.machine(), "cpu": platform.processor(), "os_version": platform.release(),
             "logical_cores": os.cpu_count()}
@@ -143,10 +172,11 @@ def strict_compare(report, previous, limit):
 
 
 def office_failures(report, budget):
-    scenarios = {f"desktop.{s}.adaptive" for s in ("static", "typing", "scroll")}
+    policies = set(report["metadata"]["options"]["policies"]).intersection(ADAPTIVE)
+    scenarios = {f"desktop.{s}.{p}" for s in ("static", "typing", "scroll") for p in policies}
     rates = {r["scenario"]: r["median"] for r in report["summary"]
              if r["scenario"] in scenarios and r["metric"] == "forward_udp_rate"}
-    if rates.keys() != scenarios:
+    if not scenarios or rates.keys() != scenarios:
         return ["office gate requires measured adaptive static, typing and scroll trials"]
     failures = [f"{name} UDP {rate:.1f} > {budget:g} Kbps" for name, rate in rates.items() if rate > budget]
     for s in report["samples"]:
@@ -158,10 +188,34 @@ def office_failures(report, budget):
     return failures
 
 
-def evaluate(report, baseline, limit, budget):
+def evaluate(report, baseline, limit, budget, video_budget=None, max_timeline_mse=None):
     result = {"gate_failures": []}
     try:
         validate_report(report)
+        for label, ceiling in (("video_udp_budget_kbps", video_budget), ("max_timeline_luma_mse", max_timeline_mse)):
+            if ceiling is not None:
+                if isinstance(ceiling, bool) or not isinstance(ceiling,(float,int)) or not math.isfinite(ceiling) or ceiling < 0:
+                    raise ValueError(f"invalid {label}")
+                result[label] = ceiling
+        measured_video = False
+        for sample in report["samples"]:
+            policy = sample["scenario"].split(".")[-1]
+            if policy in NATIVE:
+                v = {m["name"]: m["value"] for m in sample["metrics"]}
+                if (v["decoded_frames"] != FRAMES or v["observed_decode_fps"] < 29.5
+                        or v["on_time_frames"] < 0.95 * FRAMES
+                        or sample["context"]["native_video"]["last_decoded_source_pts_us"] != (FRAMES - 1) * 1_000_000 // 30):
+                    result["gate_failures"].append(
+                        f"{sample['scenario']} run {sample['run']} · {v['observed_decode_fps']:.2f} fps"
+                        f" · {v['on_time_frames']:g}/{FRAMES} frames on time")
+                if v["h264_frames"]:
+                    measured_video = True
+                    for metric, ceiling in (("forward_udp_rate", video_budget), ("timeline_luma_mse", max_timeline_mse)):
+                        if ceiling is not None and v[metric] > ceiling:
+                            result["gate_failures"].append(f"{sample['scenario']} run {sample['run']} · {metric} "
+                                                           f"{v[metric]:.2f} > {ceiling:g}")
+        if not measured_video and (video_budget is not None or max_timeline_mse is not None):
+            raise ValueError("video bandwidth and quality gates require a measured native video segment")
         if budget is not None:
             if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not math.isfinite(budget) or budget <= 0:
                 raise ValueError("invalid stored office bandwidth budget")
@@ -184,8 +238,9 @@ def evaluate(report, baseline, limit, budget):
 
 def collect(args, output, report):
     env = {**os.environ, "CARGO_BUILD_JOBS": "1", "CARGO_TARGET_DIR": str(args.target_dir)}
+    feature = "videotoolbox" if set(args.policies).intersection(NATIVE) else "hybrid"
     cmd = [os.environ.get("CARGO", "cargo"), "build", "--release", "--locked", "-j1",
-           "-p", "mrd-codec-desktop", "--features", "hybrid", "--example", "desktop_probe"]
+           "-p", "mrd-codec-desktop", "--features", feature, "--example", "desktop_probe"]
     if args.offline:
         cmd.append("--offline")
     log = output / "build.log"
@@ -236,14 +291,31 @@ def render(report):
             lines.append(f"| {scene} | {policy} | {values['forward_udp_rate']:.1f} | {values['codec_rate']:.1f} | "
                          f"{values['observed_decode_fps']:.2f} | {values['on_time_frames']:g} | {glyphs} | "
                          f"{values['luma_mse']:.3f} / {values['chroma_mse']:.3f} | {values['scheduled_to_decode_p95']:.2f} |")
-    mixed = [s for s in report["samples"] if s["status"] == "measured" and s["scenario"] == "desktop.mixed.adaptive"]
+    native_rows = [s for s in report["samples"] if s["status"] == "measured" and s.get("context", {}).get("native_video")]
+    if native_rows:
+        lines.extend(["", "## 视频分辨率、丢帧与画质", "",
+                      "| 场景及策略 | 轮次 | 视频编码尺寸 | 视频回调帧 | 重复显示 / 首帧前无图 | 时间线上 Y / UV 均方误差 | 最高一秒前向 Kbps |",
+                      "|---|---:|---|---:|---:|---:|---:|"])
+        for sample in native_rows:
+            ctx = sample["context"]
+            video = ctx["native_video"]
+            v = {m["name"]: m["value"] for m in sample["metrics"]}
+            resolution = "×".join(str(n) for n in video["coded_dimensions"]) if v["h264_frames"] else "全程无损桌面"
+            burst = max(ctx["forward_udp_bytes_by_media_second"]) * 8 / 1000
+            lines.append(f"| {sample['scenario']} | {sample['run']} | {resolution} | {video['verified_video_callback_frames']} | "
+                         f"{v['held_source_frames']:g} / {v['initial_no_picture_frames']:g} | "
+                         f"{v['timeline_luma_mse']:.2f} / {v['timeline_chroma_mse']:.2f} | {burst:.1f} |")
+        lines.extend(["", "时间线质量在编码器跳过输入时，将接收端上一张实际解码画面与当前源帧比较。首次解码前无图的样本单列。"
+                      "桌面以全分辨率核验，半尺寸视频先还原至源画布再比较。逐帧截止时间另行统计。"])
+    mixed = [s for s in report["samples"] if s["status"] == "measured"
+             and s["scenario"] in {f"desktop.mixed.{p}" for p in ADAPTIVE}]
     if mixed:
         lines.extend(["", "## 连续场景中的实际切换", ""])
         for sample in mixed:
             ctx = sample["context"]
             switches = " → ".join(f"{e['source_frame']} 帧 {e['mode']}" for e in ctx["mode_changes"])
             windows = "、".join(f"{n * 8 / 1000:.0f}" for n in ctx["forward_udp_bytes_by_media_second"])
-            lines.append(f"- 第 {sample['run']} 轮，{switches}。逐秒前向 UDP 为 {windows} Kbps。")
+            lines.append(f"- {ctx['actual']} 第 {sample['run']} 轮，{switches}。逐秒前向 UDP 为 {windows} Kbps。")
     lines += ["", "QUIC 两端绑定 IPv4 回环。UDP 字节取自发送端连接计数器，含协议开销和重传。"
               "前向和反向分计，握手预热完成后开始，采样含首帧和末帧确认。分母为 8 秒媒体时长。", "",
               "源时间轴按 30 Hz 调度。实际 fps 使用解码帧数和墙钟耗时。按时交付指下一输入时刻前完成解码。"
@@ -278,6 +350,8 @@ def main(argv=None):
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--max-regression-pct", type=float, default=15)
     parser.add_argument("--office-udp-kbps", type=float, help="maximum median for adaptive static, typing and scroll")
+    parser.add_argument("--video-udp-kbps", type=float, help="maximum trial-average forward UDP Kbps in each native trial containing video")
+    parser.add_argument("--max-timeline-luma-mse", type=float, help="maximum luma MSE including held pictures in each native trial containing video")
     parser.add_argument("--render", type=Path)
     parser.add_argument("--check-report", type=Path, help="validate saved trials and apply gates without rebuilding")
     args = parser.parse_args(argv)
@@ -290,18 +364,25 @@ def main(argv=None):
         parser.error("invalid repeat, duplicate cases or invalid regression threshold")
     if args.office_udp_kbps is not None and (not math.isfinite(args.office_udp_kbps) or args.office_udp_kbps <= 0):
         parser.error("office budget must be finite and positive")
+    for value in (args.video_udp_kbps, args.max_timeline_luma_mse):
+        if value is not None and (not math.isfinite(value) or value < 0):
+            parser.error("video bandwidth and quality limits must be finite and nonnegative")
     if args.check_report:
         try:
             saved = json.loads(args.check_report.read_text(encoding="utf-8"))
             budget = args.office_udp_kbps if args.office_udp_kbps is not None else saved.get("office_udp_budget_kbps")
-            receipt = evaluate(saved, args.baseline, args.max_regression_pct, budget)
+            video_budget = args.video_udp_kbps if args.video_udp_kbps is not None else saved.get("video_udp_budget_kbps")
+            quality_limit = args.max_timeline_luma_mse if args.max_timeline_luma_mse is not None else saved.get("max_timeline_luma_mse")
+            receipt = evaluate(saved, args.baseline, args.max_regression_pct, budget, video_budget, quality_limit)
             receipt["report_sha256"] = digest(args.check_report)
         except (OSError, ValueError, TypeError, KeyError) as error:
             receipt = {"passed": False, "gate_failures": [str(error)]}
         print(json.dumps(receipt, ensure_ascii=False, allow_nan=False))
         return int(not receipt["passed"])
+    if set(args.policies).intersection(NATIVE) and sys.platform != "darwin":
+        parser.error("VideoToolbox collection requires macOS hardware")
     if args.office_udp_kbps is not None and (
-        "adaptive" not in args.policies or not {"static", "typing", "scroll"} <= set(args.scenes)):
+        not set(args.policies).intersection(ADAPTIVE) or not {"static", "typing", "scroll"} <= set(args.scenes)):
         parser.error("office budget needs a positive rate and all three office scenes with adaptive")
     args.target_dir = args.target_dir.resolve()
     output = (args.output or ROOT / "target" / "desktop-bandwidth" /
@@ -313,7 +394,8 @@ def main(argv=None):
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         report["samples"].append({"case": "setup", "status": "failed", "reason": str(error)})
     report["summary"] = perf.aggregate(report["samples"])
-    report.update(evaluate(report, args.baseline, args.max_regression_pct, args.office_udp_kbps))
+    report.update(evaluate(report, args.baseline, args.max_regression_pct, args.office_udp_kbps,
+                           args.video_udp_kbps, args.max_timeline_luma_mse))
     perf.persist(output, report, render)
     print(output / "report.md", flush=True)
     return int(not report["passed"])

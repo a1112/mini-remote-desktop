@@ -4,12 +4,43 @@ use super::{
     read_u16, CodecError, DecodedDesktop, DesktopDecoder, DesktopEncoder, Nv12Size, HEADER, KEY,
     MAGIC,
 };
+#[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+use mrd_codec_videotoolbox::{RealtimeH264Decoder, RealtimeH264Encoder};
 use mrd_encode_openh264::OpenH264Encoder;
 use mrd_pipeline_core::{CapturedFrame, FramePixelFormat, PipelineError, VideoEncoder};
 use openh264::decoder::{DecodedYUV, Decoder};
 use thiserror::Error;
 
 const SIGNATURE: &[u8; 4] = b"MDH1";
+#[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+const HIGH_PROFILE_SIGNATURE: &[u8; 4] = b"MDH2";
+#[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+mod scale;
+#[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+const HALF_HIGH_SIGNATURE: &[u8; 4] = b"MDH3";
+
+#[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum VideoResolution {
+    Full,
+    Half,
+}
+
+#[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+impl VideoResolution {
+    fn format(self, source: Nv12Size) -> Result<(Nv12Size, &'static [u8; 4]), CodecError> {
+        match self {
+            Self::Full => Ok((source, HIGH_PROFILE_SIGNATURE)),
+            Self::Half if source.width.is_multiple_of(4) && source.height.is_multiple_of(4) => {
+                Ok((
+                    Nv12Size::new(source.width / 2, source.height / 2)?,
+                    HALF_HIGH_SIGNATURE,
+                ))
+            }
+            Self::Half => Err(CodecError::Geometry),
+        }
+    }
+}
 const PREFIX: usize = 13;
 const PROBE_US: u64 = 1_000_000;
 const KEY_BURST_BYTES: usize = 64 * 1024;
@@ -42,9 +73,9 @@ impl StreamUnit {
     pub fn codec_len(&self) -> usize {
         self.bytes.len() - PREFIX
     }
-    fn new(mode: Mode, pts: u64, key: bool, data: &[u8]) -> Self {
+    fn new(signature: &[u8; 4], mode: Mode, pts: u64, key: bool, data: &[u8]) -> Self {
         let mut bytes = Vec::with_capacity(PREFIX + data.len());
-        bytes.extend_from_slice(SIGNATURE);
+        bytes.extend_from_slice(signature);
         bytes.push(if mode == Mode::Desktop { 0 } else { 1 });
         bytes.extend_from_slice(&pts.to_le_bytes());
         bytes.extend_from_slice(data);
@@ -59,7 +90,11 @@ impl StreamUnit {
 pub struct HybridEncoder {
     size: Nv12Size,
     desktop: DesktopEncoder,
-    video: OpenH264Encoder,
+    video: Box<dyn VideoEncoder + Send>,
+    hardware_evidence: Option<&'static str>,
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    half_frame: Option<CapturedFrame>,
+    signature: &'static [u8; 4],
     active: Mode,
     video_needs_idr: bool,
     last_rejected: Option<u64>,
@@ -71,10 +106,64 @@ pub struct HybridEncoder {
 
 impl HybridEncoder {
     pub fn new(size: Nv12Size, fps: u32, video_bps: u32) -> Result<Self, HybridError> {
+        let video = OpenH264Encoder::new_for_desktop(size.width, size.height, fps, video_bps)?;
+        Self::with_encoder(size, Box::new(video), SIGNATURE, None)
+    }
+
+    /// Desktop updates retain the source geometry. Both peers select the H.264 geometry.
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    pub fn new_videotoolbox(
+        size: Nv12Size,
+        fps: u32,
+        video_bps: u32,
+        resolution: VideoResolution,
+    ) -> Result<Self, HybridError> {
+        let (video_size, signature) = resolution.format(size)?;
+        let video = RealtimeH264Encoder::new(video_size.width, video_size.height, fps, video_bps)?;
+        let proof = video.hardware_evidence();
+        let mut encoder = Self::with_encoder(size, Box::new(video), signature, Some(proof))?;
+        if resolution == VideoResolution::Half {
+            encoder.half_frame = Some(CapturedFrame::from_cpu(
+                video_size.width,
+                video_size.height,
+                FramePixelFormat::Nv12,
+                0,
+                vec![0; video_size.frame_len()],
+            ));
+        }
+        Ok(encoder)
+    }
+
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    pub fn video_format(&self) -> (&'static str, (usize, usize)) {
+        let dimensions = self
+            .half_frame
+            .as_ref()
+            .map_or((self.size.width, self.size.height), |f| (f.width, f.height));
+        (
+            std::str::from_utf8(self.signature).expect("ASCII format identifier"),
+            dimensions,
+        )
+    }
+
+    pub fn hardware_evidence(&self) -> Option<&'static str> {
+        self.hardware_evidence
+    }
+
+    fn with_encoder(
+        size: Nv12Size,
+        video: Box<dyn VideoEncoder + Send>,
+        signature: &'static [u8; 4],
+        hardware_evidence: Option<&'static str>,
+    ) -> Result<Self, HybridError> {
         Ok(Self {
             size,
             desktop: DesktopEncoder::new(size)?,
-            video: OpenH264Encoder::new_for_desktop(size.width, size.height, fps, video_bps)?,
+            video,
+            signature,
+            hardware_evidence,
+            #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+            half_frame: None,
             active: Mode::Desktop,
             video_needs_idr: true,
             last_rejected: None,
@@ -138,6 +227,7 @@ impl HybridEncoder {
                 self.active = Mode::Desktop;
                 self.byte_credit -= cost;
                 return Ok(Some(StreamUnit::new(
+                    self.signature,
                     Mode::Desktop,
                     pts,
                     unit.is_keyframe,
@@ -154,6 +244,13 @@ impl HybridEncoder {
         if self.video_needs_idr {
             self.video.request_keyframe();
         }
+        #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+        let frame = if let Some(half) = self.half_frame.as_mut() {
+            scale::downsample(frame, half);
+            &*half
+        } else {
+            frame
+        };
         let mut units = self.video.encode(frame)?;
         if units.len() > 1 {
             return Err(CodecError::Invalid("multiple H.264 units per input").into());
@@ -166,6 +263,7 @@ impl HybridEncoder {
         }
         self.video_needs_idr = false;
         Ok(Some(StreamUnit::new(
+            self.signature,
             Mode::H264,
             unit.timestamp_us,
             unit.is_keyframe,
@@ -177,26 +275,69 @@ impl HybridEncoder {
 pub enum Picture<'a> {
     Desktop(DecodedDesktop<'a>),
     H264(DecodedYUV<'a>),
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    VideoToolbox(mrd_pipeline_core::DecodedFrame),
 }
 pub struct TimedPicture<'a> {
     pub timestamp_us: u64,
     pub picture: Picture<'a>,
 }
 
+enum VideoReceive {
+    OpenH264(Box<Decoder>),
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    VideoToolbox(RealtimeH264Decoder),
+}
+
 pub struct HybridDecoder {
     size: Nv12Size,
     desktop: DesktopDecoder,
-    video: Decoder,
+    video: VideoReceive,
+    signature: &'static [u8; 4],
     active: Option<Mode>,
     last_pts: Option<u64>,
 }
 
 impl HybridDecoder {
     pub fn new(size: Nv12Size) -> Result<Self, HybridError> {
+        Self::with_decoder(
+            size,
+            VideoReceive::OpenH264(Box::new(Decoder::new()?)),
+            SIGNATURE,
+        )
+    }
+
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    pub fn new_videotoolbox(
+        size: Nv12Size,
+        resolution: VideoResolution,
+    ) -> Result<Self, HybridError> {
+        let (video_size, signature) = resolution.format(size)?;
+        Self::with_decoder(
+            size,
+            VideoReceive::VideoToolbox(RealtimeH264Decoder::new(
+                video_size.width,
+                video_size.height,
+            )?),
+            signature,
+        )
+    }
+
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    pub fn hardware_decoder_active(&self) -> bool {
+        matches!(&self.video, VideoReceive::VideoToolbox(dec) if dec.hardware_session_active())
+    }
+
+    fn with_decoder(
+        size: Nv12Size,
+        video: VideoReceive,
+        signature: &'static [u8; 4],
+    ) -> Result<Self, HybridError> {
         Ok(Self {
             size,
             desktop: DesktopDecoder::new(size)?,
-            video: Decoder::new()?,
+            video,
+            signature,
             active: None,
             last_pts: None,
         })
@@ -205,7 +346,7 @@ impl HybridDecoder {
     pub fn decode(&mut self, wire: &[u8]) -> Result<Option<TimedPicture<'_>>, HybridError> {
         if wire.len() <= PREFIX
             || wire.len() > PREFIX + self.size.max_packet_len()
-            || &wire[..4] != SIGNATURE
+            || &wire[..4] != self.signature
         {
             return Err(CodecError::Invalid("hybrid header or length").into());
         }
@@ -233,24 +374,41 @@ impl HybridDecoder {
                 )
             }
             1 => {
-                if self.active != Some(Mode::H264) {
-                    if !openh264::nal_units(data).any(|n| {
-                        n.strip_prefix(&[0, 0, 1])
-                            .and_then(|p| p.first())
-                            .is_some_and(|b| b & 31 == 5)
-                    }) {
-                        return Err(CodecError::NeedKeyframe.into());
+                let entering = self.active != Some(Mode::H264);
+                let pic = match &mut self.video {
+                    VideoReceive::OpenH264(dec) => {
+                        if entering {
+                            if !openh264::nal_units(data).any(|n| {
+                                n.strip_prefix(&[0, 0, 1])
+                                    .and_then(|p| p.first())
+                                    .is_some_and(|b| b & 31 == 5)
+                            }) {
+                                return Err(CodecError::NeedKeyframe.into());
+                            }
+                            **dec = Decoder::new()?;
+                        }
+                        let pic = dec.decode(data)?;
+                        if let Some(ref image) = pic {
+                            use openh264::formats::YUVSource;
+                            if image.dimensions() != (self.size.width, self.size.height) {
+                                return Err(CodecError::Geometry.into());
+                            }
+                        }
+                        pic.map(Picture::H264)
                     }
-                    self.video = Decoder::new()?;
-                }
-                let pic = self.video.decode(data)?;
-                if let Some(ref image) = pic {
-                    use openh264::formats::YUVSource;
-                    if image.dimensions() != (self.size.width, self.size.height) {
-                        return Err(CodecError::Geometry.into());
+                    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+                    VideoReceive::VideoToolbox(dec) => {
+                        let picture = dec.decode_frame(data, pts, entering)?;
+                        Some(Picture::VideoToolbox(
+                            if self.signature == HALF_HIGH_SIGNATURE {
+                                scale::expand(picture, self.size)?
+                            } else {
+                                picture
+                            },
+                        ))
                     }
-                }
-                (Mode::H264, pic.map(Picture::H264))
+                };
+                (Mode::H264, pic)
             }
             _ => return Err(CodecError::Invalid("hybrid codec tag").into()),
         };
@@ -263,6 +421,11 @@ impl HybridDecoder {
     }
 
     pub fn flush_video(&mut self) -> Result<Vec<DecodedYUV<'_>>, HybridError> {
-        Ok(self.video.flush_remaining()?)
+        match &mut self.video {
+            VideoReceive::OpenH264(dec) => Ok(dec.flush_remaining()?),
+            // Every successful native submission returned its own timed callback.
+            #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+            VideoReceive::VideoToolbox(_) => Ok(Vec::new()),
+        }
     }
 }
