@@ -80,3 +80,26 @@ python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --offline --link-kbps 
 `--link-kbps` 调整这次测试连接的实际传送容量。回环上的 UDP 转发器只连接这对临时端点，逐包等待与包长对应的串行发送时间，QUIC 证书固定和反向 ACK 流继续生效。报告独立检查转发包数、字节数和实际等待时间。比较基线时要求容量相同。首帧与后续周期关键帧都在链路上实际发送，因带宽排队而错过下一个采集时刻的帧会计入超期。此项使用本机调度，时钟粒度也会增加延迟。
 
 已知链路容量时，桌面编码器先按原方式生成独立关键帧。若帧长超过一帧的传输额度，且第一次压缩已达到 16 倍，编码器再试 Zstandard 12 级并保留较小结果。这样可缩短文字页首帧和周期刷新在窄带链路上的发送时间。增量帧、高熵视频探测和解码格式沿用原有实现。同一命令增加 `--reference-keys` 可在相同限速条件下测量原关键帧。原始数据记录每帧预算和成功缩小的候选关键帧数。
+
+## 平移、遮挡与独立运动对照
+
+`adaptive-vt-pan` 与 `adaptive-vt-pan-500k` 是本机探针可选择的实验流格式。两端显式选择同一格式。Rdesk 产品的会话协商仍使用已有视频格式。桌面和视频的基础策略分别沿用无损 NV12 和实时 H.264。
+
+- 编码器在相邻输入的亮度平面取 24 个空间分散的对比区域，在 ±24 像素内寻找位移。至少四个可辨识区域中须有四分之三同意。发送端将 Y 和成对的 UV 变换到稳定画布，接收端用随帧传来的绝对坐标还原。首次进入纹理运动时保留独立参考，之后扫描两个平面，分别更新新露出和被遮挡的像素。
+- 每个 `MVP1` 消息由四字节标识、两个小端 u16 坐标和一个内层消息组成。基础帧沿用 `MDH1` 或 `MDH2`。自研 `MVD1` 更新携带上一幅已发送画面和当前画面的微秒时间戳、采样间隔，以及一份 Zstandard 压缩的绝对像素矩形。每个 32×32 块最多一个矩形，同一幅中更新区域最多占原始字节的八分之一。能装入预算时保留原像素，超出时按像素块求均值。含连续同色像素的亮度矩形可以较细间隔采样。解码器先验证整份记录，再更新参考图像。
+- 低带宽模式允许独立的 `MVK1` 空间参考帧，携带尺寸、当前时间戳、采样间隔和压缩后的 Y、U、V 采样值。接收端还原成原尺寸，原图细节受采样间隔限制。运动期间每四秒或显式请求时可刷新。发生无法预测的跳切时也可发送独立参考。预测中断的普通视频从独立 H.264 帧恢复。缺失上一幅画面的更新会被拒绝，新的独立帧可以恢复。
+- 更新包上限为额定每帧字节数的 70%。指定实际链路容量时，增量最多使用半个帧间隔的传输额度，空间参考最多两个间隔，仍须满足编码目标的预算。报告记录选定上限和两个包型实测最大长度。相同图片内容的重复区域可能来自有损参考，某一帧的更新字节精确也不能说明整幅画面无损。
+
+原 `motion` 样本是一幅纹理整体平移。额外的 `color-pan` 从更大的彩色图中取景，每 40 帧换向，含一次幅度超出搜索范围的跳切，以及单独运动的四位标记。`independent-windows` 的四个区域沿不同方向运动。编码器只收到 NV12 与采集时间。报告保存新样本源码的 SHA-256，逐帧核对移动标记四位是否全部正确。实时验收另外要求 240 个输入中至少 228 个标记完整可读。时间线误差计入显示旧画面的时刻，满足帧数和带宽只说明相应两项达标。
+
+```sh
+python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --offline \
+  --scenes motion color-pan independent-windows mixed --policies adaptive-vt adaptive-vt-pan \
+  --repeat 3 --output target/pan-high
+python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --check-report target/pan-high/results.json \
+  --compare-policies adaptive-vt adaptive-vt-pan
+python3 tests/benchmarks/scripts/run_desktop_bandwidth.py --offline --link-kbps 500 \
+  --scenes motion color-pan --policies adaptive-vt-pan-500k --repeat 3 --video-udp-kbps 500
+```
+
+同一报告的策略对照返回同一场景同轮候选减基线的差、单位、性能方向和差值中位数，同时附报告与可执行文件摘要。可用 `--max-timeline-luma-mse` 对画质设独立门限。整轮源帧、真实网络发送量、峰值、截止时间、标记和质量门限分别保留。

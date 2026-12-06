@@ -6,6 +6,8 @@ use zstd::bulk::{Compressor, Decompressor};
 
 #[cfg(feature = "hybrid")]
 pub mod hybrid;
+#[cfg(feature = "hybrid")]
+pub mod stabilized;
 
 const MAGIC: &[u8; 4] = b"MDT1";
 const HEADER: usize = 25;
@@ -27,7 +29,7 @@ pub enum CodecError {
     Compression(#[from] io::Error),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Nv12Size {
     width: usize,
     height: usize,

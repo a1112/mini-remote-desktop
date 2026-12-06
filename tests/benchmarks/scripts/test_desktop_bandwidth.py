@@ -32,6 +32,71 @@ def report():
 
 
 class DesktopReports(unittest.TestCase):
+    def test_motion_updates_are_independently_counted_and_overlay_coverage_is_gated(self):
+        policy = "adaptive-vt-pan-500k"
+        r = report()
+        s = r["samples"][0]
+        s["scenario"] = "desktop.color-pan." + policy
+        fingerprint = "b" * 64
+        r["metadata"].update(binary_sha256="a"*64, probe_source_sha256={bench.MOTION_CORPUS:fingerprint})
+        r["metadata"]["options"].update(scenes=["color-pan"], policies=[policy], motion_corpus_sha256=fingerprint)
+        ctx = s["context"]
+        ctx.update(actual=policy, source="desktop-motion-nv12-v1",
+                   mode_changes=[dict(source_frame=i,mode=m) for i,m in
+                                 ((0,"SpatialKey"),(1,"MotionPatch"),(120,"SpatialKey"),(121,"MotionPatch"))],
+                   native_video=dict(wire="MDH2",coded_dimensions=[1920,1080],encoder_evidence="session_hardware_property",
+                         decoder_property_confirmed=False,verified_video_callback_frames=0,rate_control_dropped_inputs=0,
+                         last_decoded_source_pts_us=7966666),
+                   viewport=dict(format="MVP1",moving_inputs=238,uncertain_inputs=1,shifted_decoded_frames=238,
+                         transmitted_updates=238,exact_updates=1,sampled_updates=237,spatial_keys=2,
+                         spatial_key_steps={"12":2},replaced_video_keys=1,update_budget_bytes=1458,
+                         key_budget_bytes=15625,largest_update_bytes=1400,largest_spatial_key_bytes=750))
+        next(m for m in s["metrics"] if m["name"] == "desktop_frames")["value"] = 0
+        next(m for m in s["metrics"] if m["name"] == "largest_packet")["value"] = 1400
+        for name in ("timeline_luma_mse","timeline_chroma_mse","held_source_frames","initial_no_picture_frames"):
+            s["metrics"].append(dict(name=name, unit="levels_squared" if name.endswith("mse") else "frames",
+                                     direction="lower",value=0))
+        s["metrics"].append(dict(name="correct_overlay_frames",unit="frames",direction="higher",value=239))
+        r["summary"] = perf.aggregate([s])
+        self.assertTrue(bench.evaluate(r,None,15,None,video_budget=11)["passed"])
+        for obj, k, invalid in (("viewport","transmitted_updates",239),("viewport","spatial_key_steps",{"2":2}),
+                                ("native_video","verified_video_callback_frames",2),("viewport","largest_update_bytes",1459),
+                                ("viewport","key_budget_bytes",40000)):
+            changed=copy.deepcopy(s)
+            changed["context"][obj][k]=invalid
+            with self.assertRaises(ValueError):
+                bench.validate_sample(changed,"color-pan",policy)
+        s["metrics"][-1]["value"] = 220
+        r["summary"] = perf.aggregate([s])
+        receipt = bench.evaluate(r,None,15,None,video_budget=9)
+        self.assertTrue(any("overlays" in e for e in receipt["gate_failures"]))
+        self.assertTrue(any("forward_udp_rate" in e for e in receipt["gate_failures"]))
+        r["metadata"]["options"]["motion_corpus_sha256"] = "c"*64
+        with self.assertRaises(ValueError):
+            bench.validate_report(r)
+
+    def test_policy_pairs_retain_sign_and_require_the_same_binary_and_all_repeats(self):
+        r = report()
+        other = copy.deepcopy(r["samples"][0])
+        other["scenario"] = "desktop.static.desktop"
+        other["context"]["actual"] = "desktop"
+        next(m for m in other["metrics"] if m["name"]=="decode_p95")["value"] = 3
+        r["samples"].append(other)
+        r["summary"] = perf.aggregate(r["samples"])
+        r["metadata"]["options"]["policies"].append("desktop")
+        with self.assertRaises(ValueError):
+            bench.paired_policies(r,"adaptive","desktop")
+        r["metadata"]["binary_sha256"] = "f"*64
+        comparison = bench.paired_policies(r,"adaptive","desktop")
+        row = next(m for m in comparison["rows"] if m["metric"]=="decode_p95")
+        self.assertEqual((row["candidate_minus_reference"],row["median_delta"]),([2],2))
+        for pair in (("adaptive","adaptive"),("desktop","adaptive-vt")):
+            with self.assertRaises(ValueError):
+                bench.paired_policies(r,*pair)
+        r["samples"].pop()
+        with self.assertRaises(ValueError):
+            bench.paired_policies(r,"adaptive","desktop")
+
     def test_recorded_bottleneck_requires_actual_datagram_time_and_same_capacity(self):
         sample = trial()
         ctx = sample["context"]

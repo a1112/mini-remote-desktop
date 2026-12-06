@@ -1,4 +1,6 @@
 //! One process per synthetic scene/policy trial. All sockets are literal loopback.
+#[path = "../../../../tests/benchmarks/fixtures/desktop_motion_scenes.rs"]
+mod desktop_motion_scenes;
 #[path = "../../../../tests/benchmarks/fixtures/desktop_scenes.rs"]
 mod desktop_scenes;
 mod link;
@@ -6,7 +8,10 @@ mod quality;
 
 use bytes::Bytes;
 use desktop_scenes::{DesktopCorpus, FPS, FRAMES, H, W};
-use mrd_codec_desktop::hybrid::{HybridDecoder, HybridEncoder, Mode, Picture};
+use mrd_codec_desktop::hybrid::{HybridDecoder, HybridEncoder, Picture};
+use mrd_codec_desktop::stabilized::Mode;
+#[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+use mrd_codec_desktop::stabilized::{StabilizedDecoder, StabilizedEncoder};
 use mrd_codec_desktop::{DesktopDecoder, DesktopEncoder, Nv12Size};
 use mrd_encode_openh264::OpenH264Encoder;
 use mrd_pipeline_core::{CapturedFrame, FramePixelFormat, VideoEncoder};
@@ -25,6 +30,8 @@ enum Codec {
     Desktop(Box<DesktopEncoder>, DesktopDecoder),
     H264(Box<OpenH264Encoder>, Box<Decoder>),
     Hybrid(Box<HybridEncoder>, Box<HybridDecoder>),
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    Stabilized(Box<StabilizedEncoder>, Box<StabilizedDecoder>),
 }
 
 struct Packet {
@@ -42,9 +49,13 @@ impl Codec {
                 Box::new(HybridDecoder::new(size)?),
             )),
             #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
-            "adaptive-vt" | "adaptive-vt-500k" | "adaptive-vt-500k-half" => {
+            "adaptive-vt"
+            | "adaptive-vt-500k"
+            | "adaptive-vt-500k-half"
+            | "adaptive-vt-pan"
+            | "adaptive-vt-pan-500k" => {
                 use mrd_codec_desktop::hybrid::VideoResolution;
-                let rate = if policy == "adaptive-vt" {
+                let rate = if !policy.contains("500k") {
                     8_000_000
                 } else {
                     500_000
@@ -54,12 +65,20 @@ impl Codec {
                 } else {
                     VideoResolution::Full
                 };
-                Ok(Self::Hybrid(
-                    Box::new(HybridEncoder::new_videotoolbox(
-                        size, FPS as u32, rate, resolution,
-                    )?),
-                    Box::new(HybridDecoder::new_videotoolbox(size, resolution)?),
-                ))
+                let encoder = HybridEncoder::new_videotoolbox(size, FPS as u32, rate, resolution)?;
+                let decoder = HybridDecoder::new_videotoolbox(size, resolution)?;
+                if policy.contains("-pan") {
+                    let mut encoder = StabilizedEncoder::new(size, encoder, rate, FPS as u32)?;
+                    if policy.ends_with("-500k") {
+                        encoder.set_spatial_key_budget(rate as usize / 32);
+                    }
+                    Ok(Self::Stabilized(
+                        Box::new(encoder),
+                        Box::new(StabilizedDecoder::new(size, decoder)?),
+                    ))
+                } else {
+                    Ok(Self::Hybrid(Box::new(encoder), Box::new(decoder)))
+                }
             }
             "desktop" | "desktop-spans" => {
                 let mut encoder = DesktopEncoder::new(size)?;
@@ -83,6 +102,13 @@ impl Codec {
 
     fn encode(&mut self, frame: &CapturedFrame) -> Result<Option<Packet>> {
         match self {
+            #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+            Self::Stabilized(enc, _) => Ok(enc.encode(frame, false)?.map(|u| Packet {
+                key: u.is_keyframe,
+                mode: u.mode,
+                codec_bytes: u.codec_bytes,
+                message: u.bytes.into(),
+            })),
             Self::Desktop(enc, _) => {
                 let packet = enc.encode(&frame.data, frame.timestamp_us, false)?;
                 Ok(Some(Packet {
@@ -112,7 +138,7 @@ impl Codec {
             }
             Self::Hybrid(enc, _) => Ok(enc.encode(frame, false)?.map(|u| Packet {
                 key: u.is_keyframe,
-                mode: u.mode,
+                mode: u.mode.into(),
                 codec_bytes: u.codec_len(),
                 message: u.bytes.into(),
             })),
@@ -129,6 +155,27 @@ impl Codec {
         quality: &mut Quality,
     ) -> Result<Option<Instant>> {
         match self {
+            #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+            Self::Stabilized(_, dec) => {
+                let Some(pic) = dec.decode(wire)? else {
+                    return Ok(None);
+                };
+                let end = Instant::now();
+                assert_eq!(pic.timestamp_us, frame.timestamp_us);
+                match pic.mode {
+                    Mode::MotionPatch | Mode::SpatialKey => {
+                        assert!(pic.native_timestamp.is_none());
+                        quality.score_nv12(index, typing, &frame.data, pic.nv12, W);
+                    }
+                    Mode::Desktop => quality.lossless(index, typing, &frame.data, pic.nv12),
+                    Mode::H264 => {
+                        assert_eq!(pic.native_timestamp, Some(frame.timestamp_us));
+                        quality.native_callbacks += 1;
+                        quality.score_nv12(index, typing, &frame.data, pic.nv12, W);
+                    }
+                }
+                Ok(Some(end))
+            }
             Self::Hybrid(_, dec) => {
                 let Some(pic) = dec.decode(wire)? else {
                     return Ok(None);
@@ -227,18 +274,22 @@ async fn main() -> Result<()> {
         return Err("usage: desktop_probe SCENE POLICY [FORWARD_UDP_KBPS [reference-keys]]".into());
     }
     let (scene, policy) = (&args[0], &args[1]);
-    if !["static", "typing", "scroll", "motion", "mixed"].contains(&scene.as_str()) {
+    let held_out = desktop_motion_scenes::NAMES.contains(&scene.as_str());
+    if !held_out && !["static", "typing", "scroll", "motion", "mixed"].contains(&scene.as_str()) {
         return Err("unknown scene".into());
     }
     let size = Nv12Size::new(W, H)?;
     let open_start = Instant::now();
     let mut codec = Codec::new(policy, size)?;
     let capacity = args.get(2).map(|s| s.parse::<u32>()).transpose()?;
-    if let Some(kbps) = capacity.filter(|_| args.len() == 3) {
+    if let Some(kbps) = capacity {
+        let compact = args.len() == 3;
         match &mut codec {
-            Codec::Hybrid(enc, _) => enc.set_link_capacity(kbps, FPS as u32)?,
-            Codec::Desktop(enc, _) => enc.set_link_capacity(kbps, FPS as u32)?,
-            Codec::H264(_, _) => {}
+            Codec::Hybrid(enc, _) if compact => enc.set_link_capacity(kbps, FPS as u32)?,
+            Codec::Desktop(enc, _) if compact => enc.set_link_capacity(kbps, FPS as u32)?,
+            #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+            Codec::Stabilized(enc, _) => enc.set_link_capacity(kbps, FPS as u32, compact)?,
+            _ => {}
         }
     }
     let codec_open = open_start.elapsed();
@@ -254,9 +305,11 @@ async fn main() -> Result<()> {
     let start_rx = pair.server.udp_bytes_sent();
     let link_start = link.as_ref().map(|l| l.counters()).transpose()?;
     let corpus = DesktopCorpus::new();
+    let motion_corpus = held_out.then(desktop_motion_scenes::MotionCorpus::new);
     let mut frame =
         CapturedFrame::from_cpu(W, H, FramePixelFormat::Nv12, 0, vec![0; size.frame_len()]);
     let mut quality = Quality::default();
+    quality.check_badge = held_out;
     if policy.starts_with("adaptive-vt") {
         quality.display = Some(quality::DisplayQuality::default());
     }
@@ -274,6 +327,10 @@ async fn main() -> Result<()> {
     let mut modes = Vec::new();
     let mut previous_mode = None;
     let mut desktop_frames = 0;
+    let mut patch_frames = 0;
+    let mut spatial_frames = 0;
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    let (mut peak_patch, mut peak_spatial_key) = (0, 0);
     let mut skipped_inputs = 0;
     #[cfg(unix)]
     let before = usage()?;
@@ -287,7 +344,11 @@ async fn main() -> Result<()> {
             windows[index / FPS - 1] = snapshot - window_tx;
             window_tx = snapshot;
         }
-        corpus.draw(scene, index, &mut frame.data);
+        if let Some(c) = &motion_corpus {
+            c.draw(scene, index, &mut frame.data);
+        } else {
+            corpus.draw(scene, index, &mut frame.data);
+        }
         let enc_start = Instant::now();
         let packet = codec.encode(&frame)?;
         let enc_end = Instant::now();
@@ -301,8 +362,23 @@ async fn main() -> Result<()> {
         };
         coded += 1;
         desktop_frames += usize::from(packet.mode == Mode::Desktop);
+        patch_frames += usize::from(packet.mode == Mode::MotionPatch);
+        spatial_frames += usize::from(packet.mode == Mode::SpatialKey);
+        #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+        match packet.mode {
+            Mode::MotionPatch => peak_patch = peak_patch.max(packet.message.len()),
+            Mode::SpatialKey => peak_spatial_key = peak_spatial_key.max(packet.message.len()),
+            _ => {}
+        }
         if previous_mode != Some(packet.mode) {
-            assert!(packet.key, "a mode transition must start with a keyframe");
+            if packet.mode == Mode::MotionPatch {
+                assert!(matches!(previous_mode, Some(Mode::H264 | Mode::SpatialKey)));
+            } else {
+                assert!(
+                    packet.key,
+                    "a base codec transition must start with a keyframe"
+                );
+            }
             modes.push(json!({"source_frame":index,"mode":format!("{:?}",packet.mode)}));
             previous_mode = Some(packet.mode);
         }
@@ -344,6 +420,10 @@ async fn main() -> Result<()> {
         );
     }
     let seconds = FRAMES as f64 / FPS as f64;
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    if let Codec::Stabilized(_, decoder) = &mut codec {
+        assert!(decoder.flush_is_empty()?);
+    }
     tokio::time::sleep_until((start + Duration::from_secs_f64(seconds)).into()).await;
     let wall = start.elapsed().as_secs_f64();
     #[cfg(unix)]
@@ -370,7 +450,7 @@ async fn main() -> Result<()> {
         metric("desktop_frames", desktop_frames as f64, "frames", "neutral"),
         metric(
             "h264_frames",
-            (coded - desktop_frames) as f64,
+            (coded - desktop_frames - patch_frames - spatial_frames) as f64,
             "frames",
             "neutral",
         ),
@@ -434,6 +514,14 @@ async fn main() -> Result<()> {
         metrics.push(metric("fixture_peak_rss", after.1, "MiB", "lower"));
     }
     encode.metrics("encode", &mut metrics);
+    if held_out {
+        metrics.push(metric(
+            "correct_overlay_frames",
+            quality.correct_overlays as f64,
+            "frames",
+            "higher",
+        ));
+    }
     if let Some(display) = &quality.display {
         let (y, uv) = display.mse_with_delivered(&quality);
         metrics.push(metric("timeline_luma_mse", y, "levels_squared", "lower"));
@@ -458,6 +546,9 @@ async fn main() -> Result<()> {
         "requested":policy,"actual":policy,"transport":"quic.persistent.loopback","frame_count":FRAMES,
         "forward_udp_bytes_by_media_second":windows,"mode_changes":modes,"fixture_process_cpu_definition":"both peers, corpus generation and pixel verification; one core = 100%"});
     context["codec_open_ms"] = json!(codec_open.as_secs_f64() * 1000.0);
+    if held_out {
+        context["source"] = json!("desktop-motion-nv12-v1");
+    }
     if let (Some(link), Some(before), Some(kbps)) = (&link, link_start, capacity) {
         let after = link.counters()?;
         context["transport"] = json!("quic.persistent.loopback.serialized_udp");
@@ -465,6 +556,8 @@ async fn main() -> Result<()> {
             Codec::Hybrid(enc, _) => enc.key_compression_stats(),
             Codec::Desktop(enc, _) => enc.key_compression_stats(),
             Codec::H264(_, _) => None,
+            #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+            Codec::Stabilized(enc, _) => enc.inner().key_compression_stats(),
         };
         context["forward_link"] = json!({"capacity_kbps":kbps,"forwarded_udp_bytes":after.bytes-before.bytes,
             "key_budget_bytes":key_stats.map(|(budget,_)|budget),"smaller_keys":key_stats.map_or(0,|(_,count)|count),
@@ -472,7 +565,20 @@ async fn main() -> Result<()> {
             "actual_service_ns":after.service_ns-before.service_ns,"reverse":"unshaped"});
     }
     #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
-    if let Codec::Hybrid(encoder, decoder) = &codec {
+    if let Some((encoder, decoder)) = match &codec {
+        Codec::Hybrid(enc, dec) => Some((&**enc, &**dec)),
+        Codec::Stabilized(enc, dec) => {
+            let (update_budget, key_budget) = enc.budgets();
+            context["viewport"] = json!({"format":"MVP1","moving_inputs":enc.moving_inputs,"uncertain_inputs":enc.uncertain_inputs,
+                "shifted_decoded_frames":dec.shifted_outputs,"exact_updates":dec.exact_updates,
+                "sampled_updates":dec.sampled_updates,"transmitted_updates":patch_frames,
+                "spatial_keys":spatial_frames,"spatial_key_steps":dec.spatial_key_steps,
+                "replaced_video_keys":enc.replaced_video_keys,"update_budget_bytes":update_budget,
+                "key_budget_bytes":key_budget,"largest_update_bytes":peak_patch,"largest_spatial_key_bytes":peak_spatial_key});
+            Some((enc.inner(), dec.inner()))
+        }
+        _ => None,
+    } {
         if let Some(proof) = encoder.hardware_evidence() {
             let (format, dimensions) = encoder.video_format();
             context["native_video"] = json!({"wire":format,"coded_dimensions":dimensions,"encoder_evidence":proof,

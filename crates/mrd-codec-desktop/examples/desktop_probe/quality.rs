@@ -89,6 +89,8 @@ impl DisplayQuality {
 }
 
 pub struct Quality {
+    pub check_badge: bool,
+    pub correct_overlays: usize,
     errors: GridErrors,
     pub display: Option<DisplayQuality>,
     correct_glyphs: [bool; FRAMES.div_ceil(5)],
@@ -100,6 +102,8 @@ pub struct Quality {
 impl Default for Quality {
     fn default() -> Self {
         Self {
+            check_badge: false,
+            correct_overlays: 0,
             errors: GridErrors::default(),
             display: None,
             correct_glyphs: [false; FRAMES.div_ceil(5)],
@@ -120,6 +124,7 @@ impl Quality {
         };
         self.errors.y.count += samples(W, H);
         self.errors.uv.count += 2 * samples(W / 2, H / 2);
+        self.overlay(index, decoded, W);
         if let Some(display) = &mut self.display {
             display.remember(decoded, W);
         }
@@ -149,11 +154,23 @@ impl Quality {
         let mrd_pipeline_core::DecodedFrameData::CpuNv12 { data, pitch } = &pic.data else {
             panic!("NV12 readback required")
         };
+        self.score_nv12(index, typing, source, data, *pitch);
+    }
+
+    #[cfg(all(target_os = "macos", feature = "videotoolbox"))]
+    pub fn score_nv12(
+        &mut self,
+        index: usize,
+        typing: bool,
+        source: &[u8],
+        data: &[u8],
+        pitch: usize,
+    ) {
         if let Some(display) = &mut self.display {
-            display.remember(data, *pitch);
+            display.remember(data, pitch);
         }
         let (y, uv) = data.split_at(pitch * H);
-        self.lossy_grid(index, typing, source, y, *pitch, |row, x| {
+        self.lossy_grid(index, typing, source, y, pitch, |row, x| {
             let p = row * pitch + x * 2;
             (uv[p], uv[p + 1])
         });
@@ -169,9 +186,26 @@ impl Quality {
         chroma: impl Fn(usize, usize) -> (u8, u8),
     ) {
         self.errors.sample(index, source, luma, stride, chroma);
+        self.overlay(index, luma, stride);
         if typing {
             self.glyph(index, luma, stride);
         }
+    }
+
+    fn overlay(&mut self, index: usize, pixels: &[u8], stride: usize) {
+        if !self.check_badge {
+            return;
+        }
+        use super::desktop_motion_scenes::{badge, badge_bit};
+        let (x, y) = badge(index);
+        let correct = (0..4).all(|bit| {
+            let sum: usize = [(5, 5), (10, 5), (5, 10), (10, 10)]
+                .iter()
+                .map(|(dx, dy)| usize::from(pixels[(y + dy) * stride + x + bit * 16 + dx]))
+                .sum();
+            (sum >= 128 * 4) == badge_bit(index, bit)
+        });
+        self.correct_overlays += usize::from(correct);
     }
 
     fn glyph(&mut self, index: usize, pixels: &[u8], stride: usize) {

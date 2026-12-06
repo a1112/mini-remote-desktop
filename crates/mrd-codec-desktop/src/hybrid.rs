@@ -105,6 +105,9 @@ pub struct HybridEncoder {
 }
 
 impl HybridEncoder {
+    pub(crate) fn supports_viewport(&self, size: Nv12Size) -> bool {
+        self.size == size && self.signature != b"MDH3"
+    }
     pub fn new(size: Nv12Size, fps: u32, video_bps: u32) -> Result<Self, HybridError> {
         let video = OpenH264Encoder::new_for_desktop(size.width, size.height, fps, video_bps)?;
         Self::with_encoder(size, Box::new(video), SIGNATURE, None)
@@ -307,6 +310,9 @@ pub struct HybridDecoder {
 }
 
 impl HybridDecoder {
+    pub(crate) fn supports_viewport(&self, size: Nv12Size) -> bool {
+        self.size == size && self.signature != b"MDH3"
+    }
     pub fn new(size: Nv12Size) -> Result<Self, HybridError> {
         Self::with_decoder(
             size,
@@ -426,6 +432,10 @@ impl HybridDecoder {
             timestamp_us: pts,
             picture,
         }))
+    }
+
+    pub(crate) fn require_independent(&mut self) {
+        self.active = None;
     }
 
     pub fn flush_video(&mut self) -> Result<Vec<DecodedYUV<'_>>, HybridError> {
