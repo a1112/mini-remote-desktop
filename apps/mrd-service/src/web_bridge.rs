@@ -235,7 +235,8 @@ pub async fn spawn_from_env(ipc_server: IpcServer) -> Result<Option<JoinHandle<R
 }
 
 /// Enable only the local status surface in the Linux machine service.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) async fn spawn_linux_status(
     ipc_server: IpcServer,
 ) -> Result<Option<JoinHandle<Result<()>>>> {
