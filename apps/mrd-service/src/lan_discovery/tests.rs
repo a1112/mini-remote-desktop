@@ -3211,7 +3211,28 @@ async fn attended_lan_remote_control_reaches_input_after_consent() {
 #[tokio::test]
 #[ignore = "requires two owned fixture apps and matching signed media backends"]
 async fn attended_macos_application_share_loopback() {
-    run_attended_lan_session_fixture(AttendedFixture::Application).await;
+    run_attended_lan_session_fixture(AttendedFixture::Application("h264")).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires two owned fixture apps and matching signed media backends"]
+async fn attended_macos_application_share_loopback_hevc() {
+    run_attended_lan_session_fixture(AttendedFixture::Application("hevc")).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires two owned fixture apps and matching signed media backends"]
+async fn attended_macos_application_share_loopback_av1() {
+    run_attended_lan_session_fixture(AttendedFixture::Application("av1")).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires two owned fixture apps and matching signed media backends"]
+async fn attended_macos_application_share_loopback_auto() {
+    run_attended_lan_session_fixture(AttendedFixture::Application("auto")).await;
 }
 
 #[derive(PartialEq, Eq)]
@@ -3221,7 +3242,7 @@ enum AttendedFixture {
     #[cfg(target_os = "macos")]
     SignedCapture,
     #[cfg(target_os = "macos")]
-    Application,
+    Application(&'static str),
 }
 
 async fn run_attended_lan_session_fixture(mode: AttendedFixture) {
@@ -3229,26 +3250,33 @@ async fn run_attended_lan_session_fixture(mode: AttendedFixture) {
     let request_keyboard = match mode {
         AttendedFixture::SignedInput => true,
         #[cfg(target_os = "macos")]
-        AttendedFixture::Application => true,
+        AttendedFixture::Application(_) => true,
         _ => false,
     };
     #[cfg(target_os = "macos")]
     let _native_capture = mode != AttendedFixture::Synthetic;
     #[cfg(target_os = "macos")]
-    let application =
-        (mode == AttendedFixture::Application).then(application_share_test::Fixture::from_env);
+    let application = matches!(mode, AttendedFixture::Application(_))
+        .then(application_share_test::Fixture::from_env);
     #[cfg(target_os = "macos")]
-    let performance = signed_lan_performance::Config::from_env(_native_capture);
+    let performance =
+        signed_lan_performance::Config::from_env(_native_capture && application.is_none());
     let default_profile = MediaProfile {
         width: 640,
         height: 360,
         fps: 30,
         bitrate_mbps: 5,
-        codec: "h264".into(),
+        codec: match mode {
+            #[cfg(target_os = "macos")]
+            AttendedFixture::Application(codec) => codec,
+            _ => "h264",
+        }
+        .into(),
         ..MediaProfile::default()
     };
     #[cfg(target_os = "macos")]
     let requested_profile = match performance.as_ref() {
+        None if matches!(mode, AttendedFixture::Application("auto")) => None,
         Some(config) => config.profile(),
         None => Some(default_profile.clone()),
     };
@@ -3666,8 +3694,14 @@ async fn run_attended_lan_session_fixture(mode: AttendedFixture) {
             .await
             .snapshot(&session_id);
         if performance.is_none() {
-            assert_eq!(sender.active_encoder.as_deref(), Some("videotoolbox_h264"));
-            assert_eq!(receiver.active_decoder.as_deref(), Some("videotoolbox"));
+            let (encoder, decoder) = match verified_profile.codec.as_str() {
+                "h264" => ("videotoolbox_h264", "videotoolbox"),
+                "hevc" => ("videotoolbox_hevc", "videotoolbox_hevc"),
+                "av1" => ("libaom_av1", "libaom_av1"),
+                codec => panic!("unexpected codec in macOS native capture fixture: {codec}"),
+            };
+            assert_eq!(sender.active_encoder.as_deref(), Some(encoder));
+            assert_eq!(receiver.active_decoder.as_deref(), Some(decoder));
         }
         eprintln!(
             "signed native capture source {}, {} {:?}/{:?} over QUIC: {} received, {} decoded, {}x{}",
@@ -3689,6 +3723,10 @@ async fn run_attended_lan_session_fixture(mode: AttendedFixture) {
                 &controller_state,
                 &session_id,
                 native_source_id.as_deref().unwrap(),
+                match mode {
+                    AttendedFixture::Application(codec) => codec,
+                    _ => unreachable!(),
+                },
             )
             .await;
     }
@@ -4397,6 +4435,52 @@ fn media_profile_negotiation_normalizes_h265_aliases_to_hevc() {
             LanAccessUnitCodec::Hevc
         );
     }
+}
+
+#[test]
+fn h266_request_reports_actual_h264_lan_fallback() {
+    for codec in ["h266", "H.266", "vvc"] {
+        let negotiation = negotiate_media_profile(Some(MediaProfile {
+            width: 640,
+            height: 360,
+            fps: 30,
+            bitrate_mbps: 2,
+            codec: codec.into(),
+            ..MediaProfile::default()
+        }))
+        .unwrap();
+        assert_eq!(negotiation.requested.codec, codec);
+        assert_eq!(negotiation.status, "downgraded");
+        assert_eq!(negotiation.selected.codec, "h264");
+        eprintln!(
+            "{codec} -> {} ({})",
+            negotiation.selected.codec, negotiation.status
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the installed signed capture and codec catalog"]
+fn signed_macos_av1_preflight_supports_both_directions() {
+    let caps = lan_media_capabilities();
+    let profile = MediaProfile {
+        width: 640,
+        height: 360,
+        fps: 30,
+        bitrate_mbps: 2,
+        codec: "av1".into(),
+        ..MediaProfile::default()
+    };
+    ensure_peer_supports_requested_media(
+        &DeviceId("fixture".into()),
+        "quic",
+        &test_required_lan_media_transports(),
+        Some(&profile),
+        &caps,
+    )
+    .unwrap();
+    ensure_peer_can_receive_selected_media("fixture", &profile, &caps).unwrap();
 }
 
 #[test]

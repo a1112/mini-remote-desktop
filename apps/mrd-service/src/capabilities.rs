@@ -597,6 +597,25 @@ fn add_encode_capabilities(
     probe_mode: CapabilityProbeMode,
     backends: &mrd_kernel::BackendSource,
 ) {
+    let (av1_status, av1_reason) = match probe_mode {
+        CapabilityProbeMode::Static => (
+            CapabilityStatus::Supported,
+            "Requires the signed codec backend".to_string(),
+        ),
+        CapabilityProbeMode::Runtime => classify_runtime_probe(
+            "libaom AV1 software encode",
+            crate::hardware_codec::probe_libaom_encoder(backends).map_err(|e| e.to_string()),
+        ),
+    };
+    push_item(
+        items,
+        platform,
+        CapabilityDomain::Encode,
+        "encode.libaom_av1",
+        "libaom AV1 encode",
+        av1_status,
+        Some(&av1_reason),
+    );
     let (status, reason) = match probe_mode {
         CapabilityProbeMode::Static => (
             CapabilityStatus::Supported,
@@ -715,6 +734,27 @@ fn add_decode_capabilities(
     probe_mode: CapabilityProbeMode,
     backends: &mrd_kernel::BackendSource,
 ) {
+    let (av1_status, av1_reason) = match probe_mode {
+        CapabilityProbeMode::Static => (
+            CapabilityStatus::Supported,
+            "Requires the signed codec backend".to_string(),
+        ),
+        CapabilityProbeMode::Runtime => classify_runtime_probe(
+            "libaom AV1 software decode",
+            crate::hardware_codec::decoder(backends, "libaom_av1")
+                .map(drop)
+                .map_err(|e| e.to_string()),
+        ),
+    };
+    push_item(
+        items,
+        platform,
+        CapabilityDomain::Decode,
+        "decode.libaom_av1",
+        "libaom AV1 decode",
+        av1_status,
+        Some(&av1_reason),
+    );
     let (status, reason) = match probe_mode {
         CapabilityProbeMode::Static => (
             CapabilityStatus::Supported,

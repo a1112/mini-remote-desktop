@@ -180,6 +180,7 @@ fn intent_rejects_non_normalized_profile_and_request_commitment_mismatch() {
     let controller = identity();
     let mut profile_request = request();
     profile_request.requested_profile = Some(WanMediaProfileV3 {
+        decoder_codecs: Vec::new(),
         width: 1920,
         height: 1080,
         fps: 60,
@@ -239,10 +240,59 @@ fn grant_carries_the_exact_intent_commitment_and_cannot_expand_scope() {
 }
 
 #[test]
+fn automatic_codec_offer_binds_exact_choices_order_and_media_limits() {
+    let mut offered: WanMediaProfileV3 = serde_json::from_value(serde_json::json!({
+        "width": 1280, "height": 720, "fps": 30, "bitrate_mbps": 8,
+        "codec": "auto", "decoder_codecs": ["hevc","av1"]
+    }))
+    .unwrap();
+    let mut requested = request();
+    requested.requested_profile = Some(offered.clone());
+    let commitment = requested.commitment().unwrap();
+    assert_eq!(
+        commitment,
+        "6ee38fd50e07bc13c4e5d431ecacae5360041873be2d4f3379125b1adb8bf271"
+    );
+    let mut selected = offered.clone();
+    selected.codec = "av1".into();
+    selected.decoder_codecs.clear();
+    assert!(mrd_signal_proto::profile_within(
+        Some(&selected),
+        Some(&offered)
+    ));
+    assert!(!serde_json::to_string(&selected)
+        .unwrap()
+        .contains("decoder_codecs"));
+    assert!(!mrd_signal_proto::profile_within(
+        Some(&offered),
+        Some(&offered)
+    ));
+    assert!(!mrd_signal_proto::profile_within(None, Some(&offered)));
+    selected.width += 2;
+    assert!(!mrd_signal_proto::profile_within(
+        Some(&selected),
+        Some(&offered)
+    ));
+    selected.width -= 2;
+    selected.codec = "h264".into();
+    assert!(!mrd_signal_proto::profile_within(
+        Some(&selected),
+        Some(&offered)
+    ));
+    offered.decoder_codecs.reverse();
+    requested.requested_profile = Some(offered.clone());
+    assert_ne!(requested.commitment().unwrap(), commitment);
+    offered.decoder_codecs = vec!["av1".into(), "av1".into()];
+    requested.requested_profile = Some(offered);
+    assert!(requested.commitment().is_err());
+}
+
+#[test]
 fn grant_profile_binding_rejects_every_non_numeric_mutation() {
     let controller = identity();
     let target = identity();
     let profile = WanMediaProfileV3 {
+        decoder_codecs: Vec::new(),
         width: 1920,
         height: 1080,
         fps: 60,

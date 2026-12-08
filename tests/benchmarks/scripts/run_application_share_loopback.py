@@ -1,4 +1,4 @@
-"""Run the signed mrd-service application-view fixture against two owned macOS apps."""
+"""Run signed macOS media loopbacks with owned windows or a deterministic codec corpus."""
 import argparse
 from contextlib import contextmanager
 import os
@@ -10,7 +10,12 @@ import sys
 import tempfile
 import time
 
-CASE = "lan_discovery::tests::attended_macos_application_share_loopback"
+CASES = {
+    "auto": "lan_discovery::tests::attended_macos_application_share_loopback_auto",
+    "av1": "lan_discovery::tests::attended_macos_application_share_loopback_av1",
+    "h264": "lan_discovery::tests::attended_macos_application_share_loopback",
+    "hevc": "lan_discovery::tests::attended_macos_application_share_loopback_hevc",
+}
 
 
 @contextmanager
@@ -30,8 +35,8 @@ def with_signed_catalog(binary):
         staged.unlink()
 
 
-def exercise(service_test, work, children, env):
-    command = [str(service_test), CASE, "--exact", "--ignored", "--nocapture", "--test-threads=1"]
+def exercise(service_test, work, children, env, codec):
+    command = [str(service_test), CASES[codec], "--exact", "--ignored", "--nocapture", "--test-threads=1"]
     with tempfile.TemporaryFile(mode="w+") as log:
         test = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -51,7 +56,7 @@ def exercise(service_test, work, children, env):
         return test.returncode, log.read()
 
 
-def run(service_test, output):
+def run(service_test, output, codec):
     source = Path(__file__).with_name("MacosApplicationShareFixture.swift")
     with tempfile.TemporaryDirectory(prefix="rdesk-application-windows-") as temp:
         work = Path(temp)
@@ -80,7 +85,7 @@ def run(service_test, output):
                     raise RuntimeError(f"{role} fixture window failed to start")
             env = {k: v for k, v in os.environ.items() if not k.startswith("MRD_")}
             env.update(MRD_APPLICATION_SHARE_FIXTURE=str(work), MRD_MACOS_RENDER_PROXY_COMPRESSED_MEDIA="0")
-            status, transcript = exercise(service_test, work, children, env)
+            status, transcript = exercise(service_test, work, children, env, codec)
             if output:
                 output.write_text(transcript, encoding="utf-8")
             print(transcript, end="")
@@ -100,7 +105,22 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--service-test", required=True, type=Path,
                         help="mrd-service --lib test binary in a signed Cargo profile or its deps directory")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--codec", choices=CASES, default="auto",
+                        help="select a codec or verify automatic negotiation (default: auto)")
+    mode.add_argument("--compare-codecs", action="store_true",
+                      help="compare signed H.264, HEVC and AV1 at 1080p30 on four desktop scenes")
     parser.add_argument("--output", type=Path, help="optional text transcript; stores counts only")
     args = parser.parse_args()
     with with_signed_catalog(args.service_test.resolve()) as test:
-        sys.exit(run(test, args.output))
+        if args.compare_codecs:
+            comparison = subprocess.run(
+                [str(test), "--exact", "lan_discovery::codec_comparison::compare_native_desktop_codecs",
+                 "--ignored", "--nocapture", "--test-threads=1"],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=360,
+            )
+            if args.output:
+                args.output.write_text(comparison.stdout, encoding="utf-8")
+            print(comparison.stdout, end="")
+            sys.exit(comparison.returncode or int(comparison.stdout.count("MRD_CODEC_COMPARISON ") != 12))
+        sys.exit(run(test, args.output, args.codec))

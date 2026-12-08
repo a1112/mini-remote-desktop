@@ -189,6 +189,7 @@ impl Fixture {
         controller: &Arc<AppState>,
         id: &SessionId,
         source_id: &str,
+        requested_codec: &str,
     ) {
         let before = self.wait_colors(|c| c.red > 100 && c.green == 0).await;
         assert!(accept_lan_capture_sources_request(target, id, true, None)
@@ -223,6 +224,26 @@ impl Fixture {
             .wait_colors(|c| c.red >= before.red * 9 / 10 && c.green > before.red / 2)
             .await;
         let decoded = controller.probes.lock().await.snapshot(id);
+        let negotiation = target
+            .media_profiles
+            .lock()
+            .await
+            .get(id)
+            .expect("recorded negotiation");
+        if requested_codec != "auto" {
+            assert_eq!(negotiation.requested.codec, requested_codec);
+        }
+        let selected = negotiation.selected;
+        assert_eq!(
+            selected.codec, negotiation.requested.codec,
+            "unexpected codec fallback"
+        );
+        assert_eq!(
+            decoded.media_probe_format.as_deref(),
+            Some(decoded_video_probe_format(&selected.codec).as_str())
+        );
+        let sender = target.media_pipelines.lock().await.snapshot(id);
+        let receiver = controller.media_pipelines.lock().await.snapshot(id);
         self.signal("quit-target");
         let start = Instant::now();
         let reason = timeout(Duration::from_secs(6), async {
@@ -268,7 +289,9 @@ impl Fixture {
         println!(
             "MRD_APPLICATION_SHARE_RESULT {}",
             serde_json::json!({
-                "route":"lan_quic", "scope":"screen.view", "codec":"h264",
+                "route":"lan_quic", "scope":"screen.view", "requested_codec":requested_codec,
+                "codec":selected.codec, "decoded_format":decoded.media_probe_format,
+                "active_encoder":sender.active_encoder, "active_decoder":receiver.active_decoder,
                 "width":decoded.media_probe_width, "height":decoded.media_probe_height,
                 "first_red_uv":before.red, "covered_red_uv":after.red, "new_green_uv":after.green,
                 "excluded_magenta_uv_all_frames":result.magenta_total, "decoded":result.decoded,

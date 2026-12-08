@@ -56,6 +56,8 @@ use tokio::time::{interval, timeout, Instant};
 mod application_share_test;
 mod capture_activity;
 mod capture_sources;
+#[cfg(all(test, target_os = "macos"))]
+mod codec_comparison;
 mod discovery_config;
 mod discovery_identity;
 mod dynamic_window_fps;
@@ -195,9 +197,9 @@ use media_profile::format_media_profile;
 #[cfg(target_os = "macos")]
 use media_profile::normalize_lan_media_profile;
 use media_profile::{
-    apply_lan_media_profile_defaults, automatic_lan_media_profile,
-    default_media_profile_negotiation, ensure_peer_can_receive_selected_media,
-    ensure_peer_supports_requested_media, lan_runtime_media_profile, normalize_lan_codec_name,
+    apply_lan_media_profile_defaults, default_media_profile_negotiation,
+    ensure_peer_can_receive_selected_media, ensure_peer_supports_requested_media,
+    lan_runtime_media_profile, normalize_lan_codec_name, resolve_lan_request,
     validate_media_profile,
 };
 use media_receiver::decode_lan_desktop_frame;
@@ -373,15 +375,95 @@ const LAN_MEDIA_AUTHORIZATION_POLL_INTERVAL: Duration = Duration::from_millis(10
 // to avoid a reset/keyframe-request feedback loop while still bounding a
 // genuinely incomplete reliable frame.
 const LAN_QUIC_PERSISTENT_MEDIA_HOL_TIMEOUT: Duration = Duration::from_millis(750);
-fn cached_lan_media_capabilities(app_state: &AppState, input_available: bool) -> Vec<String> {
+pub(crate) fn cached_lan_media_capabilities(
+    app_state: &AppState,
+    input_available: bool,
+) -> Vec<String> {
     let mut capabilities = app_state
         .lan_backend_capabilities
         .get_or_init(|| lan_media_capabilities_for(false, &app_state.backends))
         .clone();
+    // The Windows console agent currently authorizes H.264 capture only.
+    // Local hardware probe results alone cannot make it a HEVC/AV1 sender.
+    #[cfg(windows)]
+    if !cfg!(test) || app_state.console_capture.is_enabled() {
+        capabilities.retain(|name| {
+            !matches!(
+                name.as_str(),
+                "encode.nvenc_hevc" | "encode.nvenc_hevc_main10" | "encode.nvenc_av1"
+            )
+        });
+    }
     if input_available {
         capabilities.push(protocol::LAN_INPUT_CONTROL_CAPABILITY.to_string());
     }
     capabilities
+}
+
+pub(crate) use media_profile::{
+    missing_profile_media_capabilities, missing_profile_receiver_media_capabilities,
+};
+
+/// Open the exact codec in a signed WAN grant. A fallback to another wire format would invalidate it.
+pub(crate) fn granted_video_encoder(
+    backends: &mrd_kernel::BackendSource,
+    profile: &MediaProfile,
+) -> Result<(
+    &'static str,
+    Box<dyn mrd_pipeline_core::VideoEncoder + Send>,
+)> {
+    let bitrate = profile
+        .bitrate_mbps
+        .checked_mul(1_000_000)
+        .context("invalid codec bitrate")?;
+    if profile.codec == "h264" {
+        return Ok((
+            "openh264_software",
+            Box::new(backends.encoder(
+                profile.width as usize,
+                profile.height as usize,
+                profile.fps,
+                bitrate,
+            )?),
+        ));
+    }
+    anyhow::ensure!(
+        matches!(profile.codec.as_str(), "av1" | "hevc"),
+        "unsupported granted codec"
+    );
+    let selected = create_lan_encoder(
+        backends,
+        LanAccessUnitCodec::from_profile(profile),
+        profile.width as usize,
+        profile.height as usize,
+        profile.fps,
+        bitrate,
+        profile,
+        false,
+    )?;
+    Ok((selected.backend, selected.encoder))
+}
+
+pub(crate) fn granted_video_decoder(
+    backends: &mrd_kernel::BackendSource,
+    profile: &MediaProfile,
+) -> Result<(&'static str, Box<dyn mrd_pipeline_core::VideoDecoder>)> {
+    if profile.codec == "h264" {
+        return Ok(("openh264_software", Box::new(backends.decoder()?)));
+    }
+    anyhow::ensure!(
+        matches!(profile.codec.as_str(), "av1" | "hevc"),
+        "unsupported granted codec"
+    );
+    for backend in media_receiver_decoder_candidates::preferred_lan_receiver_decoder_candidates(
+        LanAccessUnitCodec::from_profile(profile),
+    ) {
+        if let Ok(decoder) = media_receiver_decoder::create_lan_video_decoder_for(backends, backend)
+        {
+            return Ok((backend, decoder));
+        }
+    }
+    anyhow::bail!("no decoder for the granted {} profile", profile.codec)
 }
 
 const LAN_QUIC_PER_MESSAGE_CONCURRENT_READS: usize = 8;
@@ -1464,15 +1546,15 @@ pub async fn request_lan_remote_session_authorized(
     let peer_transports = peer.transports.clone();
     let peer_media_capabilities = peer.media_capabilities_with_transports();
     let source_media_capabilities = cached_lan_media_capabilities(app_state, false);
-    let requested_profile =
-        if requested_profile.is_none() && normalize_transport_kind(transport_kind) == "quic" {
-            Some(automatic_lan_media_profile(
-                &peer_media_capabilities,
-                &source_media_capabilities,
-            )?)
-        } else {
-            requested_profile
-        };
+    let requested_profile = if normalize_transport_kind(transport_kind) == "quic" {
+        Some(resolve_lan_request(
+            requested_profile,
+            &peer_media_capabilities,
+            &source_media_capabilities,
+        )?)
+    } else {
+        requested_profile
+    };
     ensure_peer_supports_requested_media(
         target_device_id,
         transport_kind,
@@ -3744,16 +3826,14 @@ async fn prepare_lan_remote_session(
     if transport != "quic" {
         return Err(format!("unsupported LAN media transport: {transport}"));
     }
-    let requested_profile = match requested_profile {
-        Some(profile) => Some(profile),
-        None => Some(
-            automatic_lan_media_profile(
-                &cached_lan_media_capabilities(app_state, false),
-                &source_media_capabilities,
-            )
-            .map_err(|error| error.to_string())?,
-        ),
-    };
+    let requested_profile = Some(
+        resolve_lan_request(
+            requested_profile,
+            &cached_lan_media_capabilities(app_state, false),
+            &source_media_capabilities,
+        )
+        .map_err(|error| error.to_string())?,
+    );
     let negotiation =
         negotiate_media_profile(requested_profile).map_err(|error| error.to_string())?;
     if let Err(error) = ensure_peer_can_receive_selected_media(

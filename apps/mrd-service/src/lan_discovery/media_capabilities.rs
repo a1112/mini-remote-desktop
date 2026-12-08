@@ -1,3 +1,4 @@
+use super::media_receiver_decoder::create_lan_video_decoder_for;
 use super::protocol::{
     LAN_INPUT_CONTROL_CAPABILITY, LAN_QUIC_MEDIA_V2_TRANSPORT, LAN_QUIC_MEDIA_V3_TRANSPORT,
     LAN_QUIC_PERSISTENT_MEDIA_60FPS_TRANSPORT, LAN_QUIC_PERSISTENT_MEDIA_TRANSPORT,
@@ -5,7 +6,7 @@ use super::protocol::{
 };
 #[cfg(not(windows))]
 use super::{
-    media_access_unit::LanAccessUnitCodec, media_receiver_decoder::create_lan_video_decoder_for,
+    media_access_unit::LanAccessUnitCodec,
     media_receiver_decoder_candidates::preferred_lan_receiver_decoder_candidates,
 };
 
@@ -139,6 +140,27 @@ pub(super) fn lan_media_capabilities_for(
                 }
             }
         }
+    }
+    #[cfg(not(windows))]
+    let software_av1_sender = crate::hardware_codec::probe_libaom_encoder(backends).is_ok();
+    #[cfg(windows)]
+    let software_av1_sender = false;
+    let software_av1_receiver = create_lan_video_decoder_for(backends, "libaom_av1").is_ok();
+    if software_av1_sender {
+        capabilities.push("encode.libaom_av1".into());
+    }
+    if software_av1_receiver {
+        capabilities.push("decode.libaom_av1".into());
+        if !capabilities.iter().any(|s| s == "decode.software_av1") {
+            capabilities.push("decode.software_av1".into());
+        }
+    }
+    if (software_av1_sender || software_av1_receiver)
+        && !capabilities
+            .iter()
+            .any(|s| s == LAN_MEDIA_AV1_MAIN_420_8BIT_CAPABILITY)
+    {
+        capabilities.push(LAN_MEDIA_AV1_MAIN_420_8BIT_CAPABILITY.into());
     }
     if input_control_available {
         capabilities.push(LAN_INPUT_CONTROL_CAPABILITY.to_string());

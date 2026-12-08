@@ -957,6 +957,23 @@ impl WanSessionConsentPublisher for ServiceWanSessionConsentPublisher {
             .map(wan_scope)
             .collect::<Vec<_>>();
         approved_scopes.sort_unstable();
+        let profile = match profile {
+            Some(offer) if offer.codec == "auto" => {
+                let owner = self
+                    .app_state
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .ok_or(WanSessionPortError::Unavailable)?;
+                let caps = crate::lan_discovery::cached_lan_media_capabilities(&owner, false);
+                Some(
+                    super::media::select_offered_profile(offer, &caps)
+                        .ok_or(WanSessionPortError::Rejected)?,
+                )
+            }
+            #[cfg(windows)]
+            Some(exact) if exact.codec != "h264" => return Err(WanSessionPortError::Rejected),
+            exact => exact,
+        };
         WanSessionApproval::new(approved_scopes, profile).map_err(|_| WanSessionPortError::Rejected)
     }
 }

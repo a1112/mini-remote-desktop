@@ -33,6 +33,7 @@ members = [
   "crates/mrd-decode-nvdec",
   "crates/mrd-encode-nvenc",
   "crates/mrd-encode-nvenc-av1",
+  "crates/mrd-codec-av1",
   "crates/mrd-encode-openh264",
   "crates/mrd-encode-vvenc",
   "crates/mrd-ffmpeg",

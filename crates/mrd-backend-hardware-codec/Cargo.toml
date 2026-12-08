@@ -8,6 +8,7 @@ license.workspace = true
 crate-type = ["cdylib"]
 
 [dependencies]
+mrd-codec-av1 = { path = "../mrd-codec-av1" }
 mrd-decode = { path = "../mrd-decode", default-features = false }
 mrd-media-codec-api = { path = "../mrd-media-codec-api" }
 mrd-pipeline-core = { path = "../mrd-pipeline-core" }

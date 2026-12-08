@@ -13,6 +13,7 @@ pub enum Encoder {
     NvencHevcMain10,
     NvencAv1HighRefresh,
     NvencAv1HighRefreshDefaultBitrate,
+    AomAv1,
 }
 
 #[derive(Clone, Copy)]

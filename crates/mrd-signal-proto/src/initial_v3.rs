@@ -90,6 +90,10 @@ pub struct WanMediaProfileV3 {
     pub fps: u32,
     pub bitrate_mbps: u32,
     pub codec: String,
+    /// Ordered receive capabilities in an automatic native desktop request.
+    /// Empty for concrete profiles, including all approved grants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decoder_codecs: Vec<String>,
     pub codec_profile: Option<String>,
     pub bit_depth: Option<u8>,
     pub chroma_subsampling: Option<String>,
@@ -100,8 +104,20 @@ pub struct WanMediaProfileV3 {
 }
 
 impl WanMediaProfileV3 {
+    pub fn valid_codec_offer(&self) -> bool {
+        if self.codec != "auto" {
+            return self.decoder_codecs.is_empty();
+        }
+        (1..=3).contains(&self.decoder_codecs.len())
+            && self.decoder_codecs.iter().enumerate().all(|(i, c)| {
+                matches!(c.as_str(), "h264" | "hevc" | "av1")
+                    && !self.decoder_codecs[..i].contains(c)
+            })
+    }
+
     fn validate(&self) -> Result<(), SignalProtocolError> {
-        if self.width == 0
+        if !self.valid_codec_offer()
+            || self.width == 0
             || self.width > 16_384
             || self.height == 0
             || self.height > 16_384
@@ -280,6 +296,9 @@ impl AuthenticatedPayload for SessionGrantV3Payload {
             return Err(SignalProtocolError::Malformed);
         }
         if let Some(profile) = &self.approved_profile {
+            if profile.codec == "auto" {
+                return Err(SignalProtocolError::Malformed);
+            }
             profile.validate()?;
         }
         Ok(())
@@ -647,15 +666,20 @@ fn verify_manifest(
     Ok(())
 }
 
-fn profile_within(
+pub fn profile_within(
     approved: Option<&WanMediaProfileV3>,
     requested: Option<&WanMediaProfileV3>,
 ) -> bool {
     match (approved, requested) {
-        (None, _) => true,
+        (None, requested) => !requested.is_some_and(|p| p.codec == "auto"),
         (Some(_), None) => false,
         (Some(approved), Some(requested)) => {
-            approved.codec == requested.codec
+            approved.codec != "auto"
+                && approved.decoder_codecs.is_empty()
+                && requested.valid_codec_offer()
+                && (approved.codec == requested.codec
+                    || (requested.codec == "auto"
+                        && requested.decoder_codecs.contains(&approved.codec)))
                 && approved.codec_profile == requested.codec_profile
                 && approved.width <= requested.width
                 && approved.height <= requested.height

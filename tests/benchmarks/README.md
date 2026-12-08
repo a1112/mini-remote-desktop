@@ -2,6 +2,8 @@
 
 ## macOS 单应用共享回环
 
+M3 Max 上的单应用结果、12 组带宽与画质数据及低码率调整前后的对照见 [macOS 原生视频编码回环验收](reports/2026-12-08-macos-native-codecs.md)。
+
 被控 Mac 收到有人值守的原生连接请求后，勾选“仅查看一个应用”，选择应用及显示器，再同意连接。本次授权只包含查看权限。该应用在所选显示器上新开的窗口也会共享，退出应用后需要重新选择并同意。
 
 回环测试需要已具备屏幕录制权限的 macOS 图形登录会话和 Xcode 命令行工具。在仓库根目录用独立的测试构建目录准备同版本的签名后端和服务测试程序。
@@ -14,11 +16,18 @@ node scripts/packaging/prepare-kernel.mjs --release --remote-control
 CARGO_TARGET_DIR="$CARGO_TARGET_DIR/mrd-remote-control" cargo test --release --offline --locked -p mrd-service --lib --no-run
 ```
 
-将 `RDESK_SERVICE_TEST` 设为 Cargo 输出的测试可执行文件路径。测试会创建两个临时应用，在实际 H.264 解码帧上检查被遮挡的原窗口、新开的窗口和外部应用的颜色，随后退出并重开同一应用，检查旧会话已停止。日志记录颜色计数、解码尺寸和停播耗时。
+将 `RDESK_SERVICE_TEST` 设为 Cargo 输出的测试可执行文件路径。测试会创建两个临时应用，在接收端的解码帧上检查被遮挡的原窗口、新开的窗口和外部应用的颜色，随后退出并重开同一应用，检查旧会话已停止。默认由目标端编码能力与接收端解码能力协商。可用 `--codec h264`、`--codec hevc` 和 `--codec av1` 分别验证固定格式。每次运行都会核对请求编码、协商结果和解码格式，并记录实际编解码器、颜色计数、解码尺寸和停播耗时。
 
 ```sh
 python3 tests/benchmarks/scripts/run_application_share_loopback.py --service-test "$RDESK_SERVICE_TEST" --output application-share.log
+python3 tests/benchmarks/scripts/run_application_share_loopback.py --service-test "$RDESK_SERVICE_TEST" --codec hevc --output application-share-hevc.log
+python3 tests/benchmarks/scripts/run_application_share_loopback.py --service-test "$RDESK_SERVICE_TEST" --codec av1 --output application-share-av1.log
+python3 tests/benchmarks/scripts/run_application_share_loopback.py --service-test "$RDESK_SERVICE_TEST" --compare-codecs --output codec-comparison.log
 ```
+
+对比使用相同的 1920×1080 NV12 输入，每秒 30 帧，编码目标 500 kbps。静态文档、打字、滚动和高运动各运行 8 秒。每组核对全部 240 帧的编码、捕获时间戳及解码像素。接收端按亮度均方误差计算 PSNR-Y，单位 dB。每行 `MRD_CODEC_COMPARISON` 记录实际后端、含启动及第 2 秒之后的视频载荷平均码率、关键帧数和编解码调用耗时。载荷不计网络封装。
+
+AV1 互操作用例使用本机 FFmpeg 的 dav1d 解码器和 SVT-AV1 编码器交叉验证产品编解码器。运行 `cargo test --offline --locked --release -j1 -p mrd-codec-av1 --test interoperability -- --ignored`。
 
 ## 签名内核性能
 

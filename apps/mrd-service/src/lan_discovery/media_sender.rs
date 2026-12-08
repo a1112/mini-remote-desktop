@@ -1,6 +1,5 @@
 #[cfg(target_os = "macos")]
 use crate::hardware_codec::Probe;
-#[cfg(any(windows, target_os = "macos"))]
 use crate::hardware_codec::{self, Encoder};
 use anyhow::{Context, Result};
 use mrd_agent_ipc::{MediaAccessUnit, MediaCodec};
@@ -460,14 +459,23 @@ fn create_lan_av1_encoder(
 
 #[cfg(not(windows))]
 fn create_lan_av1_encoder(
-    _backends: &mrd_kernel::BackendSource,
-    _width: usize,
-    _height: usize,
-    _fps: u32,
-    _bitrate: u32,
-    _profile: &MediaProfile,
+    backends: &mrd_kernel::BackendSource,
+    width: usize,
+    height: usize,
+    fps: u32,
+    bitrate: u32,
+    profile: &MediaProfile,
 ) -> Result<(&'static str, Box<dyn VideoEncoder + Send>)> {
-    anyhow::bail!("NVENC AV1 LAN encoding is unavailable on this platform")
+    let encoder = hardware_codec::encoder(
+        backends,
+        Encoder::AomAv1,
+        width,
+        height,
+        fps,
+        bitrate,
+        lan_color_mode_for_profile(profile)?,
+    )?;
+    Ok(("libaom_av1", encoder))
 }
 
 #[cfg(windows)]

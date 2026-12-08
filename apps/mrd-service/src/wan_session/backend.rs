@@ -104,7 +104,7 @@ impl WanSessionApproval {
     ) -> Result<Self, WanSessionBackendError> {
         validate_scopes(&approved_scopes)?;
         if let Some(profile) = &approved_profile {
-            validate_profile(profile)?;
+            validate_approved_profile(profile)?;
         }
         Ok(Self {
             approved_scopes,
@@ -1397,7 +1397,7 @@ fn parse_record(
         }
     }
     if let Some(profile) = &raw.approved_profile {
-        validate_profile(profile).map_err(|_| WanSessionBackendError::InvalidResponse)?;
+        validate_approved_profile(profile).map_err(|_| WanSessionBackendError::InvalidResponse)?;
     }
     if raw
         .policy_revision
@@ -1468,8 +1468,12 @@ fn validate_scopes(scopes: &[WanPermissionScopeV3]) -> Result<(), WanSessionBack
     Ok(())
 }
 
-fn validate_profile(profile: &WanMediaProfileV3) -> Result<(), WanSessionBackendError> {
-    if profile.width == 0
+fn validate_approved_profile(profile: &WanMediaProfileV3) -> Result<(), WanSessionBackendError> {
+    if profile.codec == "auto" {
+        return Err(WanSessionBackendError::InvalidRequest);
+    }
+    if !profile.valid_codec_offer()
+        || profile.width == 0
         || profile.width > 16_384
         || profile.height == 0
         || profile.height > 16_384

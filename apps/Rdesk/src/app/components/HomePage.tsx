@@ -53,6 +53,7 @@ export function HomePage() {
   const { deviceId: myDeviceId, deviceName: myDeviceName, registrationError, refresh, reregister, serviceManagedRegistration } = useDeviceRegistration();
   const [registrationOpen, setRegistrationOpen] = useState(false);
   const [connectId, setConnectId] = useState("");
+  const [videoCodec, setVideoCodec] = useState("auto");
   const [copyStatus, setCopyStatus] = useState<"copied" | "failed" | null>(null);
   const [guestTarget, setGuestTarget] = useState<{ deviceId: string } | null>(null);
   const [guestBusy, setGuestBusy] = useState(false);
@@ -150,6 +151,9 @@ export function HomePage() {
         targetDeviceName: target.name,
         targetOs: target.os,
         routePreference: "auto",
+        ...(native && source === "form" && videoCodec !== "auto" ? {
+          requestedProfile: { codec: videoCodec, width: 1280, height: 720, fps: 30, bitrate_mbps: 8 },
+        } : {}),
         ...(cancellation ? { signal: cancellation.signal } : {}),
       });
       if (cancellation?.signal.aborted) {
@@ -256,6 +260,17 @@ export function HomePage() {
               <p id={`${deviceCodeInputId}-hint`} className="remote-home-hint">{native
                 ? "也支持旧设备码和局域网标识。"
                 : "也支持已有的 9 位设备码。"}</p>
+              {native && <>
+                <label htmlFor={`${deviceCodeInputId}-codec`}>视频编码</label>
+                <select id={`${deviceCodeInputId}-codec`} className="remote-home-input"
+                  value={videoCodec} disabled={connectionPending}
+                  onChange={(event) => setVideoCodec(event.target.value)}>
+                  <option value="auto">自动协商</option>
+                  <option value="hevc">H.265 / HEVC · 720p30</option>
+                  <option value="av1">AV1 · 720p30</option>
+                  <option value="h264">H.264 · 720p30</option>
+                </select>
+              </>}
               <button type="submit" className="remote-home-primary" disabled={!connectId.trim() || connectionPending}>
                 {connecting?.source === "form" ? (
                   <><Loader2 size={16} className="animate-spin" aria-hidden="true" /> 正在发起连接</>

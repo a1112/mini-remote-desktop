@@ -1613,7 +1613,7 @@ impl WanBackendSessionSnapshot {
                     .approved_scopes()
                     .iter()
                     .any(|scope| !request.requested_scopes.contains(scope))
-                    || !approved_profile_within(
+                    || !mrd_signal_proto::profile_within(
                         grant.approved_profile(),
                         request.requested_profile.as_ref(),
                     )
@@ -1818,30 +1818,6 @@ fn request_matches_identity(identity: &WanSessionIdentity, request: &WanSessionR
     request.session_id == *identity.session_id()
         && request.controller_device_id == *identity.controller_device_id()
         && request.target_device_id == *identity.target_device_id()
-}
-
-fn approved_profile_within(
-    approved: Option<&mrd_signal_proto::WanMediaProfileV3>,
-    requested: Option<&mrd_signal_proto::WanMediaProfileV3>,
-) -> bool {
-    match (approved, requested) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(approved), Some(requested)) => {
-            approved.width <= requested.width
-                && approved.height <= requested.height
-                && approved.fps <= requested.fps
-                && approved.bitrate_mbps <= requested.bitrate_mbps
-                && approved.codec == requested.codec
-                && approved.codec_profile == requested.codec_profile
-                && approved.bit_depth == requested.bit_depth
-                && approved.chroma_subsampling == requested.chroma_subsampling
-                && approved.pixel_format == requested.pixel_format
-                && approved.hdr_enabled == requested.hdr_enabled
-                && approved.color_mode == requested.color_mode
-                && approved.color_pipeline == requested.color_pipeline
-        }
-    }
 }
 
 pub struct WanSessionCancellation {

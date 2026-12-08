@@ -583,10 +583,27 @@ async fn request_wan_remote_session(
         );
     }
 
-    let requested_profile = request
-        .requested_profile
-        .as_ref()
-        .map(crate::wan_session::media::wan_media_profile);
+    let requested_profile =
+        if requested_scopes.contains(&mrd_signal_proto::WanPermissionScopeV3::ScreenView) {
+            let Some(profile) = crate::wan_session::media::native_profile_offer(
+                app_state,
+                request.requested_profile.as_ref(),
+            ) else {
+                return wan_remote_failure(
+                    session_id,
+                    None,
+                    RemoteReasonCode::DecoderUnavailable,
+                    "no available local video decoder",
+                    "check the installed media backends",
+                );
+            };
+            Some(profile)
+        } else {
+            request
+                .requested_profile
+                .as_ref()
+                .map(crate::wan_session::media::wan_media_profile)
+        };
     let requested_authorization_scopes = requested_scopes
         .iter()
         .copied()
