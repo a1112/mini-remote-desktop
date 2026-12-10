@@ -3,13 +3,25 @@
 function Get-ComponentMatrixUnsupportedReason {
   param(
     [Parameter(Mandatory = $true)]$Case,
-    [Parameter(Mandatory = $true)][bool]$DxgiOutputAvailable
+    [Parameter(Mandatory = $true)][bool]$DxgiOutputAvailable,
+    [Nullable[bool]]$WindowHandleAvailable = $null
   )
 
   $requiresDxgiOutput = $null -ne $Case.PSObject.Properties["requires_dxgi_output"] -and
     [bool]$Case.requires_dxgi_output
   if ($requiresDxgiOutput -and -not $DxgiOutputAvailable) {
     return "dxgi_output_unavailable"
+  }
+
+  $requiresWindowHandle = $null -ne $Case.PSObject.Properties["requires_window_handle"] -and
+    [bool]$Case.requires_window_handle
+  if ($requiresWindowHandle) {
+    if ($null -eq $WindowHandleAvailable) {
+      $WindowHandleAvailable = -not [string]::IsNullOrWhiteSpace($env:MRD_CAPTURE_WINDOW_HWND)
+    }
+    if (-not $WindowHandleAvailable) {
+      return "window_handle_unavailable"
+    }
   }
   return $null
 }

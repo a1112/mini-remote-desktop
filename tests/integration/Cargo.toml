@@ -55,6 +55,14 @@ path = "service_agent_media.rs"
 name = "multi_region_relay"
 path = "multi_region_relay.rs"
 
+[[test]]
+name = "windows_capture_fresh_wait"
+path = "windows_capture_fresh_wait.rs"
+
+[[test]]
+name = "windows_capture_quic_present"
+path = "windows_capture_quic_present.rs"
+
 [target.'cfg(windows)'.dependencies]
 mrd-capture-winrt = { path = "../../crates/mrd-capture-winrt" }
 mrd-decode-nvdec = { path = "../../crates/mrd-decode-nvdec" }

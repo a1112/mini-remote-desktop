@@ -25,13 +25,13 @@ Rdesk and mrd-service continue to select and own a concrete HWND source. The ser
 
 The component runner will inspect the case metadata before starting the test. Cases requiring a window handle will skip with an explicit reason when `MRD_CAPTURE_WINDOW_HWND` is absent or invalid. With a valid handle, the runner will preserve the environment value and require a result report.
 
-The Windows QUIC loopback test remains an ignored hardware canary. Its PowerShell wrapper will build the registered test target, execute it with report-only controls, collect CPU, working-set, GPU-counter, and stage timing data, and leave the JSON report under the requested artifact directory.
+The Windows QUIC loopback test remains an ignored hardware canary. Its PowerShell wrapper will build the registered test target, execute it with report-only controls, collect CPU, working-set, GPU-counter, and capture/encode/transport/decode timing data, and leave the JSON report under the requested artifact directory. The current target stops at NVDEC decode, so the report does not claim a D3D11 Present measurement.
 
 ## Testing
 
 Pure Rust tests will cover component prerequisite decisions and result semantics. Cargo target registration will be verified with a no-run build. Existing WinRT unit tests will remain the fast baseline.
 
-On an interactive Windows desktop, the CPU and shared-texture window tests will run with a visible, continuously updating HWND. The report will include p50, p95, p99, success ratio, throughput, and zero-copy ratio. The end-to-end loopback canary will measure fresh capture-to-present timing and target/source/measured FPS separately.
+On an interactive Windows desktop, the CPU and shared-texture window tests will run with a visible, continuously updating HWND. The report will include p50, p95, p99, success ratio, throughput, and zero-copy ratio. The end-to-end loopback canary will measure capture-to-NVDEC timing and target/measured FPS separately. Capture-call throughput is reported independently, while content refresh rate remains unknown unless a fresh-frame timestamp is available.
 
 ## Acceptance
 

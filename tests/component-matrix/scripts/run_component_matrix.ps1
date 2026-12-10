@@ -6,6 +6,8 @@ $ErrorActionPreference = "Stop"
 $repo = (Resolve-Path $RepoRoot).Path
 $cases = @(
   "tests/component-matrix/cases/capture.dxgi.json",
+  "tests/component-matrix/cases/capture.winrt_window.json",
+  "tests/component-matrix/cases/capture.winrt_window_shared.json",
   "tests/component-matrix/cases/encode.openh264.json",
   "tests/component-matrix/cases/encode.openh264.speed.json",
   "tests/component-matrix/cases/encode.nvenc.json",

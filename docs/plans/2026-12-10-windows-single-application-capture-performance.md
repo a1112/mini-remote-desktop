@@ -145,7 +145,7 @@ Run the focused Rust test and PowerShell smoke test. The new field and smoke-tes
 
 **Step 3: Implement the smallest change**
 
-Add a report field for capture dequeue throughput where it is available. Keep existing fresh-frame-to-present timing and source/measured FPS fields. Add runner parameters for an explicit window HWND and pass it as `MRD_CAPTURE_WINDOW_HWND` only for the component perf path, without changing the existing dedicated animated-window loopback fixture.
+Add a report field for capture-call throughput where it is available. Keep capture-to-NVDEC timing and measured FPS explicit. The current integration target does not include a D3D11 Present boundary. Add runner parameters for an explicit window HWND and pass it as `MRD_CAPTURE_WINDOW_HWND` only for the component perf path, without changing the existing dedicated animated-window loopback fixture.
 
 **Step 4: Run the tests to verify they pass**
 
@@ -180,7 +180,7 @@ Set `MRD_CAPTURE_WINDOW_HWND` to a visible, continuously updating window. Run th
 
 **Step 3: Run the end-to-end canary**
 
-Use `run_windows_capture_quic_present.ps1` with report-only enabled. Record fresh-frame-to-present p50/p95/p99, source FPS, measured FPS, CPU percentage, working set, and GPU counters.
+Use `run_windows_capture_quic_present.ps1` with report-only enabled. Record capture-to-NVDEC p50/p95/p99, capture-call throughput, measured FPS, CPU percentage, working set, and GPU counters. Treat content refresh rate as unknown unless a fresh-frame timestamp is measured.
 
 **Step 4: Review the acceptance checklist**
 

@@ -20,9 +20,11 @@ $dxgiOutputAvailable = if ($requiresDxgiOutput) {
 } else {
   $true
 }
+$windowHandleAvailable = -not [string]::IsNullOrWhiteSpace($env:MRD_CAPTURE_WINDOW_HWND)
 $unsupportedReason = Get-ComponentMatrixUnsupportedReason `
   -Case $case `
-  -DxgiOutputAvailable $dxgiOutputAvailable
+  -DxgiOutputAvailable $dxgiOutputAvailable `
+  -WindowHandleAvailable $windowHandleAvailable
 if ($unsupportedReason) {
   Write-Output "Component case skipped: $($case.case_name) ($unsupportedReason)"
   exit 0
