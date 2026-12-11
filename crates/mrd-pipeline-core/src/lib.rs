@@ -159,6 +159,10 @@ pub struct D3D11SharedBgraFrame {
     pub width: u32,
     pub height: u32,
     pub row_pitch: u32,
+    /// If present, the producer has finished publishing this texture and will
+    /// not overwrite it until all clones have been released.
+    #[serde(skip)]
+    pub lease: Option<GpuFrameLease>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -239,6 +243,7 @@ impl CapturedFrame {
                 width: width as u32,
                 height: height as u32,
                 row_pitch,
+                lease: None,
             }),
         }
     }
@@ -255,6 +260,14 @@ impl CapturedFrame {
     #[cfg(windows)]
     pub fn d3d11_shared_bgra(&self) -> Option<&D3D11SharedBgraFrame> {
         self.d3d11_shared_bgra.as_ref()
+    }
+
+    #[cfg(windows)]
+    pub fn with_shared_bgra_lease(mut self, lease: GpuFrameLease) -> Self {
+        if let Some(shared) = &mut self.d3d11_shared_bgra {
+            shared.lease = Some(lease);
+        }
+        self
     }
 }
 
@@ -617,7 +630,23 @@ pub trait FrameCapture {
     fn capture_frame(&mut self) -> Result<CapturedFrame, PipelineError>;
 }
 
+/// Counts successful submissions of shared capture surfaces.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct SharedInputStats {
+    pub direct_frames: u64,
+    pub copied_frames: u64,
+    pub last_fallback_reason: Option<String>,
+}
+
 pub trait VideoEncoder {
+    /// Pass false when another GPU consumer may read the capture texture during
+    /// an encode. Encoders using private input surfaces already support this.
+    fn set_direct_shared_input_enabled(&mut self, _enabled: bool) {}
+
+    fn shared_input_stats(&self) -> Option<&SharedInputStats> {
+        None
+    }
+
     fn input_memory_kind(&self) -> FrameMemoryKind {
         FrameMemoryKind::Cpu
     }

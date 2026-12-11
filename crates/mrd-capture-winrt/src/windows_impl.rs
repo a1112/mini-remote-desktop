@@ -25,8 +25,9 @@ compile_error!("mrd-capture-winrt is only supported on Windows");
 
 use anyhow::{anyhow, Context, Result};
 use mrd_pipeline_core::{
-    CapturedFrame, FrameCapture, FrameMemoryKind, FramePixelFormat, PipelineError,
+    CapturedFrame, FrameCapture, FrameMemoryKind, FramePixelFormat, GpuFrameLease, PipelineError,
 };
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc::{sync_channel, Receiver},
@@ -45,7 +46,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Com::*;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject};
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -75,7 +76,8 @@ pub struct WinrtCapture {
     closed_token: Option<i64>,
     closed: Arc<AtomicBool>,
     output_memory_kind: FrameMemoryKind,
-    shared_texture: Option<SharedBgraTexture>,
+    shared_slots: Vec<Arc<SharedBgraTexture>>,
+    shared_copy_completion: Option<SharedCopyCompletion>,
     staging_texture: StagingTextureCache,
     last_frame: Option<CapturedFrame>,
     source_width: usize,
@@ -111,8 +113,53 @@ impl WinrtTargetDimensions {
 struct SharedBgraTexture {
     texture: ID3D11Texture2D,
     shared_handle: isize,
-    width: u32,
-    height: u32,
+}
+
+/// The producer owns one reference. Every other reference belongs to a frame
+/// or GPU operation that still needs the previous contents.
+fn acquire_shared_slot<T>(
+    slots: &mut Vec<Arc<T>>,
+    create: impl FnOnce() -> Result<T, PipelineError>,
+) -> Result<Option<Arc<T>>, PipelineError> {
+    if let Some(slot) = slots.iter().find(|slot| Arc::strong_count(slot) == 1) {
+        return Ok(Some(slot.clone()));
+    }
+    if slots.len() == 3 {
+        return Ok(None);
+    }
+    let slot = Arc::new(create()?);
+    slots.push(slot.clone());
+    Ok(Some(slot))
+}
+
+struct SharedCopyCompletion {
+    device: IDXGIDevice2,
+    event: OwnedHandle,
+}
+
+impl SharedCopyCompletion {
+    fn new(device: &ID3D11Device) -> anyhow::Result<Self> {
+        let event = unsafe { CreateEventW(None, false, false, None) }?;
+        Ok(Self {
+            event: unsafe { OwnedHandle::from_raw_handle(event.0) },
+            device: device.cast()?,
+        })
+    }
+
+    fn wait_for_copy(&self, producer: &ID3D11Device) -> anyhow::Result<()> {
+        let handle = HANDLE(self.event.as_raw_handle());
+        // This flushes the producer device and signals only after its copy.
+        // Consumers can be on another D3D device or a video engine.
+        unsafe { self.device.EnqueueSetEvent(handle) }?;
+        let result = unsafe { WaitForSingleObject(handle, 2_000) };
+        anyhow::ensure!(
+            result == WAIT_OBJECT_0,
+            "WinRT GPU copy wait failed: {result:?}"
+        );
+        // DXGI also signals this event when the device is lost.
+        unsafe { producer.GetDeviceRemovedReason() }.context("WinRT capture device removed")?;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -241,7 +288,8 @@ impl WinrtCapture {
         self.output_memory_kind = FrameMemoryKind::D3D11SharedBgra;
         self.staging_texture = StagingTextureCache::default();
         self.refresh_output_dimensions_for_source();
-        self.shared_texture = None;
+        self.shared_slots.clear();
+        self.last_frame = None;
         self
     }
 
@@ -270,7 +318,8 @@ impl WinrtCapture {
             closed_token: None,
             closed: Arc::new(AtomicBool::new(false)),
             output_memory_kind: FrameMemoryKind::Cpu,
-            shared_texture: None,
+            shared_slots: Vec::new(),
+            shared_copy_completion: None,
             staging_texture: StagingTextureCache::default(),
             last_frame: None,
             source_width: width,
@@ -432,9 +481,14 @@ impl WinrtCapture {
 
     /// Set target output dimensions for D3D11 shared-texture output.
     pub fn set_target_dimensions(&mut self, width: usize, height: usize) {
-        self.target_dimensions = WinrtTargetDimensions::Fixed { width, height };
+        let target = WinrtTargetDimensions::Fixed { width, height };
+        if self.target_dimensions == target {
+            return;
+        }
+        self.target_dimensions = target;
         self.refresh_output_dimensions_for_source();
-        self.shared_texture = None;
+        self.shared_slots.clear();
+        self.last_frame = None;
     }
 
     /// Start the capture session
@@ -544,7 +598,8 @@ impl WinrtCapture {
         self.frame_pool = None;
         self.frame_event_rx = None;
         self.direct3d_device = None;
-        self.shared_texture = None;
+        self.shared_slots.clear();
+        self.shared_copy_completion = None;
         self.last_frame = None;
         self.staging_texture = StagingTextureCache::default();
         Ok(())
@@ -554,7 +609,7 @@ impl WinrtCapture {
     pub fn try_get_frame(&mut self) -> Option<CapturedFrame> {
         let frame_pool = self.frame_pool.clone()?;
         let frame = frame_pool.TryGetNextFrame().ok()?;
-        let frame = self.frame_to_captured_frame(&frame).ok()?;
+        let frame = self.frame_to_captured_frame(&frame).ok()??;
         self.last_frame = Some(frame.clone());
         Some(frame)
     }
@@ -569,6 +624,15 @@ impl WinrtCapture {
         &mut self,
         timeout: Duration,
     ) -> Result<CapturedFrame, PipelineError> {
+        self.capture_frame_with_freshness(timeout)
+            .map(|(frame, _)| frame)
+    }
+
+    /// The flag is true only when this request delivered a newly dequeued WGC frame.
+    pub fn capture_frame_with_freshness(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(CapturedFrame, bool), PipelineError> {
         let frame_pool = self
             .frame_pool
             .clone()
@@ -584,15 +648,18 @@ impl WinrtCapture {
 
             match frame_pool.TryGetNextFrame() {
                 Ok(frame) => {
-                    let frame = self.frame_to_captured_frame(&frame)?;
-                    self.last_frame = Some(frame.clone());
-                    return Ok(frame);
+                    if let Some(frame) = self.frame_to_captured_frame(&frame)? {
+                        self.last_frame = Some(frame.clone());
+                        return Ok((frame, true));
+                    }
+                    last_error =
+                        Some("WGC surface is resizing or all capture slots are leased".to_string());
                 }
                 Err(error) => last_error = Some(format!("{error:?}")),
             }
 
             if let Some(frame) = self.last_frame.as_ref() {
-                return Ok(reused_last_frame_with_timestamp(frame, now_us()));
+                return Ok((reused_last_frame_with_timestamp(frame, now_us()), false));
             }
 
             let now = Instant::now();
@@ -630,7 +697,7 @@ impl WinrtCapture {
     fn frame_to_captured_frame(
         &mut self,
         frame: &Direct3D11CaptureFrame,
-    ) -> Result<CapturedFrame, PipelineError> {
+    ) -> Result<Option<CapturedFrame>, PipelineError> {
         let content_size = frame
             .ContentSize()
             .map_err(|e| PipelineError::message(format!("get WinRT frame size failed: {e:?}")))?;
@@ -661,6 +728,11 @@ impl WinrtCapture {
         }
 
         self.recreate_frame_pool_if_needed(content_size, width, height)?;
+        // On enlargement WGC can deliver new content bounds in a surface
+        // from the old pool. Wait for the recreated pool's first valid image.
+        if width > desc.Width as usize || height > desc.Height as usize {
+            return Ok(None);
+        }
 
         if desc.SampleDesc.Count > 1 {
             return Err(PipelineError::message(format!(
@@ -670,7 +742,7 @@ impl WinrtCapture {
         }
 
         if self.output_memory_kind == FrameMemoryKind::D3D11SharedBgra {
-            return self.frame_to_shared_texture_frame(&texture, width, height);
+            return self.frame_to_shared_texture_frame(&texture, width, height, desc);
         }
 
         let staging = self.staging_texture.get_or_create(&self.device, desc)?;
@@ -700,13 +772,13 @@ impl WinrtCapture {
         }
         let data = copy_result?;
 
-        Ok(CapturedFrame::from_cpu(
+        Ok(Some(CapturedFrame::from_cpu(
             width,
             height,
             FramePixelFormat::Bgra32,
             now_us(),
             data,
-        ))
+        )))
     }
 
     fn frame_to_shared_texture_frame(
@@ -714,7 +786,8 @@ impl WinrtCapture {
         texture: &ID3D11Texture2D,
         source_width: usize,
         source_height: usize,
-    ) -> Result<CapturedFrame, PipelineError> {
+        desc: D3D11_TEXTURE2D_DESC,
+    ) -> Result<Option<CapturedFrame>, PipelineError> {
         if !source_supports_shared_even_target(source_width)
             || !source_supports_shared_even_target(source_height)
         {
@@ -732,19 +805,42 @@ impl WinrtCapture {
             source_width,
             source_height,
         );
-        self.ensure_shared_texture(width, height)?;
-        let shared = self
-            .shared_texture
+        // A cached frame owned solely by this producer can be replaced.
+        // This keeps capture progressing even when two older slots are pinned.
+        if let Some(last) = self
+            .last_frame
             .as_ref()
-            .ok_or_else(|| PipelineError::message("shared texture not initialized"))?;
+            .and_then(CapturedFrame::d3d11_shared_bgra)
+        {
+            if self.shared_slots.iter().any(|slot| {
+                slot.shared_handle == last.shared_handle && Arc::strong_count(slot) == 2
+            }) {
+                self.last_frame = None;
+            }
+        }
+        let Some(shared) = acquire_shared_slot(&mut self.shared_slots, || {
+            SharedBgraTexture::new(&self.device, width as u32, height as u32).map_err(|e| {
+                PipelineError::message(format!("create WinRT shared texture failed: {e}"))
+            })
+        })?
+        else {
+            return Ok(None);
+        };
+        if self.shared_copy_completion.is_none() {
+            self.shared_copy_completion =
+                Some(SharedCopyCompletion::new(&self.device).map_err(|e| {
+                    PipelineError::message(format!(
+                        "create WinRT copy completion event failed: {e}"
+                    ))
+                })?);
+        }
         let shared_handle = shared.shared_handle;
-        let shared_texture = shared.texture.clone();
-        let target_resource: ID3D11Resource = shared_texture.cast().map_err(|e| {
+        let target_resource: ID3D11Resource = shared.texture.cast().map_err(|e| {
             PipelineError::message(format!("cast shared texture to resource failed: {e:?}"))
         })?;
 
         unsafe {
-            if width == source_width && height == source_height {
+            if width == desc.Width as usize && height == desc.Height as usize {
                 self.context
                     .CopyResource(&target_resource, &source_resource);
             } else {
@@ -769,36 +865,30 @@ impl WinrtCapture {
                     Some(&source_box),
                 );
             }
-            self.context.Flush();
         }
 
-        Ok(CapturedFrame::from_d3d11_shared_bgra(
-            width,
-            height,
-            now_us(),
-            shared_handle,
-            width.saturating_mul(4) as u32,
-        ))
-    }
-
-    fn ensure_shared_texture(&mut self, width: usize, height: usize) -> Result<(), PipelineError> {
-        let width = width as u32;
-        let height = height as u32;
-        let needs_new = self
-            .shared_texture
+        if let Err(e) = self
+            .shared_copy_completion
             .as_ref()
-            .map(|texture| texture.width != width || texture.height != height)
-            .unwrap_or(true);
-
-        if needs_new {
-            self.shared_texture = Some(
-                SharedBgraTexture::new(&self.device, width, height).map_err(|error| {
-                    PipelineError::message(format!("create WinRT shared texture failed: {error}"))
-                })?,
-            );
+            .unwrap()
+            .wait_for_copy(&self.device)
+        {
+            // Discard a timed-out event; a late signal must not satisfy the next frame.
+            self.shared_copy_completion = None;
+            return Err(PipelineError::message(format!(
+                "publish WinRT shared texture failed: {e}"
+            )));
         }
-
-        Ok(())
+        Ok(Some(
+            CapturedFrame::from_d3d11_shared_bgra(
+                width,
+                height,
+                now_us(),
+                shared_handle,
+                width.saturating_mul(4) as u32,
+            )
+            .with_shared_bgra_lease(GpuFrameLease::from_arc(shared)),
+        ))
     }
 
     fn recreate_frame_pool_if_needed(
@@ -832,7 +922,8 @@ impl WinrtCapture {
         self.source_width = width;
         self.source_height = height;
         self.refresh_output_dimensions_for_source();
-        self.shared_texture = None;
+        self.shared_slots.clear();
+        self.last_frame = None;
         Ok(())
     }
 
@@ -905,8 +996,6 @@ impl SharedBgraTexture {
         Ok(Self {
             texture,
             shared_handle: shared_handle.0 as isize,
-            width,
-            height,
         })
     }
 }
@@ -1302,6 +1391,33 @@ fn dxgi_device_name_matches(raw: &[u16], requested: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_slots_reuse_only_after_all_frame_clones_are_released() {
+        let mut slots = Vec::new();
+        let first = acquire_shared_slot(&mut slots, || Ok(1u32))
+            .unwrap()
+            .unwrap();
+        let first = CapturedFrame::from_d3d11_shared_bgra(2, 2, 7, 77, 8)
+            .with_shared_bgra_lease(GpuFrameLease::from_arc(first));
+        let held = first.clone();
+        let json = serde_json::to_string(&held).unwrap();
+        let from_wire = serde_json::from_str::<CapturedFrame>(&json).unwrap();
+        assert!(from_wire.d3d11_shared_bgra().unwrap().lease.is_none());
+        assert_eq!(from_wire.d3d11_shared_bgra().unwrap().shared_handle, 77);
+        let second = acquire_shared_slot(&mut slots, || Ok(2)).unwrap().unwrap();
+        let third = acquire_shared_slot(&mut slots, || Ok(3)).unwrap().unwrap();
+        drop(first);
+        assert!(acquire_shared_slot(&mut slots, || Ok(4)).unwrap().is_none());
+        drop(held);
+        let reused = acquire_shared_slot(&mut slots, || panic!("slot already allocated"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((*reused, *second, *third), (1, 2, 3));
+        assert_eq!(slots.len(), 3);
+        slots.clear();
+        assert_eq!(*reused, 1, "resetting capture preserves consumer leases");
+    }
 
     fn staging_test_device() -> ID3D11Device {
         let mut device = None;

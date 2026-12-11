@@ -43,6 +43,7 @@ pub enum RenderFrameData {
         width: u32,
         height: u32,
         row_pitch: u32,
+        lease: Option<GpuFrameLease>,
     },
     /// D3D11 shared texture handle (zero-copy path)
     #[cfg(windows)]
@@ -76,7 +77,8 @@ impl RenderFrame {
     pub fn with_gpu_lease(mut self, lease: Option<GpuFrameLease>) -> Self {
         match &mut self.data {
             #[cfg(windows)]
-            RenderFrameData::D3D11SharedNv12 { lease: stored, .. }
+            RenderFrameData::D3D11SharedBgra { lease: stored, .. }
+            | RenderFrameData::D3D11SharedNv12 { lease: stored, .. }
             | RenderFrameData::D3D11SharedP010 { lease: stored, .. } => *stored = lease,
             _ => {
                 let _ = lease;
@@ -88,7 +90,8 @@ impl RenderFrame {
     pub fn gpu_lease(&self) -> Option<&GpuFrameLease> {
         match &self.data {
             #[cfg(windows)]
-            RenderFrameData::D3D11SharedNv12 { lease, .. }
+            RenderFrameData::D3D11SharedBgra { lease, .. }
+            | RenderFrameData::D3D11SharedNv12 { lease, .. }
             | RenderFrameData::D3D11SharedP010 { lease, .. } => lease.as_ref(),
             _ => None,
         }
@@ -167,6 +170,7 @@ impl RenderFrame {
                 width: width as u32,
                 height: height as u32,
                 row_pitch,
+                lease: None,
             },
         }
     }
@@ -491,12 +495,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn d3d11_shared_bgra_frame_is_zero_copy_render_data() {
-        let frame = super::RenderFrame::from_d3d11_shared_bgra(1280, 720, 42, 1280 * 4);
+        let lease = super::GpuFrameLease::from_arc(std::sync::Arc::new(()));
+        let frame = super::RenderFrame::from_d3d11_shared_bgra(1280, 720, 42, 1280 * 4)
+            .with_gpu_lease(Some(lease.clone()));
 
         assert_eq!(frame.pixel_format, RenderPixelFormat::D3D11SharedBgra);
         assert!(frame.is_shared_texture());
         assert_eq!(frame.shared_handle(), Some(42));
         assert_eq!(frame.shared_bgra_handle(), Some(42));
+        assert_eq!(frame.clone().gpu_lease(), Some(&lease));
     }
 
     #[cfg(windows)]

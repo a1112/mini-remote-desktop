@@ -267,7 +267,15 @@ impl EncoderInternal {
             )?
         };
 
-        let mapped = unsafe { self.map_input_resource_raw(registered, format)? };
+        let mapped = match unsafe { self.map_input_resource_raw(registered, format) } {
+            Ok(mapped) => mapped,
+            Err(error) => {
+                // Initial map failed before the resource was submitted. Undo
+                // registration so a caller can safely take its copy fallback.
+                let _ = unsafe { self.unregister_resource(registered) };
+                return Err(error);
+            }
+        };
 
         Ok(RegisteredResource {
             encoder: self.clone(),

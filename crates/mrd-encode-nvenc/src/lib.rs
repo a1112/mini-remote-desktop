@@ -90,7 +90,7 @@ mod imp {
     use anyhow::{anyhow, Context};
     use mrd_pipeline_core::{
         CapturedFrame, ColorMode, D3D11SharedBgraFrame, EncodedAccessUnit, FrameMemoryKind,
-        FramePixelFormat, PipelineError, VideoCodec, VideoEncoder,
+        FramePixelFormat, GpuFrameLease, PipelineError, SharedInputStats, VideoCodec, VideoEncoder,
     };
     use nvenc::bitstream::BitStream;
     use nvenc::encoder::{Encoder, RegisteredResource};
@@ -188,6 +188,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         // unregistered while the backing D3D11 textures/device are still live.
         pending_shared_encodes: VecDeque<PendingSharedEncode>,
         shared_encode_slots: Vec<SharedEncodeSlot>,
+        direct_shared_inputs: DirectSharedInputs,
         cpu_encode_slot: PendingEncodeResource<SharedEncodeSlot>,
         encoder: Encoder,
         shared_inputs: Vec<SharedInputResource>,
@@ -262,9 +263,110 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         is_keyframe: bool,
     }
 
+    struct DirectSharedInputs {
+        enabled: bool,
+        // Entries retain the imported texture via the registered slot. This
+        // also keeps the legacy DXGI shared handle valid while it is cached.
+        slots: Vec<DirectSharedSlot>,
+        stats: SharedInputStats,
+    }
+
+    struct DirectSharedSlot {
+        texture: ID3D11Texture2D,
+        registration: Result<PendingEncodeResource<SharedEncodeSlot>, String>,
+    }
+
+    impl DirectSharedInputs {
+        fn new(enabled: bool) -> Self {
+            Self {
+                enabled,
+                slots: Vec::new(),
+                stats: SharedInputStats::default(),
+            }
+        }
+
+        fn registration(
+            &mut self,
+            encoder: &Encoder,
+            shared: &D3D11SharedBgraFrame,
+            texture: &ID3D11Texture2D,
+        ) -> Result<&mut PendingEncodeResource<SharedEncodeSlot>, String> {
+            let index = match self.slots.iter().position(|slot| slot.texture == *texture) {
+                Some(index) => index,
+                None => {
+                    let slot = (|| {
+                        let mut desc = D3D11_TEXTURE2D_DESC::default();
+                        unsafe { texture.GetDesc(&mut desc) };
+                        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                            || desc.MipLevels != 1
+                            || desc.ArraySize != 1
+                            || desc.SampleDesc.Count != 1
+                        {
+                            return Err("unsupported_direct_texture_format".to_string());
+                        }
+                        let bitstream = encoder
+                            .create_bitstream_buffer()
+                            .map_err(|e| format!("create_direct_bitstream: {e:?}"))?;
+                        // Register after the producer has finished its first write.
+                        // Initial registration also maps the resource. Subsequent
+                        // uses remap it only for the duration of a submission.
+                        let registered = encoder
+                            .register_resource_dx11(
+                                texture,
+                                NVencBufferFormat::ARGB,
+                                shared.row_pitch,
+                            )
+                            .map_err(|e| format!("register_direct_input: {e:?}"))?;
+                        Ok(PendingEncodeResource::new(SharedEncodeSlot {
+                            bitstream,
+                            registered,
+                            render_target_view: None,
+                            texture: texture.clone(),
+                        }))
+                    })();
+                    if self.slots.len() >= SHARED_INPUT_CACHE_LIMIT {
+                        self.slots.remove(0);
+                    }
+                    self.slots.push(DirectSharedSlot {
+                        texture: texture.clone(),
+                        registration: slot,
+                    });
+                    self.slots.len() - 1
+                }
+            };
+            let input = self.slots[index]
+                .registration
+                .as_mut()
+                .map_err(|error| error.clone())?;
+            input.prepare_direct_input(shared.lease.as_ref(), |slot| {
+                slot.registered
+                    .map()
+                    .map_err(|error| format!("map_direct_input: {error:?}"))
+            })?;
+            Ok(input)
+        }
+    }
+
+    fn direct_shared_fallback(
+        enabled: bool,
+        color_mode: ColorMode,
+        leased: bool,
+    ) -> Option<&'static str> {
+        if !enabled {
+            Some("disabled")
+        } else if color_mode != ColorMode::Full {
+            Some("color_transform")
+        } else if !leased {
+            Some("unleased_input")
+        } else {
+            None
+        }
+    }
+
     struct PendingEncodeResource<T> {
         resource: Option<T>,
         pending: bool,
+        source_lease: Option<GpuFrameLease>,
     }
 
     impl<T> PendingEncodeResource<T> {
@@ -272,6 +374,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             Self {
                 resource: Some(resource),
                 pending: false,
+                source_lease: None,
             }
         }
 
@@ -282,6 +385,19 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                 ));
             }
             Ok(self.resource.as_ref().expect("active CPU encode resource"))
+        }
+
+        fn prepare_direct_input(
+            &mut self,
+            source: Option<&GpuFrameLease>,
+            map: impl FnOnce(&mut T) -> Result<(), String>,
+        ) -> Result<(), String> {
+            self.idle_resource().map_err(|e| e.to_string())?;
+            // A failed map leaves the source unmapped. Copy fallback is safe
+            // until a picture has actually been submitted to the encoder.
+            map(self.resource.as_mut().expect("active encode resource"))?;
+            self.source_lease = source.cloned();
+            Ok(())
         }
 
         fn begin(&mut self) -> Result<&mut T, PipelineError> {
@@ -298,6 +414,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         ) -> Result<O, E> {
             let output = complete(self.resource.as_mut().expect("active CPU encode resource"))?;
             self.pending = false;
+            self.source_lease = None;
             Ok(output)
         }
 
@@ -335,9 +452,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                 // A synchronous encode only remains pending after an error.
                 // Keep its encoder Arc, input texture and bitstream alive rather
                 // than attempting native teardown with completion unknown.
-                if let Some(unfinished) = self.resource.take() {
-                    std::mem::forget(unfinished);
-                }
+                std::mem::forget((self.resource.take(), self.source_lease.take()));
             }
         }
     }
@@ -345,9 +460,37 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     #[derive(Default)]
     struct SharedInputCopyCompletion {
         query: Option<ID3D11Query>,
+        stalled_source: Option<GpuFrameLease>,
     }
 
     impl SharedInputCopyCompletion {
+        fn finish_previous_read(
+            &mut self,
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+        ) -> Result<(), PipelineError> {
+            if self.stalled_source.is_some() {
+                if unsafe { device.GetDeviceRemovedReason() }.is_ok() {
+                    self.wait(device, context)?;
+                }
+                self.stalled_source = None;
+            }
+            Ok(())
+        }
+
+        fn finish_read(
+            &mut self,
+            device: &ID3D11Device,
+            context: &ID3D11DeviceContext,
+            shared: &D3D11SharedBgraFrame,
+        ) -> Result<(), PipelineError> {
+            let result = self.wait(device, context);
+            if result.is_err() {
+                self.stalled_source = shared.lease.clone();
+            }
+            result
+        }
+
         fn wait(
             &mut self,
             device: &ID3D11Device,
@@ -395,6 +538,16 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         }
     }
 
+    impl Drop for SharedInputCopyCompletion {
+        fn drop(&mut self) {
+            // An error followed by shutdown must not allow capture to overwrite
+            // a surface that the GPU might still be copying.
+            if let Some(source) = self.stalled_source.take() {
+                std::mem::forget(source);
+            }
+        }
+    }
+
     fn wait_for_shared_input_read(
         mut poll: impl FnMut() -> Result<bool, PipelineError>,
         timeout: Duration,
@@ -427,6 +580,12 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     }
 
     impl NvencH264Encoder {
+        /// Compare with the asynchronous copy path, or enable direct input on
+        /// another zero-reorder profile. Only leased, full-color frames qualify.
+        pub fn set_direct_shared_input_enabled(&mut self, enabled: bool) {
+            self.direct_shared_inputs.enabled = enabled;
+        }
+
         pub fn default_color_mode() -> ColorMode {
             ColorMode::Full
         }
@@ -439,8 +598,8 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             self.color_mode = color_mode;
             self.color_transform_pipeline = None;
             self.shared_inputs.clear();
-            self.shared_encode_slots.clear();
-            self.pending_shared_encodes.clear();
+            // Keep submitted frames and their timestamps across a mode switch.
+            // Recycled slots acquire their transform view on first use.
             self
         }
 
@@ -631,6 +790,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                 fps,
                 frame_index: 0,
                 force_next_keyframe: false,
+                direct_shared_inputs: DirectSharedInputs::new(true),
                 color_mode: ColorMode::Full,
             })
         }
@@ -719,6 +879,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                 fps,
                 frame_index: 0,
                 force_next_keyframe: false,
+                direct_shared_inputs: DirectSharedInputs::new(false),
                 color_mode: ColorMode::Full,
             })
         }
@@ -832,6 +993,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                 fps,
                 frame_index: 0,
                 force_next_keyframe: false,
+                direct_shared_inputs: DirectSharedInputs::new(false),
                 color_mode: ColorMode::Full,
             })
         }
@@ -914,6 +1076,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                 fps,
                 frame_index: 0,
                 force_next_keyframe: false,
+                direct_shared_inputs: DirectSharedInputs::new(false),
                 color_mode: ColorMode::Full,
             })
         }
@@ -939,9 +1102,55 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                 )));
             }
             let source = self.ensure_shared_input(shared)?;
+            self.input_copy_completion
+                .finish_previous_read(&self._device, &self.context)?;
+            let mut output = Vec::new();
+            let reason = match direct_shared_fallback(
+                self.direct_shared_inputs.enabled,
+                self.color_mode,
+                shared.lease.is_some(),
+            ) {
+                Some(reason) => reason.to_owned(),
+                None => {
+                    // A previous unleased frame may still be in an async slot.
+                    // Return that AU first when switching to immediate output.
+                    self.drain_older_shared_outputs(&mut output)?;
+                    match self.direct_shared_inputs.registration(
+                        &self.encoder,
+                        shared,
+                        &source.texture,
+                    ) {
+                        Ok(input) => {
+                            let keyframe = h264_should_force_keyframe(
+                                self.frame_index,
+                                self.fps,
+                                self.force_next_keyframe,
+                            );
+                            let bytes = encode_picture_with_sps_pps(
+                                &mut self.encoder,
+                                input,
+                                self.frame_index,
+                                keyframe,
+                                NVencBufferFormat::ARGB,
+                            )
+                            .map_err(|error| PipelineError::message(error.to_string()))?;
+                            output.push(EncodedAccessUnit {
+                                codec: VideoCodec::H264,
+                                timestamp_us: frame.timestamp_us,
+                                is_keyframe: keyframe,
+                                bytes: normalize_annexb_au(bytes),
+                            });
+                            self.frame_index += 1;
+                            self.force_next_keyframe = false;
+                            self.direct_shared_inputs.stats.direct_frames += 1;
+                            return Ok(output);
+                        }
+                        Err(reason) => reason,
+                    }
+                }
+            };
             self.ensure_shared_encode_slots()?;
 
-            let mut output = Vec::new();
             if self.shared_encode_slots.is_empty() {
                 if let Some(access_unit) = self.complete_oldest_shared_encode()? {
                     output.push(access_unit);
@@ -952,13 +1161,13 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                 .shared_encode_slots
                 .pop()
                 .ok_or_else(|| PipelineError::message("missing shared NVENC encode slot"))?;
-            let slot = prepare_resource_for_graphics(slot, unmap_slot_for_graphics)?;
-            self.copy_or_transform_shared_bgra_to_texture(&source, &slot)?;
+            let mut slot = prepare_resource_for_graphics(slot, unmap_slot_for_graphics)?;
+            self.copy_or_transform_shared_bgra_to_texture(&source, &mut slot)?;
             // The caller can reuse its capture texture as soon as encode returns
-            // (WinRT uses a single texture). Finish our read before that handoff;
+            // on this path. Finish our read before that handoff;
             // the independent slot can then remain in flight inside NVENC.
             self.input_copy_completion
-                .wait(&self._device, &self.context)?;
+                .finish_read(&self._device, &self.context, shared)?;
 
             let force_idr =
                 h264_should_force_keyframe(self.frame_index, self.fps, self.force_next_keyframe);
@@ -983,6 +1192,8 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             .map_err(|error| PipelineError::message(error.to_string()))?;
             self.force_next_keyframe = false;
             self.frame_index += 1;
+            self.direct_shared_inputs.stats.copied_frames += 1;
+            self.direct_shared_inputs.stats.last_fallback_reason = Some(reason);
 
             if self.pending_shared_encodes.len() >= H264_SHARED_ASYNC_SLOT_COUNT {
                 if let Some(access_unit) = self.complete_oldest_shared_encode()? {
@@ -991,6 +1202,16 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             }
 
             Ok(output)
+        }
+
+        fn drain_older_shared_outputs(
+            &mut self,
+            output: &mut Vec<EncodedAccessUnit>,
+        ) -> Result<(), PipelineError> {
+            while let Some(unit) = self.complete_oldest_shared_encode()? {
+                output.push(unit);
+            }
+            Ok(())
         }
 
         fn ensure_shared_encode_slots(&mut self) -> Result<(), PipelineError> {
@@ -1081,7 +1302,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         fn copy_or_transform_shared_bgra_to_texture(
             &mut self,
             source: &SharedInputBinding,
-            slot: &SharedEncodeSlot,
+            slot: &mut SharedEncodeSlot,
         ) -> Result<(), PipelineError> {
             if self.color_mode == ColorMode::Full {
                 return self.copy_shared_bgra_to_texture(&source.texture, &slot.texture);
@@ -1090,9 +1311,19 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             let source_srv = source.shader_resource_view.as_ref().ok_or_else(|| {
                 PipelineError::message("missing shared BGRA shader resource view for color mode")
             })?;
-            let target_rtv = slot.render_target_view.as_ref().ok_or_else(|| {
-                PipelineError::message("missing NVENC render target view for color mode")
-            })?;
+            if slot.render_target_view.is_none() {
+                slot.render_target_view = Some(
+                    create_render_target_view(&self._device, &slot.texture).map_err(|error| {
+                        PipelineError::message(format!(
+                            "create shared NVENC slot RTV failed: {error}"
+                        ))
+                    })?,
+                );
+            }
+            let target_rtv = slot
+                .render_target_view
+                .as_ref()
+                .expect("initialized color transform view");
             self.transform_shared_bgra_to_texture(source_srv, target_rtv)
         }
 
@@ -1183,6 +1414,13 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             })?;
             let texture =
                 texture.ok_or_else(|| PipelineError::message("missing opened shared texture"))?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            if desc.Width != shared.width || desc.Height != shared.height {
+                return Err(PipelineError::message(
+                    "shared BGRA handle dimensions do not match the frame",
+                ));
+            }
 
             if self.shared_inputs.len() >= SHARED_INPUT_CACHE_LIMIT {
                 self.shared_inputs.remove(0);
@@ -1475,6 +1713,8 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                 )));
             }
             let source = self.ensure_shared_input(shared)?;
+            self.input_copy_completion
+                .finish_previous_read(&self._device, &self.context)?;
             self.ensure_shared_encode_slots()?;
 
             let mut output = Vec::new();
@@ -1492,7 +1732,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             self.copy_or_transform_shared_bgra_to_texture(&source, &slot)?;
             // Match H264's source lifetime contract before asynchronous encoding.
             self.input_copy_completion
-                .wait(&self._device, &self.context)?;
+                .finish_read(&self._device, &self.context, shared)?;
 
             let keyframe_interval = hevc_remote_desktop_keyframe_interval(self.fps);
             let force_idr =
@@ -1758,6 +1998,14 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     }
 
     impl VideoEncoder for NvencH264Encoder {
+        fn set_direct_shared_input_enabled(&mut self, enabled: bool) {
+            NvencH264Encoder::set_direct_shared_input_enabled(self, enabled);
+        }
+
+        fn shared_input_stats(&self) -> Option<&SharedInputStats> {
+            Some(&self.direct_shared_inputs.stats)
+        }
+
         fn input_memory_kind(&self) -> FrameMemoryKind {
             FrameMemoryKind::D3D11SharedBgra
         }
@@ -1770,6 +2018,16 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             &mut self,
             frame: &CapturedFrame,
         ) -> Result<Vec<EncodedAccessUnit>, PipelineError> {
+            if self
+                .direct_shared_inputs
+                .slots
+                .iter()
+                .any(|slot| slot.registration.as_ref().is_ok_and(|input| input.pending))
+            {
+                return Err(PipelineError::message(
+                    "previous direct NVENC input has not completed",
+                ));
+            }
             if frame.width != self.width || frame.height != self.height {
                 return Err(PipelineError::message(format!(
                     "frame size mismatch: expected {}x{}, got {}x{}",
@@ -1787,6 +2045,8 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             }
 
             let bgra = to_bgra(frame)?;
+            let mut output = Vec::new();
+            self.drain_older_shared_outputs(&mut output)?;
             let row_pitch = self
                 .width
                 .checked_mul(4)
@@ -1819,12 +2079,13 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             self.force_next_keyframe = false;
             self.frame_index += 1;
 
-            Ok(vec![EncodedAccessUnit {
+            output.push(EncodedAccessUnit {
                 codec: VideoCodec::H264,
                 timestamp_us: frame.timestamp_us,
                 is_keyframe: force_idr,
                 bytes: normalize_annexb_au(bytes),
-            }])
+            });
+            Ok(output)
         }
     }
 
@@ -1905,6 +2166,9 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
             // flight: submit D3D work and EOS, then wait for pending outputs
             // before unmapping their inputs and releasing native resources.
             unsafe { self.context.Flush() };
+            let _ = self
+                .input_copy_completion
+                .finish_previous_read(&self._device, &self.context);
             let _ = self.encoder.end_encode();
             if let Err(error) = self.drain_pending_shared_encodes_for_shutdown() {
                 eprintln!("NVENC H264 shutdown output completion failed; unfinished native resources retained until process exit: {error}");
@@ -1916,6 +2180,9 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
     impl Drop for NvencHevcEncoder {
         fn drop(&mut self) {
             unsafe { self.context.Flush() };
+            let _ = self
+                .input_copy_completion
+                .finish_previous_read(&self._device, &self.context);
             let _ = self.encoder.end_encode();
             if let Err(error) = self.drain_pending_shared_encodes_for_shutdown() {
                 eprintln!("NVENC HEVC shutdown output completion failed; unfinished native resources retained until process exit: {error}");
@@ -2245,6 +2512,58 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
         }
 
         #[test]
+        fn direct_shared_input_requires_full_color_and_a_producer_lease() {
+            assert_eq!(direct_shared_fallback(true, ColorMode::Full, true), None);
+            assert_eq!(
+                direct_shared_fallback(true, ColorMode::Full, false),
+                Some("unleased_input")
+            );
+            assert_eq!(
+                direct_shared_fallback(false, ColorMode::Full, true),
+                Some("disabled")
+            );
+            assert_eq!(
+                direct_shared_fallback(true, ColorMode::Grayscale, true),
+                Some("color_transform")
+            );
+        }
+
+        #[test]
+        fn failed_direct_remap_keeps_the_input_idle_and_releases_the_source() {
+            use std::sync::Arc;
+            let source = Arc::new(17);
+            let lease = GpuFrameLease::from_arc(source.clone());
+            let mut input = PendingEncodeResource::new(());
+            let error = input
+                .prepare_direct_input(Some(&lease), |_| Err("map failed".to_owned()))
+                .unwrap_err();
+            assert_eq!(error, "map failed");
+            assert!(input.idle_resource().is_ok());
+            assert_eq!(Arc::strong_count(&source), 2);
+
+            input
+                .prepare_direct_input(Some(&lease), |_| Ok(()))
+                .unwrap();
+            assert_eq!(Arc::strong_count(&source), 3);
+            input.begin().unwrap();
+            input.complete(|_| Ok::<_, ()>(())).unwrap();
+            assert_eq!(Arc::strong_count(&source), 2);
+        }
+
+        #[test]
+        fn direct_input_releases_the_producer_only_after_successful_completion() {
+            use std::sync::Arc;
+            let source = Arc::new(17);
+            let mut input = PendingEncodeResource::new(());
+            input.source_lease = Some(GpuFrameLease::from_arc(source.clone()));
+            input.begin().unwrap();
+            assert!(input.complete(|_| Err::<(), _>("unmap failed")).is_err());
+            assert_eq!(Arc::strong_count(&source), 2);
+            input.complete(|_| Ok::<_, ()>(())).unwrap();
+            assert_eq!(Arc::strong_count(&source), 1);
+        }
+
+        #[test]
         fn cpu_bgra_input_rejects_truncated_storage() {
             let frame = CapturedFrame::from_cpu(2, 2, FramePixelFormat::Bgra32, 0, vec![7; 15]);
             assert!(to_bgra(&frame).is_err());
@@ -2348,6 +2667,27 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
                 assert_eq!(access_unit.codec, VideoCodec::H264);
             }
             assert!(output[0].is_keyframe);
+            if max_speed {
+                // The final asynchronous AU must precede the first direct AU
+                // on the same session. The capture surface is now immutable.
+                let mut direct = CapturedFrame::from_d3d11_shared_bgra(
+                    WIDTH,
+                    HEIGHT,
+                    8 * 16_667,
+                    handle.0 as isize,
+                    (WIDTH * 4) as u32,
+                )
+                .with_shared_bgra_lease(GpuFrameLease::from_arc(std::sync::Arc::new(texture)));
+                let switched = encoder.encode(&direct).expect("encode leased BGRA");
+                let timestamps: Vec<_> = switched.iter().map(|unit| unit.timestamp_us).collect();
+                assert_eq!(timestamps, [7 * 16_667, 8 * 16_667]);
+                direct.timestamp_us += 16_667;
+                let repeated = encoder.encode(&direct).expect("reuse direct registration");
+                assert_eq!(repeated.len(), 1);
+                assert_eq!(repeated[0].timestamp_us, direct.timestamp_us);
+                let stats = encoder.shared_input_stats().unwrap();
+                assert_eq!((stats.direct_frames, stats.copied_frames), (2, 8));
+            }
             drop(encoder); // Also exercises pending output completion during shutdown.
         }
 

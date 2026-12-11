@@ -2429,7 +2429,7 @@ impl TestHarness {
             .as_ref()
             .and_then(PipelineRenderer::d3d11_device_ptr);
 
-        let (encoder, decoder, use_decoder) = match chain {
+        let (mut encoder, decoder, use_decoder) = match chain {
             TestChain::CaptureOnly => (None, None, false),
             TestChain::NvencNvdec => {
                 let encoder = create_h264_encoder_for_hardware_decode(
@@ -3080,6 +3080,16 @@ impl TestHarness {
                 }
             },
         };
+
+        if capture_preview_needs_private_input(
+            use_shared_texture_capture,
+            use_decoder,
+            renderer.is_some(),
+        ) {
+            if let Some(encoder) = encoder.as_mut() {
+                encoder.set_direct_shared_input_enabled(false);
+            }
+        }
 
         let transport = PipelineTransport::new(config.transport.as_ref(), fps, encoded_codec)?;
 
@@ -4399,6 +4409,16 @@ fn comparison_transport_label(
     }
 }
 
+// On a static desktop the next capture may reuse the handle that the async
+// renderer is still reading. NVENC needs exclusive access while it is mapped.
+fn capture_preview_needs_private_input(
+    shared_capture: bool,
+    use_decoder: bool,
+    has_renderer: bool,
+) -> bool {
+    shared_capture && has_renderer && !use_decoder
+}
+
 fn encoder_allows_zero_copy_capture(encoder: &EncoderType) -> bool {
     matches!(
         encoder,
@@ -4779,7 +4799,8 @@ fn captured_frame_to_render_frame(frame: &CapturedFrame) -> RenderFrame {
             frame.height,
             shared.shared_handle,
             shared.row_pitch,
-        );
+        )
+        .with_gpu_lease(shared.lease.clone());
     }
 
     match frame.pixel_format {
@@ -6245,11 +6266,22 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn shared_bgra_capture_maps_to_shared_render_frame() {
-        let frame = CapturedFrame::from_d3d11_shared_bgra(1280, 720, 123, 77, 1280 * 4);
+        let lease = mrd_pipeline_core::GpuFrameLease::from_arc(std::sync::Arc::new(()));
+        let frame = CapturedFrame::from_d3d11_shared_bgra(1280, 720, 123, 77, 1280 * 4)
+            .with_shared_bgra_lease(lease.clone());
         let render_frame = captured_frame_to_render_frame(&frame);
 
         assert!(render_frame.is_shared_texture());
         assert_eq!(render_frame.shared_bgra_handle(), Some(77));
+        assert_eq!(render_frame.gpu_lease(), Some(&lease));
+    }
+
+    #[test]
+    fn shared_raw_preview_requires_private_encoder_input() {
+        assert!(capture_preview_needs_private_input(true, false, true));
+        assert!(!capture_preview_needs_private_input(true, true, true));
+        assert!(!capture_preview_needs_private_input(true, false, false));
+        assert!(!capture_preview_needs_private_input(false, false, true));
     }
 
     #[test]

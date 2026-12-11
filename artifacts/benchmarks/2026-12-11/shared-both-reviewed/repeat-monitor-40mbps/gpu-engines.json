@@ -1,0 +1,405 @@
+{
+  "source": "Windows GPU Engine counters for the test process",
+  "error": null,
+  "samples": [
+    {
+      "timestamp_utc": "2026-12-11T11:22:37.0728015Z",
+      "counters": [
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_0_engtype_3d",
+          "CookedValue": 2.5482994781635897
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_10_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_11_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_12_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_1_engtype_videodecode",
+          "CookedValue": 4.156258304544247
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_2_engtype_copy",
+          "CookedValue": 0.04419137253028453
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_3_engtype_copy",
+          "CookedValue": 0.06331110825791439
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_4_engtype_security",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_5_engtype_videoencode",
+          "CookedValue": 11.109641383030713
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_6_engtype_ofa_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_7_engtype_jpeg_decode_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_8_engtype_vr",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_9_engtype_copy",
+          "CookedValue": 0.0
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-12-11T11:22:38.8713417Z",
+      "counters": [
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_0_engtype_3d",
+          "CookedValue": 2.4460299981995908
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_10_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_11_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_12_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_1_engtype_videodecode",
+          "CookedValue": 4.120490148976403
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_2_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_3_engtype_copy",
+          "CookedValue": 0.009141304272142298
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_4_engtype_security",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_5_engtype_videoencode",
+          "CookedValue": 11.434140334438446
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_6_engtype_ofa_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_7_engtype_jpeg_decode_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_8_engtype_vr",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_9_engtype_copy",
+          "CookedValue": 0.0
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-12-11T11:22:40.6290305Z",
+      "counters": [
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_0_engtype_3d",
+          "CookedValue": 2.407483230385869
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_10_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_11_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_12_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_1_engtype_videodecode",
+          "CookedValue": 4.223451709588988
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_2_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_3_engtype_copy",
+          "CookedValue": 0.011105770922432739
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_4_engtype_security",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_5_engtype_videoencode",
+          "CookedValue": 11.780643930791154
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_6_engtype_ofa_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_7_engtype_jpeg_decode_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_8_engtype_vr",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_9_engtype_copy",
+          "CookedValue": 0.0
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-12-11T11:22:42.3936061Z",
+      "counters": [
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_0_engtype_3d",
+          "CookedValue": 3.0753160373065334
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_10_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_11_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_12_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_1_engtype_videodecode",
+          "CookedValue": 4.28181250608762
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_2_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_3_engtype_copy",
+          "CookedValue": 0.01302351537912501
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_4_engtype_security",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_5_engtype_videoencode",
+          "CookedValue": 11.761711383730047
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_6_engtype_ofa_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_7_engtype_jpeg_decode_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_8_engtype_vr",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_9_engtype_copy",
+          "CookedValue": 0.0
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-12-11T11:22:44.1586729Z",
+      "counters": [
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_0_engtype_3d",
+          "CookedValue": 3.2310170456454887
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_10_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_11_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_12_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_1_engtype_videodecode",
+          "CookedValue": 4.202191932015664
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_2_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_3_engtype_copy",
+          "CookedValue": 0.010550503956089958
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_4_engtype_security",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_5_engtype_videoencode",
+          "CookedValue": 11.509871851265418
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_6_engtype_ofa_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_7_engtype_jpeg_decode_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_8_engtype_vr",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_9_engtype_copy",
+          "CookedValue": 0.0
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-12-11T11:22:45.9219113Z",
+      "counters": [
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_0_engtype_3d",
+          "CookedValue": 3.3982044419332516
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_10_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_11_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_12_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_1_engtype_videodecode",
+          "CookedValue": 4.373837976708046
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_2_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_3_engtype_copy",
+          "CookedValue": 0.009589760607875187
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_4_engtype_security",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_5_engtype_videoencode",
+          "CookedValue": 11.746051176824121
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_6_engtype_ofa_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_7_engtype_jpeg_decode_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_8_engtype_vr",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_9_engtype_copy",
+          "CookedValue": 0.0
+        }
+      ]
+    },
+    {
+      "timestamp_utc": "2026-12-11T11:22:47.6814995Z",
+      "counters": [
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_0_engtype_3d",
+          "CookedValue": 0.023565458921106872
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_10_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_11_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_12_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_1_engtype_videodecode",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_2_engtype_copy",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_3_engtype_copy",
+          "CookedValue": 0.007619132719308358
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_4_engtype_security",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_5_engtype_videoencode",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_6_engtype_ofa_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_7_engtype_jpeg_decode_0",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_8_engtype_vr",
+          "CookedValue": 0.0
+        },
+        {
+          "InstanceName": "pid_1580_luid_0x00000000_0x00013bab_phys_0_eng_9_engtype_copy",
+          "CookedValue": 0.0
+        }
+      ]
+    }
+  ]
+}

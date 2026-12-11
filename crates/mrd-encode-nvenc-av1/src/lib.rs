@@ -13,7 +13,7 @@ mod imp {
     use anyhow::{anyhow, Context};
     use mrd_pipeline_core::{
         CapturedFrame, D3D11SharedBgraFrame, EncodedAccessUnit, FrameMemoryKind, FramePixelFormat,
-        PipelineError, VideoCodec, VideoEncoder,
+        GpuFrameLease, PipelineError, SharedInputStats, VideoCodec, VideoEncoder,
     };
     use nvenc::bitstream::BitStream;
     use nvenc::encoder::{Encoder, RegisteredResource};
@@ -36,10 +36,15 @@ mod imp {
         D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
         D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+        DXGI_SAMPLE_DESC,
+    };
 
     pub struct NvencAv1Encoder {
         native: RetainedOnFailure<NativeResources>,
+        shared_input_stats: SharedInputStats,
+        direct_shared_input_enabled: bool,
         width: usize,
         height: usize,
         fps: u32,
@@ -50,7 +55,8 @@ mod imp {
         // Drop NVENC buffers/registrations before their D3D11 backing
         // resources. Rust drops struct fields in declaration order.
         bitstream: BitStream,
-        shared_input: Option<SharedInputResource>,
+        shared_inputs: Vec<SharedInputResource>,
+        source_lease: Option<GpuFrameLease>,
         registered: RegisteredResource,
         encoder: Encoder,
         texture: ID3D11Texture2D,
@@ -64,8 +70,24 @@ mod imp {
         shared_handle: isize,
         width: u32,
         height: u32,
-        registered: RegisteredResource,
-        _texture: ID3D11Texture2D,
+        registered: Option<RegisteredResource>,
+        texture: ID3D11Texture2D,
+    }
+
+    impl SharedInputResource {
+        fn map_for_direct_encode(&mut self, encoder: &Encoder, pitch: u32) -> Result<(), String> {
+            if self.registered.is_none() {
+                let registration = encoder
+                    .register_resource_dx11(&self.texture, NVencBufferFormat::ARGB, pitch)
+                    .map_err(|error| format!("register_direct_input: {error:?}"))?;
+                self.registered = Some(registration);
+            }
+            self.registered
+                .as_mut()
+                .expect("initialized direct input")
+                .map()
+                .map_err(|error| format!("map_direct_input: {error:?}"))
+        }
     }
 
     struct RetainedOnFailure<T> {
@@ -130,7 +152,7 @@ mod imp {
         Ok(output)
     }
 
-    fn prepare_cpu_input<E>(
+    fn prepare_private_input<E>(
         unmap: impl FnOnce() -> Result<(), E>,
         upload: impl FnOnce(),
     ) -> Result<(), E> {
@@ -157,7 +179,7 @@ mod imp {
         #[test]
         fn initial_mapping_is_released_before_cpu_upload() {
             let calls = std::cell::RefCell::new(Vec::new());
-            prepare_cpu_input(
+            prepare_private_input(
                 || {
                     calls.borrow_mut().push("unmap");
                     Ok::<_, &str>(())
@@ -174,7 +196,7 @@ mod imp {
             let mut owner = RetainedOnFailure::new(NativeOwner(drops.clone()));
             let uploaded = std::cell::Cell::new(false);
             assert!(owner
-                .run(|_| prepare_cpu_input(
+                .run(|_| prepare_private_input(
                     || Err(anyhow!("initial unmap failed")),
                     || uploaded.set(true)
                 ))
@@ -290,7 +312,10 @@ mod imp {
         #[ignore = "requires a working NVIDIA AV1 encoder and shared D3D11 runtime"]
         fn strict_av1_shared_bgra_encodes_repeated_frames() {
             use windows::core::Interface;
-            use windows::Win32::Graphics::Direct3D11::D3D11_RESOURCE_MISC_SHARED;
+            use windows::Win32::Graphics::Direct3D11::{
+                D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+                D3D11_RESOURCE_MISC_SHARED, D3D11_USAGE_STAGING,
+            };
             use windows::Win32::Graphics::Dxgi::IDXGIResource;
             let (device, context) = create_d3d11_device().expect("capture D3D11 device");
             let desc = D3D11_TEXTURE2D_DESC {
@@ -315,18 +340,51 @@ mod imp {
             let handle = unsafe { dxgi.GetSharedHandle() }.unwrap();
             let mut encoder =
                 NvencAv1Encoder::new(1280, 720, 60).expect("AV1 encoder must initialize");
-            for index in 0..4 {
-                let pixels = vec![(index * 24) as u8; 1280 * 720 * 4];
-                unsafe {
-                    context.UpdateSubresource(
-                        &texture,
-                        0,
-                        None,
-                        pixels.as_ptr().cast(),
-                        1280 * 4,
-                        0,
-                    );
-                    context.Flush();
+            let readback_desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                BindFlags: 0,
+                MiscFlags: 0,
+                ..desc
+            };
+            let staging_on = |device: &ID3D11Device| {
+                let mut staging = None;
+                unsafe { device.CreateTexture2D(&readback_desc, None, Some(&mut staging)) }
+                    .unwrap();
+                staging.unwrap()
+            };
+            let producer_staging = staging_on(&device);
+            let encoder_staging = staging_on(&encoder.native.idle_mut().unwrap()._device);
+            let first_byte =
+                |ctx: &ID3D11DeviceContext, staging: &ID3D11Texture2D, src: &ID3D11Texture2D| {
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    unsafe {
+                        ctx.CopyResource(staging, src);
+                        ctx.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                            .unwrap();
+                        let byte = mapped.pData.cast::<u8>().read();
+                        ctx.Unmap(staging, 0);
+                        byte
+                    }
+                };
+            for index in 0..6 {
+                let direct = (2..4).contains(&index);
+                encoder.set_direct_shared_input_enabled(direct);
+                let value = (40 + (index / 2) * 32) as u8;
+                if index % 2 == 0 {
+                    let pixels = vec![value; 1280 * 720 * 4];
+                    unsafe {
+                        context.UpdateSubresource(
+                            &texture,
+                            0,
+                            None,
+                            pixels.as_ptr().cast(),
+                            1280 * 4,
+                            0,
+                        );
+                    }
+                    // Complete publication on the capture device before the encoder opens it.
+                    assert_eq!(first_byte(&context, &producer_staging, &texture), value);
                 }
                 let frame = CapturedFrame::from_d3d11_shared_bgra(
                     1280,
@@ -340,7 +398,20 @@ mod imp {
                 assert!(!output[0].bytes.is_empty());
                 assert_eq!(output[0].timestamp_us, index);
                 assert_eq!(output[0].codec, VideoCodec::Av1);
+                if !direct {
+                    let native = encoder.native.idle_mut().unwrap();
+                    if index < 2 {
+                        assert!(native.shared_inputs[0].registered.is_none());
+                    }
+                    assert_eq!(
+                        first_byte(&native.context, &encoder_staging, &native.texture),
+                        value,
+                        "private input must contain the current capture"
+                    );
+                }
             }
+            assert_eq!(encoder.shared_input_stats.direct_frames, 2);
+            assert_eq!(encoder.shared_input_stats.copied_frames, 4);
         }
     }
 
@@ -473,13 +544,16 @@ mod imp {
             })?;
 
             Ok(Self {
+                shared_input_stats: SharedInputStats::default(),
+                direct_shared_input_enabled: true,
                 native: RetainedOnFailure::new(NativeResources {
                     _device: device,
                     context,
                     texture,
                     encoder,
                     registered,
-                    shared_input: None,
+                    shared_inputs: Vec::new(),
+                    source_lease: None,
                     bitstream,
                 }),
                 width,
@@ -561,13 +635,16 @@ mod imp {
             })?;
 
             Ok(Self {
+                shared_input_stats: SharedInputStats::default(),
+                direct_shared_input_enabled: true,
                 native: RetainedOnFailure::new(NativeResources {
                     _device: device,
                     context,
                     texture,
                     encoder,
                     registered,
-                    shared_input: None,
+                    shared_inputs: Vec::new(),
+                    source_lease: None,
                     bitstream,
                 }),
                 width,
@@ -640,13 +717,16 @@ mod imp {
             })?;
 
             Ok(Self {
+                shared_input_stats: SharedInputStats::default(),
+                direct_shared_input_enabled: true,
                 native: RetainedOnFailure::new(NativeResources {
                     _device: device,
                     context,
                     texture,
                     encoder,
                     registered,
-                    shared_input: None,
+                    shared_inputs: Vec::new(),
+                    source_lease: None,
                     bitstream,
                 }),
                 width,
@@ -694,27 +774,60 @@ mod imp {
                 )));
             }
 
-            self.ensure_shared_input(shared)?;
+            let input_index = self.ensure_shared_input(shared)?;
+            let fallback = if self.direct_shared_input_enabled {
+                let native = self.native.idle_mut()?;
+                native.shared_inputs[input_index]
+                    .map_for_direct_encode(&native.encoder, shared.row_pitch)
+                    .err()
+            } else {
+                Some("disabled".to_owned())
+            };
 
             let force_key =
                 self.frame_index == 0 || self.frame_index.is_multiple_of(self.fps as usize * 2);
             let bytes = self
                 .native
                 .run(|native| {
-                    let shared_input = native
-                        .shared_input
-                        .as_mut()
-                        .ok_or_else(|| anyhow!("missing shared input resource"))?;
-                    encode_picture(
+                    native.source_lease = shared.lease.clone();
+                    let source = &mut native.shared_inputs[input_index];
+                    let registered = if fallback.is_some() {
+                        // Keep the capture available to the preview while NVENC
+                        // maps the private texture. Mapping synchronizes its GPU copy.
+                        prepare_private_input(
+                            || {
+                                native.registered.unmap().map_err(|e| {
+                                    anyhow!("NVENC AV1 unmap before GPU copy failed: {e:?}")
+                                })
+                            },
+                            || unsafe {
+                                native
+                                    .context
+                                    .CopyResource(&native.texture, &source.texture)
+                            },
+                        )?;
+                        &mut native.registered
+                    } else {
+                        source.registered.as_mut().expect("mapped direct input")
+                    };
+                    let bytes = encode_picture(
                         &mut native.encoder,
                         &native.bitstream,
-                        &mut shared_input.registered,
+                        registered,
                         self.frame_index,
                         force_key,
-                    )
+                    )?;
+                    native.source_lease = None;
+                    Ok(bytes)
                 })
                 .map_err(|error| PipelineError::message(error.to_string()))?;
             self.frame_index += 1;
+            if let Some(reason) = fallback {
+                self.shared_input_stats.copied_frames += 1;
+                self.shared_input_stats.last_fallback_reason = Some(reason);
+            } else {
+                self.shared_input_stats.direct_frames += 1;
+            }
 
             Ok(vec![EncodedAccessUnit {
                 codec: VideoCodec::Av1,
@@ -727,20 +840,14 @@ mod imp {
         fn ensure_shared_input(
             &mut self,
             shared: &D3D11SharedBgraFrame,
-        ) -> Result<(), PipelineError> {
+        ) -> Result<usize, PipelineError> {
             let native = self.native.idle_mut()?;
-            let needs_new = native
-                .shared_input
-                .as_ref()
-                .map(|input| {
-                    input.shared_handle != shared.shared_handle
-                        || input.width != shared.width
-                        || input.height != shared.height
-                })
-                .unwrap_or(true);
-
-            if !needs_new {
-                return Ok(());
+            if let Some(index) = native.shared_inputs.iter().position(|input| {
+                input.shared_handle == shared.shared_handle
+                    && input.width == shared.width
+                    && input.height == shared.height
+            }) {
+                return Ok(index);
             }
 
             if shared.shared_handle == 0 {
@@ -761,29 +868,51 @@ mod imp {
             })?;
             let texture =
                 texture.ok_or_else(|| PipelineError::message("missing opened shared texture"))?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { texture.GetDesc(&mut desc) };
+            if desc.Width != shared.width
+                || desc.Height != shared.height
+                || desc.MipLevels != 1
+                || desc.ArraySize != 1
+                || desc.SampleDesc.Count != 1
+                || !matches!(
+                    desc.Format,
+                    DXGI_FORMAT_B8G8R8A8_UNORM
+                        | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+                        | DXGI_FORMAT_B8G8R8A8_TYPELESS
+                )
+            {
+                return Err(PipelineError::message(
+                    "incompatible D3D11 shared BGRA capture texture",
+                ));
+            }
 
-            let registered = native
-                .encoder
-                .register_resource_dx11(&texture, NVencBufferFormat::ARGB, shared.row_pitch)
-                .map_err(|error| {
-                    PipelineError::message(format!(
-                        "nvenc AV1 register shared texture failed: {error:?}"
-                    ))
-                })?;
-
-            native.shared_input = Some(SharedInputResource {
+            // WGC publishes from three leased surfaces. Keep registrations
+            // across rotations, evicting only completed inputs.
+            if native.shared_inputs.len() >= 3 {
+                native.shared_inputs.remove(0);
+            }
+            native.shared_inputs.push(SharedInputResource {
                 shared_handle: shared.shared_handle,
                 width: shared.width,
                 height: shared.height,
-                _texture: texture,
-                registered,
+                texture,
+                registered: None,
             });
 
-            Ok(())
+            Ok(native.shared_inputs.len() - 1)
         }
     }
 
     impl VideoEncoder for NvencAv1Encoder {
+        fn set_direct_shared_input_enabled(&mut self, enabled: bool) {
+            self.direct_shared_input_enabled = enabled;
+        }
+
+        fn shared_input_stats(&self) -> Option<&SharedInputStats> {
+            Some(&self.shared_input_stats)
+        }
+
         fn input_memory_kind(&self) -> FrameMemoryKind {
             Self::preferred_input_memory_kind()
         }
@@ -818,7 +947,7 @@ mod imp {
                 .run(|native| {
                     // Native registration starts mapped. Unmap before the first
                     // upload, and map again only after all graphics writes.
-                    prepare_cpu_input(
+                    prepare_private_input(
                         || {
                             native.registered.unmap().map_err(|error| {
                                 anyhow!("NVENC AV1 unmap before upload failed: {error:?}")
@@ -862,8 +991,10 @@ mod imp {
             unsafe { self.context.Flush() };
             let _ = self.encoder.end_encode();
             let _ = self.registered.unmap();
-            if let Some(shared_input) = self.shared_input.as_mut() {
-                let _ = shared_input.registered.unmap();
+            for shared_input in &mut self.shared_inputs {
+                if let Some(registration) = shared_input.registered.as_mut() {
+                    let _ = registration.unmap();
+                }
             }
         }
     }

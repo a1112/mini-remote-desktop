@@ -24,6 +24,7 @@ struct Pending {
 #[derive(Default)]
 struct Queue {
     pending: VecDeque<Pending>,
+    reusable: Vec<ID3D11Query>,
     stopping: bool,
 }
 
@@ -89,9 +90,14 @@ impl GpuCompletionTracker {
                                 D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
                             )
                         };
-                        if (result.is_ok() && done.as_bool())
-                            || unsafe { device.GetDeviceRemovedReason() }.is_err()
-                        {
+                        if result.is_ok() && done.as_bool() {
+                            let mut queue = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            if !queue.stopping && queue.reusable.len() < MAX_PENDING {
+                                queue.reusable.push(pending.query.clone());
+                            }
+                            break;
+                        }
+                        if unsafe { device.GetDeviceRemovedReason() }.is_err() {
                             break;
                         }
                         if started.elapsed() >= Duration::from_secs(2) {
@@ -124,6 +130,33 @@ impl GpuCompletionTracker {
             ));
         }
         Ok(self.state.count.load(Ordering::Acquire) < MAX_PENDING)
+    }
+
+    pub(super) fn acquire_query(&self, device: &ID3D11Device) -> Result<ID3D11Query, RenderError> {
+        if let Some(query) = self
+            .state
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reusable
+            .pop()
+        {
+            return Ok(query);
+        }
+        let mut query = None;
+        unsafe {
+            device.CreateQuery(
+                &D3D11_QUERY_DESC {
+                    Query: D3D11_QUERY_EVENT,
+                    MiscFlags: 0,
+                },
+                Some(&mut query),
+            )
+        }
+        .map_err(|error| {
+            RenderError::Message(format!("create GPU frame completion query failed: {error}"))
+        })?;
+        query.ok_or_else(|| RenderError::Message("missing GPU completion query".into()))
     }
 
     // Only the owning render thread submits, after checking can_submit and
@@ -199,6 +232,27 @@ mod tests {
             1,
             "completion must retire without another incoming frame"
         );
+    }
+
+    #[test]
+    fn completed_queries_are_reused_only_after_their_gpu_read() {
+        let renderer = crate::D3d11Renderer::new().unwrap();
+        let tracker = GpuCompletionTracker::new(&renderer.device, &renderer.context).unwrap();
+        let first = tracker.acquire_query(&renderer.device).unwrap();
+        let owner = Arc::new(1u8);
+        tracker.submit(first.clone(), GpuFrameLease::from_arc(owner.clone()));
+        let second = tracker.acquire_query(&renderer.device).unwrap();
+        assert_ne!(first, second);
+        unsafe {
+            renderer.context.End(&first);
+            renderer.context.Flush();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(&owner) != 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(Arc::strong_count(&owner), 1);
+        assert_eq!(tracker.acquire_query(&renderer.device).unwrap(), first);
     }
 
     #[test]

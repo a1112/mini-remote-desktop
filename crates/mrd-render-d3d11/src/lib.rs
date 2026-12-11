@@ -74,6 +74,7 @@ struct SharedBgraResourceCache {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum D3d11PresentStatus {
     Presented,
+    SkippedOccluded,
     SkippedStillDrawing,
     SkippedFrameLatencyWait,
     NoTarget,
@@ -84,6 +85,7 @@ impl D3d11PresentStatus {
     fn as_str(self) -> &'static str {
         match self {
             Self::Presented => "presented",
+            Self::SkippedOccluded => "skipped_occluded",
             Self::SkippedStillDrawing => "skipped_still_drawing",
             Self::SkippedFrameLatencyWait => "skipped_frame_latency_wait",
             Self::NoTarget => "no_target",
@@ -431,9 +433,19 @@ impl D3d11Renderer {
         allow_tearing: bool,
         present_mode: D3d11PresentMode,
     ) -> Result<D3d11PresentStatus, RenderError> {
-        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
-
         let hr = unsafe { swap_chain.Present(0, Self::present_flags(present_mode, allow_tearing)) };
+        Self::classify_present_result(hr)
+    }
+
+    #[cfg(windows)]
+    fn classify_present_result(
+        hr: windows::core::HRESULT,
+    ) -> Result<D3d11PresentStatus, RenderError> {
+        use windows::Win32::Foundation::DXGI_STATUS_OCCLUDED;
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
+        if hr == DXGI_STATUS_OCCLUDED {
+            return Ok(D3d11PresentStatus::SkippedOccluded);
+        }
         if hr == DXGI_ERROR_WAS_STILL_DRAWING {
             return Ok(D3d11PresentStatus::SkippedStillDrawing);
         }
@@ -1426,10 +1438,9 @@ impl D3d11Renderer {
         }
 
         let draw_started = std::time::Instant::now();
-        unsafe {
+        let submitted = self.submit_frame_read(frame, |context| unsafe {
             if frame.width == surface_width as usize && frame.height == surface_height as usize {
-                self.context
-                    .CopyResource(&target_resource, &source_resource);
+                context.CopyResource(&target_resource, &source_resource);
             } else {
                 let source_box = D3D11_BOX {
                     left: 0,
@@ -1439,7 +1450,7 @@ impl D3d11Renderer {
                     bottom: copy_height as u32,
                     back: 1,
                 };
-                self.context.CopySubresourceRegion(
+                context.CopySubresourceRegion(
                     &target_resource,
                     0,
                     0,
@@ -1450,6 +1461,9 @@ impl D3d11Renderer {
                     Some(&source_box),
                 );
             }
+        })?;
+        if !submitted {
+            return Ok(D3d11PresentStatus::SkippedStillDrawing);
         }
         let present_status = Self::present_swap_chain(&swap_chain, allow_tearing, present_mode)?;
         self.last_render_draw_present_ms = Some(Self::duration_ms(draw_started.elapsed()));
@@ -1629,34 +1643,6 @@ impl D3d11Renderer {
         let Some(surface) = self.surface.as_ref() else {
             return Ok(D3d11PresentStatus::NoTarget);
         };
-        let completion_query = if frame.gpu_lease().is_some() {
-            use windows::Win32::Graphics::Direct3D11::{D3D11_QUERY_DESC, D3D11_QUERY_EVENT};
-            if self.gpu_completion.is_none() {
-                self.gpu_completion = Some(gpu_completion::GpuCompletionTracker::new(
-                    &self.device,
-                    &self.context,
-                )?);
-            }
-            if !self.gpu_completion.as_ref().unwrap().can_submit()? {
-                return Ok(D3d11PresentStatus::SkippedStillDrawing);
-            }
-            let mut query = None;
-            unsafe {
-                self.device.CreateQuery(
-                    &D3D11_QUERY_DESC {
-                        Query: D3D11_QUERY_EVENT,
-                        MiscFlags: 0,
-                    },
-                    Some(&mut query),
-                )
-            }
-            .map_err(|error| {
-                RenderError::Message(format!("create GPU frame completion query failed: {error}"))
-            })?;
-            Some(query.ok_or_else(|| RenderError::Message("missing GPU completion query".into()))?)
-        } else {
-            None
-        };
         let surface_width = surface.width;
         let surface_height = surface.height;
         let render_target_view = surface.render_target_view.clone();
@@ -1687,7 +1673,7 @@ impl D3d11Renderer {
         let empty_srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
 
         let draw_started = std::time::Instant::now();
-        unsafe {
+        let submitted = self.submit_frame_read(frame, |context| unsafe {
             if should_clear_shared_present_surface(
                 surface_width,
                 surface_height,
@@ -1695,34 +1681,56 @@ impl D3d11Renderer {
                 frame.height,
             ) {
                 let clear = [0.0_f32, 0.0, 0.0, 1.0];
-                self.context
-                    .ClearRenderTargetView(&render_target_view, &clear);
+                context.ClearRenderTargetView(&render_target_view, &clear);
             }
-            self.context
-                .OMSetRenderTargets(Some(&[Some(render_target_view)]), None);
-            self.context.RSSetViewports(Some(&[viewport]));
-            self.context
-                .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            self.context.VSSetShader(&vertex_shader, None);
-            self.context.PSSetShader(&pixel_shader, None);
-            self.context.PSSetSamplers(0, Some(&samplers));
-            self.context.PSSetShaderResources(0, Some(&srvs));
-            self.context.Draw(3, 0);
-            self.context.PSSetShaderResources(0, Some(&empty_srvs));
-        }
-        if let (Some(query), Some(lease)) = (completion_query, frame.gpu_lease()) {
-            unsafe {
-                self.context.End(&query);
-                self.context.Flush();
-            }
-            self.gpu_completion
-                .as_ref()
-                .unwrap()
-                .submit(query, lease.clone());
+            context.OMSetRenderTargets(Some(&[Some(render_target_view)]), None);
+            context.RSSetViewports(Some(&[viewport]));
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&vertex_shader, None);
+            context.PSSetShader(&pixel_shader, None);
+            context.PSSetSamplers(0, Some(&samplers));
+            context.PSSetShaderResources(0, Some(&srvs));
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&empty_srvs));
+        })?;
+        if !submitted {
+            return Ok(D3d11PresentStatus::SkippedStillDrawing);
         }
         let present_status = Self::present_swap_chain(&swap_chain, allow_tearing, present_mode)?;
         self.last_render_draw_present_ms = Some(Self::duration_ms(draw_started.elapsed()));
         Ok(present_status)
+    }
+
+    /// Hold shared storage through the GPU read, including when the subsequent
+    /// Present is skipped or fails. A full retirement queue skips the read.
+    #[cfg(windows)]
+    fn submit_frame_read(
+        &mut self,
+        frame: &RenderFrame,
+        submit: impl FnOnce(&windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext),
+    ) -> Result<bool, RenderError> {
+        let Some(lease) = frame.gpu_lease() else {
+            submit(&self.context);
+            return Ok(true);
+        };
+        if self.gpu_completion.is_none() {
+            self.gpu_completion = Some(gpu_completion::GpuCompletionTracker::new(
+                &self.device,
+                &self.context,
+            )?);
+        }
+        let tracker = self.gpu_completion.as_ref().unwrap();
+        if !tracker.can_submit()? {
+            return Ok(false);
+        }
+        let query = tracker.acquire_query(&self.device)?;
+        submit(&self.context);
+        unsafe {
+            self.context.End(&query);
+            self.context.Flush();
+        }
+        tracker.submit(query, lease.clone());
+        Ok(true)
     }
 }
 
@@ -1903,6 +1911,7 @@ impl RendererInstance for D3d11Renderer {
                     });
                 }
                 D3d11PresentStatus::SkippedStillDrawing
+                | D3d11PresentStatus::SkippedOccluded
                 | D3d11PresentStatus::SkippedFrameLatencyWait => {
                     self.present_skipped_count += 1;
                 }
@@ -2229,6 +2238,13 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn d3d11_present_status_labels_are_stable_for_metrics() {
+        assert_eq!(
+            D3d11Renderer::classify_present_result(
+                windows::Win32::Foundation::DXGI_STATUS_OCCLUDED
+            )
+            .unwrap(),
+            D3d11PresentStatus::SkippedOccluded
+        );
         assert_eq!(D3d11PresentStatus::Presented.as_str(), "presented");
         assert_eq!(
             D3d11PresentStatus::SkippedStillDrawing.as_str(),

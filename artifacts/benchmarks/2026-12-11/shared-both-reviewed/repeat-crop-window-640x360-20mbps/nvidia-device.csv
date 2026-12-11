@@ -1,0 +1,13 @@
+timestamp, index, name, driver_version, utilization.gpu [%], utilization.encoder [%], utilization.decoder [%], memory.used [MiB], pstate, clocks.current.video [MHz], clocks.current.graphics [MHz]
+2026/12/11 19:22:49.962, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 3 %, 1 %, 0 %, 1457 MiB, P0, 2242 MHz, 2722 MHz
+2026/12/11 19:22:51.772, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 5 %, 1 %, 0 %, 1483 MiB, P0, 2242 MHz, 2722 MHz
+2026/12/11 19:22:53.422, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 4 %, 1 %, 0 %, 1472 MiB, P0, 2265 MHz, 2752 MHz
+2026/12/11 19:22:55.232, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 4 %, 1 %, 0 %, 1492 MiB, P0, 2242 MHz, 2722 MHz
+2026/12/11 19:22:57.028, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 5 %, 1 %, 0 %, 1483 MiB, P0, 2235 MHz, 2722 MHz
+2026/12/11 19:22:58.036, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 3 %, 1 %, 0 %, 1453 MiB, P0, 2235 MHz, 2715 MHz
+2026/12/11 19:22:58.576, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 3 %, 1 %, 0 %, 1453 MiB, P0, 2235 MHz, 2715 MHz
+2026/12/11 19:22:59.089, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 3 %, 1 %, 0 %, 1453 MiB, P0, 2227 MHz, 2715 MHz
+2026/12/11 19:22:59.601, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 7 %, 1 %, 0 %, 1477 MiB, P0, 2235 MHz, 2722 MHz
+2026/12/11 19:23:00.111, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 1 %, 0 %, 0 %, 1319 MiB, P0, 2197 MHz, 2685 MHz
+2026/12/11 19:23:00.625, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 6 %, 0 %, 0 %, 1253 MiB, P0, 2287 MHz, 2775 MHz
+2026/12/11 19:23:01.292, 0, NVIDIA GeForce RTX 5060 Ti, 610.88, 1 %, 0 %, 0 %, 1251 MiB, P0, 2227 MHz, 2707 MHz

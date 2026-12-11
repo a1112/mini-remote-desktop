@@ -14,6 +14,9 @@ rustls.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+socket2 = "0.6"
+
 [dev-dependencies]
 mrd-observability = { path = "../mrd-observability" }
 serde_json = { workspace = true }

@@ -113,7 +113,7 @@ impl QuinnPreparedServer {
         let bind_addr = bind_addr.parse::<SocketAddr>().map_err(|error| {
             QuinnTransportError::Message(format!("parse bind_addr failed: {error}"))
         })?;
-        let endpoint = Endpoint::server(server_config, bind_addr).map_err(|error| {
+        let endpoint = bind_media_endpoint(bind_addr, Some(server_config)).map_err(|error| {
             QuinnTransportError::Message(format!("server endpoint failed: {error}"))
         })?;
         let local_addr = endpoint.local_addr().map_err(|error| {
@@ -616,7 +616,7 @@ impl QuinnDatagramEndpoint {
         let bind_addr = bind_addr.parse::<SocketAddr>().map_err(|error| {
             QuinnTransportError::Message(format!("parse bind_addr failed: {error}"))
         })?;
-        let mut client_endpoint = Endpoint::client(bind_addr).map_err(|error| {
+        let mut client_endpoint = bind_media_endpoint(bind_addr, None).map_err(|error| {
             QuinnTransportError::Message(format!("client endpoint failed: {error}"))
         })?;
         client_endpoint.set_default_client_config(client_config);
@@ -646,6 +646,34 @@ impl QuinnDatagramEndpoint {
                 reliable_lane_receivers: OnceCell::new(),
             }),
         })
+    }
+}
+
+fn bind_media_endpoint(
+    bind_addr: SocketAddr,
+    server: Option<quinn::ServerConfig>,
+) -> std::io::Result<Endpoint> {
+    #[cfg(windows)]
+    if bind_addr.ip().is_loopback() {
+        let socket = std::net::UdpSocket::bind(bind_addr)?;
+        // Windows can drop a burst of one video's fragments in its socket queue
+        // before Quinn gets to read them, even with sender-side backpressure.
+        // SO_RCVBUF changes capacity only. The normal QUIC pacer and MTU still apply.
+        let options = socket2::SockRef::from(&socket);
+        let burst_bytes = 2 * 1024 * 1024;
+        if options
+            .recv_buffer_size()
+            .is_ok_and(|bytes| bytes < burst_bytes)
+        {
+            let _ = options.set_recv_buffer_size(burst_bytes);
+        }
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| std::io::Error::other("no async runtime found"))?;
+        return Endpoint::new(quinn::EndpointConfig::default(), server, socket, runtime);
+    }
+    match server {
+        Some(config) => Endpoint::server(config, bind_addr),
+        None => Endpoint::client(bind_addr),
     }
 }
 
@@ -682,6 +710,31 @@ impl QuinnDatagramPair {
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn windows_loopback_receives_large_video_bursts() {
+        let pair = QuinnDatagramPair::loopback().await.unwrap();
+        let packet = Bytes::from(vec![0x53; 1100]);
+        let send = async {
+            for _ in 0..256 {
+                pair.client
+                    .send_datagram_wait(packet.clone())
+                    .await
+                    .unwrap();
+            }
+        };
+        let receive = async {
+            for _ in 0..256 {
+                assert_eq!(pair.server.read_datagram().await.unwrap(), packet);
+            }
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(send, receive);
+        })
+        .await
+        .expect("Windows loopback lost a datagram in a 275 KiB burst");
+    }
 
     async fn assert_close_rejects_partial_reliable_message(persistent: bool) {
         let pair = QuinnDatagramPair::loopback()
