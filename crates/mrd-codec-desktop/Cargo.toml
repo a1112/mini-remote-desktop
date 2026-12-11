@@ -1,0 +1,32 @@
+[package]
+name = "mrd-codec-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+zstd = "0.13"
+mrd-encode-openh264 = { path = "../mrd-encode-openh264", optional = true }
+mrd-pipeline-core = { path = "../mrd-pipeline-core", optional = true }
+openh264 = { version = "0.8", optional = true }
+
+[features]
+hybrid = ["dep:mrd-encode-openh264", "dep:mrd-pipeline-core", "dep:openh264"]
+videotoolbox = ["hybrid", "dep:mrd-codec-videotoolbox"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+mrd-codec-videotoolbox = { path = "../mrd-codec-videotoolbox", optional = true, features = ["realtime-h264"] }
+
+[[example]]
+name = "desktop_probe"
+required-features = ["hybrid"]
+
+[dev-dependencies]
+bytes.workspace = true
+mrd-transport-quic-quinn = { path = "../mrd-transport-quic-quinn" }
+serde_json.workspace = true
+tokio.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2"

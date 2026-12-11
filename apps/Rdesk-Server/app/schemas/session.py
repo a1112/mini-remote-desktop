@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 
 class SessionRequestIn(BaseModel):
@@ -104,6 +104,7 @@ class WanMediaProfileV3(BaseModel):
             pattern=r"^[a-z0-9._:+-]{1,32}$",
         ),
     ]
+    decoder_codecs: list[Literal["h264", "hevc", "av1"]] = Field(default_factory=list, max_length=3)
     codec_profile: NormalizedWanToken | None = None
     bit_depth: Literal[8, 10] | None = None
     chroma_subsampling: NormalizedWanToken | None = None
@@ -111,6 +112,21 @@ class WanMediaProfileV3(BaseModel):
     hdr_enabled: bool | None = None
     color_mode: NormalizedWanToken | None = None
     color_pipeline: NormalizedWanToken | None = None
+
+    @model_validator(mode="after")
+    def validate_codec_offer(self):
+        if (self.codec == "auto") != bool(self.decoder_codecs):
+            raise ValueError("automatic codec selection requires a decoder offer")
+        if len(self.decoder_codecs) != len(set(self.decoder_codecs)):
+            raise ValueError("decoder offers must be unique")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_profile(self, handler):
+        profile = handler(self)
+        if not self.decoder_codecs:
+            profile.pop("decoder_codecs", None)
+        return profile
 
 
 class _WanRequestBase(BaseModel):

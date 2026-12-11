@@ -516,10 +516,10 @@ def render_report(report):
     return "\n".join(lines) + "\n"
 
 
-def persist(output, report):
+def persist(output, report, render=render_report):
     (output / "results.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
                                          encoding="utf-8")
-    (output / "report.md").write_text(render_report(report), encoding="utf-8")
+    (output / "report.md").write_text(render(report), encoding="utf-8")
     with (output / "metrics.csv").open("w", newline="", encoding="utf-8") as file:
         columns = ["case", "scenario", "metric", "unit", "direction", "n", "median", "min", "max"]
         writer = csv.DictWriter(file, fieldnames=columns, extrasaction="ignore")

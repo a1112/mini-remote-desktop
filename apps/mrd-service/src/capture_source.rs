@@ -422,6 +422,26 @@ fn parse_macos_capture_source_ref(source_id: &str) -> Result<MacosCaptureSourceR
             display_id: parse_macos_u32_value(source_id, value)?,
         });
     }
+    if let Some(value) = trimmed.strip_prefix("macos:application:") {
+        let mut parts = value.split(':');
+        let (Some(display), Some(pid), Some(started), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            anyhow::bail!("invalid application capture source");
+        };
+        let display_id = parse_macos_u32_value(source_id, display)?;
+        let pid: i32 = pid.parse()?;
+        let started_us: u64 = started.parse()?;
+        anyhow::ensure!(
+            display_id > 0 && pid > 0 && started_us > 0,
+            "invalid application capture source identity"
+        );
+        return Ok(MacosCaptureSourceRef::Application {
+            display_id,
+            pid,
+            started_us,
+        });
+    }
     if let Some(value) = trimmed.strip_prefix("macos:window:") {
         return Ok(MacosCaptureSourceRef::Window {
             window_id: parse_macos_u32_value(source_id, value)?,
@@ -670,6 +690,31 @@ mod tests {
             super::parse_macos_capture_source_ref("5678").unwrap(),
             super::MacosCaptureSourceRef::Window { window_id: 5678 }
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_application_capture_requires_display_and_exact_process_instance() {
+        assert_eq!(
+            super::parse_macos_capture_source_ref("macos:application:0x2A:321:456789").unwrap(),
+            super::MacosCaptureSourceRef::Application {
+                display_id: 42,
+                pid: 321,
+                started_us: 456789
+            }
+        );
+        for suffix in [
+            "0x2A:321",
+            "0x2A:0:345",
+            "0x0:321:345",
+            "0x2A:321:0",
+            "0x2A:321:345:678",
+        ] {
+            assert!(
+                super::parse_macos_capture_source_ref(&format!("macos:application:{suffix}"))
+                    .is_err()
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]

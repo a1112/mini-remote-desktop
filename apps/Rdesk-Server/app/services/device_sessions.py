@@ -712,11 +712,17 @@ def _profile_within(
     requested: dict[str, object] | None,
 ) -> bool:
     if approved is None:
-        return True
+        return requested is None or requested.get("codec") != "auto"
     if requested is None:
         return False
     return (
-        approved.get("codec") == requested.get("codec")
+        approved.get("codec") != "auto"
+        and not approved.get("decoder_codecs")
+        and (
+            approved.get("codec") == requested.get("codec")
+            or requested.get("codec") == "auto"
+            and approved.get("codec") in requested.get("decoder_codecs", [])
+        )
         and approved.get("codec_profile") == requested.get("codec_profile")
         and _bounded_profile_value(approved, requested, "width")
         and _bounded_profile_value(approved, requested, "height")

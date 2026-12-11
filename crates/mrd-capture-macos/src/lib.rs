@@ -1,5 +1,8 @@
 #![cfg(target_os = "macos")]
 
+mod application;
+pub use application::{enumerate_application_capture_targets, MacosApplicationCaptureTarget};
+
 use core_foundation::{
     base::{CFType, TCFType},
     dictionary::CFDictionary,
@@ -282,6 +285,37 @@ impl MacosScreenCapture {
         Ok(Self {
             coregraphics: None,
             screencapturekit: Some(screencapturekit),
+            active_backend: MacosCaptureBackend::ScreenCaptureKit,
+            require_screencapturekit: true,
+        })
+    }
+
+    pub fn new_application(
+        display_id: u32,
+        pid: i32,
+        started_us: u64,
+    ) -> Result<Self, PipelineError> {
+        if screencapturekit_disabled() {
+            return Err(PipelineError::message(
+                "application capture requires ScreenCaptureKit",
+            ));
+        }
+        let application = application::Application::new(display_id, pid, started_us)?;
+        let display = shareable_content_for_windows()?
+            .displays()
+            .into_iter()
+            .find(|d| d.display_id() == display_id)
+            .ok_or_else(|| PipelineError::message("selected application display is unavailable"))?;
+        let rect = display.frame();
+        let (width, height) =
+            pixel_dimensions_for_scale(rect.width, rect.height, display_scale(&display));
+        Ok(Self {
+            coregraphics: None,
+            screencapturekit: Some(ScreenCaptureKitCapture::new(
+                ScreenCaptureKitSource::Application(application),
+                width as usize,
+                height as usize,
+            )),
             active_backend: MacosCaptureBackend::ScreenCaptureKit,
             require_screencapturekit: true,
         })
@@ -646,6 +680,13 @@ fn display_scale_for_rect(frame: ScRect, displays: &[SCDisplay]) -> Option<f64> 
 }
 
 fn display_scale(display: &SCDisplay) -> f64 {
+    // Quartz mode point and pixel dimensions use the same orientation,
+    // unlike comparing the pixel mode directly with a rotated display frame.
+    if let Some(mode) = CGDisplay::new(display.display_id()).display_mode() {
+        let scale_x = mode.pixel_width() as f64 / mode.width().max(1) as f64;
+        let scale_y = mode.pixel_height() as f64 / mode.height().max(1) as f64;
+        return scale_x.max(scale_y).max(1.0);
+    }
     let frame = display.frame();
     let scale_x = display.width() as f64 / frame.width.max(1.0);
     let scale_y = display.height() as f64 / frame.height.max(1.0);
@@ -764,6 +805,7 @@ struct ScreenCaptureKitCapture {
 enum ScreenCaptureKitSource {
     Display { display_id: u32 },
     Window { window_id: u32 },
+    Application(application::Application),
 }
 
 struct ScreenCaptureKitState {
@@ -869,6 +911,9 @@ impl ScreenCaptureKitCapture {
         &mut self,
         timeout: Duration,
     ) -> Result<CapturedFrame, PipelineError> {
+        if let ScreenCaptureKitSource::Application(app) = self.source {
+            app.ensure_running()?;
+        }
         self.start_if_needed()?;
 
         let deadline = Instant::now() + timeout;
@@ -883,6 +928,9 @@ impl ScreenCaptureKitCapture {
             }
 
             if state.sequence > self.last_sequence {
+                if let ScreenCaptureKitSource::Application(app) = self.source {
+                    app.ensure_running()?;
+                }
                 let frame = state.latest.clone().ok_or_else(|| {
                     PipelineError::message("ScreenCaptureKit produced no frame data")
                 })?;
@@ -894,6 +942,13 @@ impl ScreenCaptureKitCapture {
 
             let now = Instant::now();
             if now >= deadline {
+                if let ScreenCaptureKitSource::Application(app) = self.source {
+                    app.ensure_running()?;
+                    if let Some(mut frame) = state.latest.clone() {
+                        frame.timestamp_us = now_us()?;
+                        return Ok(frame);
+                    }
+                }
                 return Err(PipelineError::message(
                     "ScreenCaptureKit timed out waiting for a screen frame; Screen Recording permission may be required",
                 ));
@@ -927,7 +982,10 @@ impl ScreenCaptureKitCapture {
             .with_width(width)
             .with_height(height)
             .with_pixel_format(screencapturekit_pixel_format())
-            .with_shows_cursor(true)
+            .with_shows_cursor(!matches!(
+                self.source,
+                ScreenCaptureKitSource::Application(_)
+            ))
             .with_scales_to_fit(true)
             .with_queue_depth(self.queue_depth)
             .with_fps(self.fps);
@@ -937,10 +995,17 @@ impl ScreenCaptureKitCapture {
         );
         let shared = self.shared.clone();
         let direct_cv_pixel_buffer = self.direct_cv_pixel_buffer;
+        let application_only = matches!(self.source, ScreenCaptureKitSource::Application(_));
         let mut stream = SCStream::new(&filter, &config);
         let handler_id = stream.add_output_handler_with_queue(
             move |sample, output_type| {
-                handle_screencapturekit_sample(&shared, sample, output_type, direct_cv_pixel_buffer)
+                handle_screencapturekit_sample(
+                    &shared,
+                    sample,
+                    output_type,
+                    direct_cv_pixel_buffer,
+                    application_only,
+                )
             },
             SCStreamOutputType::Screen,
             Some(&queue),
@@ -966,6 +1031,7 @@ impl ScreenCaptureKitCapture {
         content: &SCShareableContent,
     ) -> Result<SCContentFilter, PipelineError> {
         match self.source {
+            ScreenCaptureKitSource::Application(app) => app.filter(content),
             ScreenCaptureKitSource::Display { display_id } => {
                 let displays = content.displays();
                 let display = displays
@@ -1021,6 +1087,7 @@ fn handle_screencapturekit_sample(
     sample: CMSampleBuffer,
     output_type: SCStreamOutputType,
     direct_cv_pixel_buffer: bool,
+    application_only: bool,
 ) {
     if output_type != SCStreamOutputType::Screen {
         return;
@@ -1030,6 +1097,14 @@ fn handle_screencapturekit_sample(
         sample.frame_status(),
         Some(SCFrameStatus::Blank | SCFrameStatus::Suspended | SCFrameStatus::Stopped)
     ) {
+        if application_only {
+            let (lock, wake) = &**shared;
+            if let Ok(mut state) = lock.lock() {
+                state.latest = None;
+                state.error = Some("application capture was interrupted".into());
+                wake.notify_all();
+            }
+        }
         return;
     }
 

@@ -125,9 +125,11 @@ describe("HomePage secure remote launch", () => {
   it("preserves leading zeroes when connecting with a grouped ten digit code", async () => {
     const user = userEvent.setup();
     render(<HomePage />);
+    expect(screen.getByRole("combobox", { name: "视频编码" })).toHaveValue("auto");
     await user.type(screen.getByPlaceholderText("输入 10 位设备码"), "012 345 6790");
     await user.click(screen.getByRole("button", { name: "立即连接" }));
     expect(mocks.launchRemoteDisplayForDevice).toHaveBeenCalledWith("0123456790", expect.anything());
+    expect(mocks.launchRemoteDisplayForDevice.mock.lastCall?.[1]).not.toHaveProperty("requestedProfile");
   });
 
   it("copies all ten device digits without display separators", async () => {
@@ -136,6 +138,17 @@ describe("HomePage secure remote launch", () => {
     render(<HomePage />);
     await user.click(screen.getByRole("button", { name: "复制设备码" }));
     expect(write).toHaveBeenCalledWith("0123456789");
+  });
+
+  it("passes an explicit native codec and the displayed 720p30 dimensions", async () => {
+    const user = userEvent.setup();
+    render(<HomePage />);
+    await user.selectOptions(screen.getByRole("combobox", { name: "视频编码" }), "av1");
+    await user.type(screen.getByPlaceholderText("输入 10 位设备码"), "0123456790");
+    await user.click(screen.getByRole("button", { name: "立即连接" }));
+    expect(mocks.launchRemoteDisplayForDevice).toHaveBeenCalledWith("0123456790", expect.objectContaining({
+      requestedProfile: { codec: "av1", width: 1280, height: 720, fps: 30, bitrate_mbps: 8 },
+    }));
   });
 
   it("rejects invalid characters without connecting to a modified device code", async () => {

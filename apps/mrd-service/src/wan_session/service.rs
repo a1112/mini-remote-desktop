@@ -35,7 +35,8 @@ use mrd_application::{
     AuthenticatedSessionSignal, VerifiedSignalingEvent,
 };
 use mrd_ipc::{
-    RemoteAuthorizationState, RemoteFailure, RemotePermissionScope, RemoteReasonCode, SessionInfo,
+    RemoteAuthorizationState, RemoteFailure, RemotePermissionScope, RemoteReasonCode,
+    RemoteRouteKind, SessionInfo,
 };
 use mrd_proto::{DeviceId, SessionId};
 use mrd_signal_proto::{WanMediaProfileV3, WanPermissionScopeV3, WanSessionRequestV3};
@@ -203,10 +204,26 @@ pub(crate) async fn reconcile_wan_session_under_security_gate(
     if state.phase().is_terminal() {
         publish_terminal_wan_state(app_state, &state, None).await;
     } else {
-        if state.phase() == WanSessionPhase::Streaming {
+        if let (WanSessionPhase::Streaming, Some(proof)) = (state.phase(), state.route_proof()) {
+            // A committed replacement generation is verified by the relay failover coordinator.
+            let using_relay = if proof.has_relay_candidate() {
+                true
+            } else if let Some(failover) = app_state.relay_failover_coordinator() {
+                failover
+                    .snapshot(session_id)
+                    .await
+                    .is_ok_and(|snapshot| snapshot.generation > 0)
+            } else {
+                false
+            };
+            let route = if using_relay {
+                RemoteRouteKind::WebRtcRelay
+            } else {
+                RemoteRouteKind::WebRtcDirect
+            };
             let _ = app_state
                 .session_authorizations
-                .mark_streaming(session_id, now_unix_ms())
+                .mark_wan_streaming(session_id, route, now_unix_ms())
                 .await;
         }
         project_wan_session_state(app_state, &state).await;
@@ -940,6 +957,23 @@ impl WanSessionConsentPublisher for ServiceWanSessionConsentPublisher {
             .map(wan_scope)
             .collect::<Vec<_>>();
         approved_scopes.sort_unstable();
+        let profile = match profile {
+            Some(offer) if offer.codec == "auto" => {
+                let owner = self
+                    .app_state
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .ok_or(WanSessionPortError::Unavailable)?;
+                let caps = crate::lan_discovery::cached_lan_media_capabilities(&owner, false);
+                Some(
+                    super::media::select_offered_profile(offer, &caps)
+                        .ok_or(WanSessionPortError::Rejected)?,
+                )
+            }
+            #[cfg(windows)]
+            Some(exact) if exact.codec != "h264" => return Err(WanSessionPortError::Rejected),
+            exact => exact,
+        };
         WanSessionApproval::new(approved_scopes, profile).map_err(|_| WanSessionPortError::Rejected)
     }
 }

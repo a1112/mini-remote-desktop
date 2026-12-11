@@ -242,6 +242,11 @@ impl QuinnDatagramEndpoint {
         &self.inner.metadata
     }
 
+    /// UDP payload bytes sent on this connection, including QUIC overhead and retransmits.
+    pub fn udp_bytes_sent(&self) -> u64 {
+        self.inner.connection.stats().udp_tx.bytes
+    }
+
     pub fn max_datagram_size(&self) -> Option<usize> {
         self.inner.connection.max_datagram_size()
     }

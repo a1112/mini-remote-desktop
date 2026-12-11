@@ -58,6 +58,27 @@ const INTENT_COMMITMENT: &str = "22";
 const GRANT_COMMITMENT: &str = "33";
 const RELAY_URL_DIGEST: &str = "44";
 
+fn authorization_fixture_profile() -> mrd_ipc::MediaProfile {
+    mrd_ipc::MediaProfile {
+        width: 640,
+        height: 360,
+        fps: 30,
+        bitrate_mbps: 2,
+        codec: "h264".to_owned(),
+        ..Default::default()
+    }
+}
+
+// The simulated target accepts the first offered decoder and signs that concrete profile.
+fn fixture_granted_profile(request: &WanSessionRequestV3) -> Option<WanMediaProfileV3> {
+    let mut profile = request.requested_profile.clone()?;
+    if profile.codec == "auto" {
+        profile.codec = profile.decoder_codecs.first()?.clone();
+        profile.decoder_codecs.clear();
+    }
+    Some(profile)
+}
+
 struct ControllerRequestBackend {
     request: Mutex<Option<WanSessionRequestV3>>,
     grant_deadlines: Mutex<Option<(u64, u64)>>,
@@ -148,9 +169,10 @@ impl WanSessionWorkflowBackend for ControllerRequestBackend {
         let commitment = request
             .commitment()
             .map_err(|_| WanSessionPortError::Rejected)?;
-        let grant = GrantBinding::new(
+        let grant = GrantBinding::with_profile(
             commitment.clone(),
             vec![WanPermissionScopeV3::ScreenView],
+            fixture_granted_profile(&request),
             7,
             policy_expires_at_ms,
             grant_expires_at_ms,
@@ -292,12 +314,20 @@ struct ControllerAuthorizationFixture {
     session_id: SessionId,
     identity: WanSessionIdentity,
     target_identity: DeviceIdentity,
+    request: WanSessionRequestV3,
     signed_expires_at_ms: u64,
     policy_expires_at_ms: u64,
     grant_expires_at_ms: u64,
 }
 
 async fn controller_authorization_fixture(suffix: &str) -> ControllerAuthorizationFixture {
+    controller_fixture_with_profile(suffix, Some(authorization_fixture_profile())).await
+}
+
+async fn controller_fixture_with_profile(
+    suffix: &str,
+    profile: Option<mrd_ipc::MediaProfile>,
+) -> ControllerAuthorizationFixture {
     let app_state = Arc::new(AppState::default());
     let controller_device_id = DeviceId(format!("controller-wan-{suffix}"));
     let target_device_id = DeviceId(format!("target-wan-{suffix}"));
@@ -339,7 +369,7 @@ async fn controller_authorization_fixture(suffix: &str) -> ControllerAuthorizati
             access_mode: RemoteAccessMode::Attended,
             route_preference: RemoteRoutePreference::WanRelay,
             requested_scopes: vec![RemotePermissionScope::ScreenView],
-            requested_profile: None,
+            requested_profile: profile,
         },
     )
     .await;
@@ -359,12 +389,15 @@ async fn controller_authorization_fixture(suffix: &str) -> ControllerAuthorizati
         .unwrap()
         .clone()
         .expect("signaled controller identity");
-    let signed_expires_at_ms = identity.deadline_unix_ms().saturating_sub(1_000);
-    let policy_expires_at_ms = identity.deadline_unix_ms().saturating_sub(2_000);
-    let grant_expires_at_ms = identity.deadline_unix_ms().saturating_sub(3_000);
+    let consent_deadline = identity.deadline_unix_ms();
+    let signed_expires_at_ms = consent_deadline + 1_000;
+    let policy_expires_at_ms = consent_deadline + 60_000;
+    let grant_expires_at_ms = consent_deadline + 45_000;
     backend.configure_grant_deadlines(policy_expires_at_ms, grant_expires_at_ms);
 
+    let request = backend.request.lock().unwrap().clone().unwrap();
     ControllerAuthorizationFixture {
+        request,
         app_state,
         coordinator,
         controller_device_id,
@@ -385,7 +418,7 @@ enum ControllerGrantMutation {
     Scope,
     Profile,
     Commitment,
-    Deadline,
+    PolicyExpiry,
 }
 
 fn controller_grant_event(
@@ -402,31 +435,16 @@ fn controller_grant_event(
         approved_scopes.push(WanPermissionScopeV3::InputKeyboard);
         approved_scopes.sort_unstable();
     }
-    let approved_profile =
-        matches!(mutation, ControllerGrantMutation::Profile).then(|| WanMediaProfileV3 {
-            width: 1_280,
-            height: 720,
-            fps: 30,
-            bitrate_mbps: 8,
-            codec: "h264".to_owned(),
-            codec_profile: None,
-            bit_depth: None,
-            chroma_subsampling: None,
-            pixel_format: None,
-            hdr_enabled: None,
-            color_mode: None,
-            color_pipeline: None,
-        });
+    let mut approved_profile = fixture_granted_profile(&fixture.request);
+    if matches!(mutation, ControllerGrantMutation::Profile) {
+        approved_profile.as_mut().unwrap().width += 2;
+    }
     let claims = AuthClaims {
         issuer_device_id: target_device_id.clone(),
         issuer_key_id: fixture.target_identity.key_id().to_owned(),
         intended_peer_device_id: fixture.controller_device_id.clone(),
         issued_at_ms: now_unix_ms(),
-        expires_at_ms: if matches!(mutation, ControllerGrantMutation::Deadline) {
-            fixture.identity.deadline_unix_ms().saturating_add(1)
-        } else {
-            fixture.signed_expires_at_ms
-        },
+        expires_at_ms: fixture.signed_expires_at_ms,
         counter: 1,
         nonce: [0x65; 16],
     };
@@ -445,7 +463,11 @@ fn controller_grant_event(
             approved_scopes,
             approved_profile,
             backend_policy_revision: 7,
-            policy_expires_at_ms: fixture.policy_expires_at_ms,
+            policy_expires_at_ms: if matches!(mutation, ControllerGrantMutation::PolicyExpiry) {
+                fixture.policy_expires_at_ms + 1
+            } else {
+                fixture.policy_expires_at_ms
+            },
             relay_generation: 0,
             relay_directory_id: "controller-authorization-directory".to_owned(),
             primary_relay_node_id: "controller-authorization-relay".to_owned(),
@@ -611,6 +633,27 @@ fn public_discovery_snapshot_cannot_mint_authenticated_route_evidence() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires the signed macOS service codec catalogue"]
+async fn default_native_wan_request_and_signed_grant_bind_the_negotiated_codec() {
+    let fixture = controller_fixture_with_profile("auto-codec", None).await;
+    let offer = fixture.request.requested_profile.as_ref().unwrap();
+    assert_eq!(offer.codec, "auto");
+    assert!(offer.decoder_codecs.iter().any(|codec| codec == "av1"));
+    assert_eq!(
+        offer.decoder_codecs.first().map(String::as_str),
+        Some("hevc")
+    );
+    apply_verified_controller_grant_for_service(
+        &fixture.app_state,
+        &fixture.coordinator,
+        controller_grant_event(&fixture, ControllerGrantMutation::Valid),
+    )
+    .await
+    .expect("controller accepts the exact signed HEVC grant");
+}
+
 #[tokio::test]
 async fn controller_wan_request_creates_and_grants_exact_authorization() {
     let fixture = controller_authorization_fixture("authorization").await;
@@ -657,7 +700,10 @@ async fn controller_wan_request_creates_and_grants_exact_authorization() {
         RemoteAuthorizationState::Granted
     );
     assert_eq!(granted.peer_key_id, fixture.target_identity.key_id());
-    assert_eq!(granted.route_kind, Some(RemoteRouteKind::WebRtcRelay));
+    assert_eq!(
+        granted.route_kind, None,
+        "grant issuance precedes route verification"
+    );
     assert_eq!(
         granted.granted_scopes,
         vec![RemotePermissionScope::ScreenView]
@@ -666,6 +712,7 @@ async fn controller_wan_request_creates_and_grants_exact_authorization() {
         granted.authorization_expires_at_ms,
         Some(fixture.grant_expires_at_ms)
     );
+    assert!(fixture.signed_expires_at_ms > fixture.identity.deadline_unix_ms());
 }
 
 #[tokio::test]
@@ -711,7 +758,7 @@ async fn controller_wan_authorization_rejects_every_mismatched_grant_binding() {
         ("scope-mismatch", ControllerGrantMutation::Scope),
         ("profile-mismatch", ControllerGrantMutation::Profile),
         ("commitment-mismatch", ControllerGrantMutation::Commitment),
-        ("deadline-mismatch", ControllerGrantMutation::Deadline),
+        ("policy-expiry", ControllerGrantMutation::PolicyExpiry),
     ] {
         let fixture = controller_authorization_fixture(suffix).await;
         assert!(
@@ -788,7 +835,7 @@ async fn controller_wan_start_failure_terminalizes_pre_signaling_authorization()
             access_mode: RemoteAccessMode::Attended,
             route_preference: RemoteRoutePreference::WanRelay,
             requested_scopes: vec![RemotePermissionScope::ScreenView],
-            requested_profile: None,
+            requested_profile: Some(authorization_fixture_profile()),
         },
     )
     .await;
@@ -875,7 +922,7 @@ async fn controller_wan_start_failure_waits_for_authorization_security_gate() {
                 access_mode: RemoteAccessMode::Attended,
                 route_preference: RemoteRoutePreference::WanRelay,
                 requested_scopes: vec![RemotePermissionScope::ScreenView],
-                requested_profile: None,
+                requested_profile: Some(authorization_fixture_profile()),
             },
         )
         .await
@@ -1700,7 +1747,7 @@ async fn wan_request_audit_uses_wan_action_and_transport() {
                 access_mode: RemoteAccessMode::Attended,
                 route_preference: RemoteRoutePreference::WanRelay,
                 requested_scopes: vec![RemotePermissionScope::ScreenView],
-                requested_profile: None,
+                requested_profile: Some(authorization_fixture_profile()),
             },
         })
         .await;
@@ -1757,7 +1804,7 @@ async fn auto_request_audit_uses_the_selected_wan_route_even_before_registration
                 access_mode: RemoteAccessMode::Attended,
                 route_preference: RemoteRoutePreference::Auto,
                 requested_scopes: vec![RemotePermissionScope::ScreenView],
-                requested_profile: None,
+                requested_profile: Some(authorization_fixture_profile()),
             },
         })
         .await;

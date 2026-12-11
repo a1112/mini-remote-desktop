@@ -1,10 +1,12 @@
 import { useEffect, useId, useRef, useState } from "react";
 
 import type {
+  CaptureSource,
   ConsentResponse,
   RemotePermissionScope,
   RemoteSessionSnapshot,
 } from "../adapters/tauri/types";
+import { ipcListApplicationShareSources } from "../adapters/tauri";
 import {
   AlertDialog,
   AlertDialogContent,
@@ -18,7 +20,7 @@ import { Button } from "./ui/button";
 export interface IncomingSessionDialogProps {
   session: RemoteSessionSnapshot | null;
   consentDeadlineMs: number;
-  onRespond: (response: ConsentResponse) => Promise<void>;
+  onRespond: (response: ConsentResponse, applicationSourceId?: string) => Promise<void>;
 }
 
 const permissionLabels: Record<RemotePermissionScope, string> = {
@@ -71,6 +73,32 @@ function ConsentForm({
     () => new Set(session.requested_scopes.filter(scope => remoteControlScopes.has(scope))),
   );
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [applicationOnly, setApplicationOnly] = useState(false);
+  const [applications, setApplications] = useState<CaptureSource[]>([]);
+  const [sourceId, setSourceId] = useState("");
+  const [listError, setListError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [refresh, setRefresh] = useState(0);
+  const canShareApplication = /^Mac/i.test(navigator.platform) && session.requested_scopes.includes("screen.view")
+    && !session.peer_device_id.startsWith("browser_");
+  useEffect(() => {
+    if (!applicationOnly) return;
+    let current = true;
+    setLoading(true);
+    setListError("");
+    setSourceId("");
+    setApplications([]);
+    void ipcListApplicationShareSources().then(result => {
+      if (!current) return;
+      if (result.ok) {
+        setApplications(result.value);
+        if (!result.value.length) setListError("此显示器上没有可共享的应用窗口。");
+      } else setListError(result.error.message);
+    }).catch(() => {
+      if (current) setListError("无法读取应用列表。");
+    }).finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
+  }, [applicationOnly, refresh]);
   const [submissionError, setSubmissionError] = useState<string | null>(null);
   const submittingRef = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -117,7 +145,11 @@ function ConsentForm({
     setSubmissionError(null);
     try {
       // A recorded decision is final, including while the parent awaits its next snapshot.
-      await onRespond(response);
+      if (applicationOnly && response.decision === "approve") {
+        await onRespond(response, sourceId);
+      } else {
+        await onRespond(response);
+      }
     } catch (error) {
       setSubmissionError(error instanceof Error ? error.message : "提交连接决定失败。");
       submittingRef.current = false;
@@ -126,11 +158,11 @@ function ConsentForm({
   };
 
   const approve = () => {
-    if (selectedScopes.size === 0 || browserNeedsScreen) return;
+    if (applicationOnly ? !sourceId || loading : selectedScopes.size === 0 || browserNeedsScreen) return;
     void submit({
       session_id: session.session_id,
       decision: "approve",
-      approved_scopes: session.requested_scopes.filter((scope) =>
+      approved_scopes: applicationOnly ? ["screen.view"] : session.requested_scopes.filter((scope) =>
         selectedScopes.has(scope),
       ),
       expected_policy_revision: session.policy_revision,
@@ -173,7 +205,27 @@ function ConsentForm({
           </div>
         </dl>
 
-        <fieldset>
+        {canShareApplication && <div className="grid gap-2 text-sm">
+          <label className="flex items-center gap-2">
+            <input type="checkbox" checked={applicationOnly} disabled={isSubmitting || isExpired}
+              onChange={event => { setSourceId(""); setApplicationOnly(event.target.checked); }} />
+            仅查看一个应用
+          </label>
+          {applicationOnly && <>
+            <label>共享的应用和显示器
+              <select className="ml-2 max-w-full" value={sourceId} disabled={loading || isSubmitting || isExpired}
+                onChange={event => setSourceId(event.target.value)}>
+                <option value="">{loading ? "正在读取应用…" : "请选择应用"}</option>
+                {applications.map(app => <option key={app.id} value={app.id}>{app.title}</option>)}
+              </select>
+            </label>
+            <p>对方只能查看该应用在所选显示器上的窗口。退出应用即停止共享。</p>
+            {listError && <p role="alert">{listError}</p>}
+            <Button type="button" variant="outline" disabled={loading || isSubmitting || isExpired}
+              onClick={() => { setSourceId(""); setRefresh(n => n + 1); }}>刷新应用列表</Button>
+          </>}
+        </div>}
+        {!applicationOnly && <fieldset>
           <legend className="mb-1 text-sm font-medium">本次请求的权限</legend>
           <div className="max-h-[min(40dvh,16rem)] overflow-y-auto">
             {session.requested_scopes.map((scope) => (
@@ -188,7 +240,7 @@ function ConsentForm({
               </label>
             ))}
           </div>
-        </fieldset>
+        </fieldset>}
 
         {browserNeedsScreen && !isExpired ? (
           <p className="text-muted-foreground text-sm" role="status">网页远控需要允许查看本机屏幕。</p>
@@ -217,7 +269,7 @@ function ConsentForm({
             拒绝
           </Button>
           <Button
-            disabled={isSubmitting || isExpired || selectedScopes.size === 0 || browserNeedsScreen}
+            disabled={isSubmitting || isExpired || (applicationOnly ? !sourceId || loading : selectedScopes.size === 0 || browserNeedsScreen)}
             onClick={approve}
             type="button"
           >

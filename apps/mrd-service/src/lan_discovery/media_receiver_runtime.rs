@@ -237,6 +237,8 @@ pub(super) async fn record_lan_decoded_frames(
     encoded_payload: &[u8],
 ) {
     for decoded_frame in decoded_frames {
+        #[cfg(all(test, target_os = "macos"))]
+        super::application_share_test::observe(app_state, session_id, &decoded_frame);
         let width = decoded_frame.width as u32;
         let height = decoded_frame.height as u32;
         let decoded_pixel_format = decoded_frame_pixel_format(&decoded_frame);

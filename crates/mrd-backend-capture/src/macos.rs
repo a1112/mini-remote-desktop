@@ -9,6 +9,7 @@ mod synthetic;
 
 pub(super) const TABLE: CaptureApi = CaptureApi {
     list_sources,
+    list_applications,
     open,
     source_bounds,
     permission_granted: mrd_capture_macos::screen_capture_access_is_granted,
@@ -20,6 +21,11 @@ fn open(source: MacosSource) -> Result<Box<dyn MacosCapture>> {
     let capture = match source {
         MacosSource::Display { display_id } => MacosScreenCapture::new_display_id(display_id),
         MacosSource::Window { window_id } => MacosScreenCapture::new_window(window_id),
+        MacosSource::Application {
+            display_id,
+            pid,
+            started_us,
+        } => MacosScreenCapture::new_application(display_id, pid, started_us),
     }?;
     Ok(Box::new(Capture(capture)))
 }
@@ -28,6 +34,7 @@ fn source_bounds(source: MacosSource) -> Result<MacosCaptureBounds> {
     let bounds = match source {
         MacosSource::Display { display_id } => mrd_capture_macos::display_input_bounds(display_id),
         MacosSource::Window { window_id } => mrd_capture_macos::window_input_bounds(window_id),
+        MacosSource::Application { .. } => anyhow::bail!("application sharing is view-only"),
     }?;
     Ok(MacosCaptureBounds {
         origin_x: bounds.origin_x,
@@ -53,6 +60,39 @@ impl MacosCapture for Capture<MacosScreenCapture> {
     fn force_cpu_output(&mut self) {
         self.0.force_cpu_output();
     }
+}
+
+fn list_applications() -> Result<Vec<CaptureSource>> {
+    let displays = list_macos_display_capture_sources()?;
+    let apps = mrd_capture_macos::enumerate_application_capture_targets()?;
+    Ok(apps
+        .into_iter()
+        .map(|app| {
+            let display = displays
+                .iter()
+                .find(|s| s.id == format!("macos:display:0x{:X}", app.display_id))
+                .map(|s| s.title.as_str())
+                .unwrap_or("Display");
+            CaptureSource {
+                id: format!(
+                    "macos:application:0x{:X}:{}:{}",
+                    app.display_id, app.pid, app.started_us
+                ),
+                platform: "macos".into(),
+                source_kind: "application".into(),
+                title: format!("{} · {}", app.name, display),
+                class_name: "ScreenCaptureKitApplication".into(),
+                width: app.width,
+                height: app.height,
+                process_id: app.pid as u32,
+                app_name: non_empty_string(app.name),
+                bundle_identifier: non_empty_string(app.bundle_identifier),
+                preview_data_url: None,
+                preview_width: None,
+                preview_height: None,
+            }
+        })
+        .collect())
 }
 
 fn list_sources() -> Result<Vec<CaptureSource>> {

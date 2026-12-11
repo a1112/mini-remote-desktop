@@ -1,0 +1,9 @@
+[package]
+name = "mrd-codec-av1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libaom-sys = "0.18.1"
+mrd-pipeline-core = { path = "../mrd-pipeline-core" }

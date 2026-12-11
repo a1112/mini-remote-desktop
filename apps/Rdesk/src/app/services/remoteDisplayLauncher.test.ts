@@ -262,6 +262,14 @@ describe("launchRemoteDisplayForDevice", () => {
     expect(mocks.openRemoteDisplayWindow).not.toHaveBeenCalled();
   });
 
+  it("passes an explicitly requested codec to the native WAN session authority", async () => {
+    const profile = { codec: "av1", width: 1280, height: 720, fps: 30, bitrate_mbps: 8 };
+    await launchRemoteDisplayForDevice("remote-mac", {
+      sessionId: "codec-wan", transportKind: "webrtc", requestedProfile: profile,
+    });
+    expect(mocks.requestRemoteSession).toHaveBeenCalledWith("codec-wan", "remote-mac", "webrtc", profile, "auto");
+  });
+
   it("passes through an explicitly requested LAN media profile", async () => {
     await launchRemoteDisplayForDevice("remote-mac", {
       sessionId: "p2p-quic-macintel-session",

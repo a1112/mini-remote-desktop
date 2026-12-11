@@ -2,10 +2,11 @@ import { useState } from "react";
 import { Calendar, Download, History, Search, Trash2 } from "lucide-react";
 import { useTheme } from "./ThemeContext";
 import { useDevices } from "./deviceData";
-import { clearConnectionHistory, useConnectionHistory } from "../services/connectionHistoryService";
+import { clearConnectionHistory, CONNECTION_ROUTE_LABELS, useConnectionHistory } from "../services/connectionHistoryService";
 
 const dateLabel = (value: number) => new Date(value).toLocaleDateString("zh-CN");
-const timeLabel = (value: number) => new Date(value).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+const timeLabel = (value: number) => new Date(value).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const timeIso = (value: number) => new Date(value).toISOString();
 const durationLabel = (value: number) => {
   const minutes = Math.max(0, Math.floor(value / 60_000));
   return minutes >= 60 ? `${Math.floor(minutes / 60)}小时${minutes % 60}分` : `${minutes}分钟`;
@@ -35,9 +36,12 @@ export function ConnectionsPage() {
   const monthly = history.filter((entry) => entry.startedAt >= month);
   const monthlyDuration = monthly.reduce((sum, entry) => sum + (entry.endedAt ? Math.max(0, entry.endedAt - entry.startedAt) : 0), 0);
   const exportHistory = () => {
-    const csv = ["session_id,device_id,direction,started_at,ended_at", ...history.map((entry) =>
-      [entry.sessionId, entry.peerDeviceId, entry.role, new Date(entry.startedAt).toISOString(),
-        entry.endedAt ? new Date(entry.endedAt).toISOString() : ""].map((field) => `"${field.replace(/"/g, '""')}"`).join(","))].join("\r\n");
+    const csv = ["session_id,device_id,direction,started_at,ended_at,route_kind,route_verified_at", ...history.map((entry) =>
+      [entry.sessionId, entry.peerDeviceId, entry.role, timeIso(entry.startedAt),
+        entry.endedAt === null ? "" : timeIso(entry.endedAt), entry.routeKind ?? "",
+        entry.routeKind && entry.routeEventSequence !== undefined && entry.routeUpdatedAt !== undefined
+          ? timeIso(entry.routeUpdatedAt) : ""]
+        .map((field) => `"${field.replace(/"/g, '""')}"`).join(","))].join("\r\n");
     const url = URL.createObjectURL(new Blob(["\uFEFF", csv], { type: "text/csv;charset=utf-8" }));
     const link = document.createElement("a");
     link.href = url;
@@ -48,7 +52,7 @@ export function ConnectionsPage() {
   return <div className={`p-6 ${isDark ? "text-gray-100" : "text-gray-900"}`}>
     <div className="flex items-start justify-between gap-4 mb-5">
       <div><h1 className="flex items-center gap-2 font-semibold text-lg"><History className="w-5 h-5 text-blue-600" />连接记录</h1>
-        <p className="text-sm opacity-60 mt-1">本机记录的真实远程会话；进入画面后才记录</p></div>
+        <p className="text-sm opacity-60 mt-1">本机已开始传输画面的会话及最后确认的连接路径</p></div>
       <div className="flex gap-2">
         <button onClick={exportHistory} disabled={!history.length} className="px-3 py-1.5 rounded border border-gray-400/30 text-sm disabled:opacity-40 flex items-center gap-1"><Download className="w-4 h-4" />导出</button>
         <button onClick={() => { if (window.confirm("清空本机连接记录？")) clearConnectionHistory(); }} disabled={!history.length} className="px-3 py-1.5 rounded border border-gray-400/30 text-sm disabled:opacity-40 flex items-center gap-1"><Trash2 className="w-4 h-4" />清空</button>
@@ -69,7 +73,19 @@ export function ConnectionsPage() {
       <h2 className="flex items-center gap-2 text-xs opacity-60 mb-2"><Calendar className="w-3.5 h-3.5" />{date} · {entries.length} 次</h2>
       <div className="space-y-2">{entries.map((entry) => <div key={entry.sessionId} className={`rounded-lg border border-gray-400/20 p-3 flex items-center gap-3 ${isDark ? "bg-[#252525]" : "bg-white"}`}>
         <div className="min-w-0 flex-1"><div className="font-medium text-sm truncate">{deviceName(entry.peerDeviceId) || entry.peerDeviceId}</div><div className="text-xs opacity-60 font-mono truncate">{entry.peerDeviceId}</div></div>
-        <div className="text-xs text-right opacity-70"><div>{entry.role === "controller" ? "主动连接" : "被动接入"}</div><div>{timeLabel(entry.startedAt)}{entry.endedAt ? ` – ${timeLabel(entry.endedAt)}` : ""}</div>{entry.endedAt && <div>{durationLabel(entry.endedAt - entry.startedAt)}</div>}</div>
+        <div className="text-xs text-right opacity-70">
+          <div>{entry.role === "controller" ? "主动连接" : "被动接入"} · {entry.routeKind ? CONNECTION_ROUTE_LABELS[entry.routeKind] : "未记录路径"}</div>
+          <div>
+            <time dateTime={timeIso(entry.startedAt)}>{timeLabel(entry.startedAt)}</time>
+            {entry.endedAt !== null && <> – <time dateTime={timeIso(entry.endedAt)}>{timeLabel(entry.endedAt)}</time></>}
+          </div>
+          {entry.routeKind && entry.routeEventSequence !== undefined && entry.routeUpdatedAt !== undefined && (
+            <div>路径确认于 <time dateTime={timeIso(entry.routeUpdatedAt)}>
+              {dateLabel(entry.routeUpdatedAt)} {timeLabel(entry.routeUpdatedAt)}
+            </time></div>
+          )}
+          {entry.endedAt !== null && <div>{durationLabel(entry.endedAt - entry.startedAt)}</div>}
+        </div>
       </div>)}</div>
     </section>)}</div>
   </div>;

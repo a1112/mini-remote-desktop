@@ -7,6 +7,12 @@ license.workspace = true
 [dependencies]
 mrd-pipeline-core = { path = "../mrd-pipeline-core" }
 
+[features]
+realtime-h264 = ["dep:cc"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 shiguredo_video_toolbox = "2026.1.1"
 

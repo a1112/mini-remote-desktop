@@ -129,7 +129,86 @@ pub async fn get_route_evidence(app_state: &Arc<AppState>, session_id: SessionId
     }
 }
 
-/// Resolve a single exact attended-consent request.
+#[cfg(target_os = "macos")]
+async fn application_sources(app_state: &AppState) -> anyhow::Result<Vec<mrd_ipc::CaptureSource>> {
+    let backends = app_state.backends.clone();
+    tokio::task::spawn_blocking(move || {
+        (mrd_capture_api::capture_api(&backends)?.list_applications)()
+    })
+    .await?
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn list_application_share_sources(app_state: &AppState) -> IpcResponse {
+    match application_sources(app_state).await {
+        Ok(sources) => IpcResponse::LocalCaptureSourceList { sources },
+        Err(error) => IpcResponse::Error {
+            code: "E_APPLICATION_CAPTURE_UNAVAILABLE".into(),
+            message: error.to_string(),
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn approve_application_view(
+    app_state: &Arc<AppState>,
+    session_id: SessionId,
+    revision: mrd_ipc::DecimalU64,
+    created_at_ms: u64,
+    peer_key_id: &str,
+    source_id: &str,
+) -> IpcResponse {
+    let stale = || IpcResponse::Error {
+        code: "E_CONSENT_REQUEST_CHANGED".into(),
+        message: "This application sharing request has expired or changed".into(),
+    };
+    let Some((instance, snapshot)) = app_state
+        .session_authorizations
+        .product_audit_binding(&session_id)
+        .await
+    else {
+        return stale();
+    };
+    if snapshot.policy_revision != revision
+        || snapshot.created_at_ms != created_at_ms
+        || snapshot.peer_key_id != peer_key_id
+        || snapshot.authorization_state != mrd_ipc::RemoteAuthorizationState::AwaitingLocalConsent
+    {
+        return stale();
+    }
+    let sources = match application_sources(app_state).await {
+        Ok(sources) => sources,
+        Err(err) => {
+            return IpcResponse::Error {
+                code: "E_APPLICATION_CAPTURE_UNAVAILABLE".into(),
+                message: err.to_string(),
+            }
+        }
+    };
+    let Some(source) = sources
+        .into_iter()
+        .find(|s| s.id == source_id && s.source_kind == "application")
+    else {
+        return IpcResponse::Error {
+            code: "E_APPLICATION_SOURCE_LOST".into(),
+            message: "所选应用或显示器已不可用，请重新选择。".into(),
+        };
+    };
+    record_consent_with_capture(
+        app_state,
+        mrd_ipc::ConsentResponse {
+            session_id,
+            decision: mrd_ipc::ConsentDecision::Approve,
+            approved_scopes: vec![mrd_ipc::RemotePermissionScope::ScreenView],
+            expected_policy_revision: revision,
+        },
+        Some(instance),
+        Some(source),
+    )
+    .await
+}
+
+/// Resolve a single attended-consent request.
 pub async fn respond_to_consent(
     app_state: &Arc<AppState>,
     response: mrd_ipc::ConsentResponse,
@@ -141,6 +220,15 @@ pub(crate) async fn record_consent_for_instance(
     app_state: &Arc<AppState>,
     response: mrd_ipc::ConsentResponse,
     expected_instance: Option<u64>,
+) -> IpcResponse {
+    record_consent_with_capture(app_state, response, expected_instance, None).await
+}
+
+async fn record_consent_with_capture(
+    app_state: &Arc<AppState>,
+    response: mrd_ipc::ConsentResponse,
+    expected_instance: Option<u64>,
+    application_view: Option<mrd_ipc::CaptureSource>,
 ) -> IpcResponse {
     let _authorization_security_guard = app_state.authorization_security_gate.lock().await;
     if expected_instance.is_some() && !app_state.security_is_healthy() {
@@ -167,9 +255,10 @@ pub(crate) async fn record_consent_for_instance(
     };
     let result = app_state
         .session_authorizations
-        .respond_to_consent_for_instance_with_audit(
+        .resolve_local_consent(
             response,
             expected_instance,
+            application_view,
             current_time_ms(),
             |snapshot, response| {
                 let decision = match response.decision {
@@ -494,10 +583,27 @@ async fn request_wan_remote_session(
         );
     }
 
-    let requested_profile = request
-        .requested_profile
-        .as_ref()
-        .map(crate::wan_session::media::wan_media_profile);
+    let requested_profile =
+        if requested_scopes.contains(&mrd_signal_proto::WanPermissionScopeV3::ScreenView) {
+            let Some(profile) = crate::wan_session::media::native_profile_offer(
+                app_state,
+                request.requested_profile.as_ref(),
+            ) else {
+                return wan_remote_failure(
+                    session_id,
+                    None,
+                    RemoteReasonCode::DecoderUnavailable,
+                    "no available local video decoder",
+                    "check the installed media backends",
+                );
+            };
+            Some(profile)
+        } else {
+            request
+                .requested_profile
+                .as_ref()
+                .map(crate::wan_session::media::wan_media_profile)
+        };
     let requested_authorization_scopes = requested_scopes
         .iter()
         .copied()

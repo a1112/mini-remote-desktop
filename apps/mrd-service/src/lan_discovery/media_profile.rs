@@ -42,6 +42,32 @@ pub(crate) fn default_media_profile() -> MediaProfile {
     profile
 }
 
+pub(super) fn resolve_lan_request(
+    requested: Option<MediaProfile>,
+    encoder_caps: &[String],
+    decoder_caps: &[String],
+) -> Result<MediaProfile> {
+    let Some(mut profile) = requested else {
+        return automatic_lan_media_profile(encoder_caps, decoder_caps);
+    };
+    if profile.codec.eq_ignore_ascii_case("auto") {
+        let selected = automatic_lan_media_profile(encoder_caps, decoder_caps)?;
+        profile.codec = selected.codec;
+        profile.width = profile.width.min(selected.width);
+        profile.height = profile.height.min(selected.height);
+        profile.fps = profile.fps.min(selected.fps);
+        profile.bitrate_mbps = profile.bitrate_mbps.min(selected.bitrate_mbps);
+        apply_lan_media_profile_defaults(&mut profile);
+        validate_media_profile(&profile)?;
+        anyhow::ensure!(
+            missing_profile_media_capabilities(&profile, encoder_caps).is_empty()
+                && missing_profile_receiver_media_capabilities(&profile, decoder_caps).is_empty(),
+            "no mutual codec for the requested video format"
+        );
+    }
+    Ok(profile)
+}
+
 pub(super) fn automatic_lan_media_profile(
     encoder_capabilities: &[String],
     decoder_capabilities: &[String],
@@ -50,6 +76,24 @@ pub(super) fn automatic_lan_media_profile(
         missing_profile_media_capabilities(profile, encoder_capabilities).is_empty()
             && missing_profile_receiver_media_capabilities(profile, decoder_capabilities).is_empty()
     };
+    let mut av1 = MediaProfile {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_mbps: 20,
+        codec: "av1".into(),
+        ..MediaProfile::default()
+    };
+    apply_lan_media_profile_defaults(&mut av1);
+    if can_use(&av1)
+        && advertises_any(encoder_capabilities, &["encode.nvenc_av1", "nvenc_av1"])
+        && advertises_any(
+            decoder_capabilities,
+            &["decode.nvdec_av1", "nvdec_av1", "decode.videotoolbox_av1"],
+        )
+    {
+        return Ok(av1);
+    }
     let mut hevc = MediaProfile {
         width: 1920,
         height: 1080,
@@ -104,12 +148,17 @@ pub(super) fn automatic_lan_media_profile(
             h264.bitrate_mbps = 20;
             return Ok(h264);
         }
+    }
+    if can_use(&av1) {
+        return Ok(bounded_software_profile(av1));
+    }
+    if can_use(&h264) {
         return Ok(bounded_software_profile(h264));
     }
     if can_use(&hevc) {
         return Ok(bounded_software_profile(hevc));
     }
-    anyhow::bail!("LAN peers have no mutually available HEVC or H.264 path")
+    anyhow::bail!("LAN peers have no mutually available HEVC, AV1 or H.264 path")
 }
 
 fn bounded_software_profile(mut profile: MediaProfile) -> MediaProfile {
@@ -316,7 +365,7 @@ pub(crate) fn ensure_peer_supports_requested_media(
     Ok(())
 }
 
-fn missing_profile_media_capabilities(
+pub(crate) fn missing_profile_media_capabilities(
     profile: &MediaProfile,
     peer_media_capabilities: &[String],
 ) -> Vec<String> {
@@ -359,7 +408,10 @@ fn missing_profile_media_capabilities(
             ),
         ],
         LanAccessUnitCodec::Av1 => vec![
-            ("av1 encoder", vec!["encode.nvenc_av1", "nvenc_av1"]),
+            (
+                "av1 encoder",
+                vec!["encode.nvenc_av1", "nvenc_av1", "encode.libaom_av1"],
+            ),
             (
                 LAN_MEDIA_AV1_MAIN_420_8BIT_CAPABILITY,
                 vec![LAN_MEDIA_AV1_MAIN_420_8BIT_CAPABILITY],
@@ -458,6 +510,8 @@ pub(crate) fn missing_profile_receiver_media_capabilities(
                 "av1 decoder",
                 vec![
                     "decode.nvdec_av1",
+                    "decode.libaom_av1",
+                    "decode.videotoolbox_av1",
                     "nvdec_av1",
                     "decode.software_av1",
                     "software_av1",
@@ -581,6 +635,43 @@ mod automatic_profile_tests {
             "openh264_fallback".to_string(),
         ];
         assert!(automatic_lan_media_profile(&encoder, &decoder).is_err());
+    }
+
+    #[test]
+    fn software_av1_requires_complementary_directions_and_respects_explicit_limits() {
+        let sender = vec![
+            "encode.libaom_av1".into(),
+            LAN_MEDIA_AV1_MAIN_420_8BIT_CAPABILITY.into(),
+        ];
+        let receiver = vec![
+            "decode.libaom_av1".into(),
+            LAN_MEDIA_AV1_MAIN_420_8BIT_CAPABILITY.into(),
+        ];
+        let selected = resolve_lan_request(None, &sender, &receiver).unwrap();
+        assert_eq!(
+            (selected.codec.as_str(), selected.width, selected.fps),
+            ("av1", 1280, 30)
+        );
+        assert!(resolve_lan_request(None, &receiver, &sender).is_err());
+        let limits = MediaProfile {
+            width: 640,
+            height: 360,
+            fps: 15,
+            bitrate_mbps: 2,
+            codec: "auto".into(),
+            ..MediaProfile::default()
+        };
+        let selected = resolve_lan_request(Some(limits), &sender, &receiver).unwrap();
+        assert_eq!(
+            (
+                selected.codec.as_str(),
+                selected.width,
+                selected.height,
+                selected.fps,
+                selected.bitrate_mbps
+            ),
+            ("av1", 640, 360, 15, 2)
+        );
     }
 }
 

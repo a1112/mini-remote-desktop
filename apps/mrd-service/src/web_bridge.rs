@@ -1,3 +1,5 @@
+mod status;
+
 #[cfg(feature = "browser-webrtc-preview")]
 use crate::browser_webrtc_preview::{
     BrowserWebrtcPreviewHost, BrowserWebrtcPreviewStartRequest, BrowserWebrtcPreviewStopRequest,
@@ -24,7 +26,7 @@ use axum::{
 use mrd_ipc::{IpcRequest, IpcResponse};
 use serde::{Deserialize, Serialize};
 use std::{
-    env,
+    env, fmt,
     future::pending,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
@@ -39,12 +41,26 @@ use tracing::{info, warn};
 
 const DEFAULT_BIND: &str = "127.0.0.1:9533";
 const TOKEN_HEADER: &str = "x-mrd-bridge-token";
+const STATUS_TOKEN_ENV: &str = "MRD_STATUS_READ_TOKEN";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebBridgeConfig {
+    // Only enables the original browser/control routes.
     enabled: bool,
     bind: SocketAddr,
     token: Option<String>,
+    status_token: Option<status::ReadToken>,
+}
+
+impl fmt::Debug for WebBridgeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebBridgeConfig")
+            .field("enabled", &self.enabled)
+            .field("bind", &self.bind)
+            .field("has_control_token", &self.token.is_some())
+            .field("has_status_token", &self.status_token.is_some())
+            .finish()
+    }
 }
 
 impl WebBridgeConfig {
@@ -52,16 +68,28 @@ impl WebBridgeConfig {
         let enabled = env::var("MRD_WEB_BRIDGE_ENABLED")
             .map(|value| !matches!(value.as_str(), "0" | "false" | "FALSE" | "off" | "OFF"))
             .unwrap_or(false);
-        if !enabled {
+        let status_token = status_token_from_env()?;
+        if !enabled && status_token.is_none() {
             return Ok(None);
         }
 
-        let bind = env::var("MRD_WEB_BRIDGE_BIND").unwrap_or_else(|_| DEFAULT_BIND.to_string());
-        let token = env::var("MRD_WEB_BRIDGE_TOKEN")
-            .ok()
-            .filter(|value| !value.trim().is_empty());
+        let bind = bridge_bind_from_env()?;
 
-        Self::new(bind.parse().context("parse MRD_WEB_BRIDGE_BIND")?, token).map(Some)
+        if enabled {
+            let token = env::var("MRD_WEB_BRIDGE_TOKEN")
+                .ok()
+                .filter(|value| !value.trim().is_empty());
+            let config = Self::new(bind, token)?;
+            return match status_token.as_ref() {
+                Some(token) => config.with_status_token(token).map(Some),
+                None => Ok(Some(config)),
+            };
+        }
+        // The early return above leaves only configurations with a read token here.
+        status_token
+            .as_ref()
+            .map(|token| Self::status_only(bind, token))
+            .transpose()
     }
 
     pub fn new(bind: SocketAddr, token: Option<String>) -> Result<Self> {
@@ -75,7 +103,46 @@ impl WebBridgeConfig {
             enabled: true,
             bind,
             token,
+            status_token: None,
         })
+    }
+
+    /// Serve only the authenticated status API on an existing loopback bridge listener.
+    pub fn status_only(bind: SocketAddr, token: &str) -> Result<Self> {
+        Self {
+            enabled: false,
+            bind,
+            token: None,
+            status_token: None,
+        }
+        .with_status_token(token)
+    }
+
+    /// Enable scoped status reads using a credential distinct from browser/control access.
+    pub fn with_status_token(mut self, token: &str) -> Result<Self> {
+        if !is_loopback_addr(&self.bind) {
+            return Err(anyhow!(
+                "the status API requires a loopback MRD_WEB_BRIDGE_BIND"
+            ));
+        }
+        if self
+            .token
+            .as_deref()
+            .is_some_and(|token| token.trim().is_empty())
+        {
+            return Err(anyhow!(
+                "MRD_WEB_BRIDGE_TOKEN is required when serving both the legacy bridge and the status API"
+            ));
+        }
+        if self.token.as_deref() == Some(token) {
+            return Err(anyhow!(
+                "{STATUS_TOKEN_ENV} must differ from MRD_WEB_BRIDGE_TOKEN"
+            ));
+        }
+        self.status_token = Some(status::ReadToken::parse(token).with_context(|| {
+            format!("{STATUS_TOKEN_ENV} must encode 32 bytes as unpadded base64url")
+        })?);
+        Ok(self)
     }
 
     pub fn bind(&self) -> SocketAddr {
@@ -96,6 +163,21 @@ impl WebBridgeConfig {
     #[allow(dead_code)]
     pub fn new_for_test(bind: SocketAddr, token: Option<String>) -> Result<Self> {
         Self::new(bind, token)
+    }
+}
+
+fn bridge_bind_from_env() -> Result<SocketAddr> {
+    env::var("MRD_WEB_BRIDGE_BIND")
+        .unwrap_or_else(|_| DEFAULT_BIND.to_string())
+        .parse()
+        .context("parse MRD_WEB_BRIDGE_BIND")
+}
+
+fn status_token_from_env() -> Result<Option<zeroize::Zeroizing<String>>> {
+    match env::var(STATUS_TOKEN_ENV) {
+        Ok(value) => Ok(Some(zeroize::Zeroizing::new(value))),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(anyhow!("{STATUS_TOKEN_ENV} is not valid text")),
     }
 }
 
@@ -149,6 +231,23 @@ pub async fn spawn_from_env(ipc_server: IpcServer) -> Result<Option<JoinHandle<R
         return Ok(None);
     };
 
+    spawn(ipc_server, config).await.map(Some)
+}
+
+/// Enable only the local status surface in the Linux machine service.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) async fn spawn_linux_status(
+    ipc_server: IpcServer,
+) -> Result<Option<JoinHandle<Result<()>>>> {
+    let Some(token) = status_token_from_env()? else {
+        return Ok(None);
+    };
+    let config = WebBridgeConfig::status_only(bridge_bind_from_env()?, &token)?;
+    spawn(ipc_server, config).await.map(Some)
+}
+
+async fn spawn(ipc_server: IpcServer, config: WebBridgeConfig) -> Result<JoinHandle<Result<()>>> {
     let listener = TcpListener::bind(config.bind())
         .await
         .with_context(|| format!("bind web bridge {}", config.bind()))?;
@@ -156,14 +255,14 @@ pub async fn spawn_from_env(ipc_server: IpcServer) -> Result<Option<JoinHandle<R
     let app = build_router(ipc_server, config);
 
     info!("mrd-service web bridge listening on {}", bind);
-    Ok(Some(tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .await?;
         Ok(())
-    })))
+    }))
 }
 
 pub async fn wait_for_task(task: Option<JoinHandle<Result<()>>>) -> Result<()> {
@@ -174,6 +273,14 @@ pub async fn wait_for_task(task: Option<JoinHandle<Result<()>>>) -> Result<()> {
 }
 
 pub fn build_router(ipc_server: IpcServer, config: WebBridgeConfig) -> Router {
+    let status_router = match config.status_token.clone() {
+        Some(token) => status::router(ipc_server.clone(), token),
+        None => Router::new(),
+    };
+    if !config.enabled {
+        return status_router;
+    }
+
     let cors_config = config.clone();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin, _| {
@@ -217,6 +324,7 @@ pub fn build_router(ipc_server: IpcServer, config: WebBridgeConfig) -> Router {
             resource_monitor: Arc::new(Mutex::new(ResourceMonitor::new())),
         })
         .layer(cors)
+        .merge(status_router)
 }
 
 async fn index(State(state): State<WebBridgeState>) -> Html<String> {

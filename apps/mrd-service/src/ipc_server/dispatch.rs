@@ -363,6 +363,36 @@ impl IpcServer {
                 session::respond_to_consent(&self.app_state, response).await
             }
 
+            #[cfg(target_os = "macos")]
+            IpcRequest::ListApplicationShareSources => {
+                session::list_application_share_sources(&self.app_state).await
+            }
+            #[cfg(target_os = "macos")]
+            IpcRequest::ApproveApplicationView {
+                session_id,
+                expected_policy_revision,
+                expected_created_at_ms,
+                expected_peer_key_id,
+                source_id,
+            } => {
+                session::approve_application_view(
+                    &self.app_state,
+                    session_id,
+                    expected_policy_revision,
+                    expected_created_at_ms,
+                    &expected_peer_key_id,
+                    &source_id,
+                )
+                .await
+            }
+            #[cfg(not(target_os = "macos"))]
+            IpcRequest::ListApplicationShareSources | IpcRequest::ApproveApplicationView { .. } => {
+                IpcResponse::Error {
+                    code: "E_APPLICATION_CAPTURE_UNSUPPORTED".into(),
+                    message: "Application sharing requires a macOS target".into(),
+                }
+            }
+
             IpcRequest::SubscribeSessionEvents { query } => {
                 session::subscribe_session_events(&self.app_state, query).await
             }
@@ -1093,6 +1123,8 @@ impl IpcServer {
                 IpcRequest::UiAttached { .. } => "ui_attached",
                 IpcRequest::UiDetached { .. } => "ui_detached",
                 IpcRequest::RespondToConsent { .. } => "respond_to_consent",
+                IpcRequest::ApproveApplicationView { .. } => "approve_application_view",
+                IpcRequest::ListApplicationShareSources => "list_application_share_sources",
                 IpcRequest::ReadTemporaryAccessPassword => "read_temporary_access_password",
                 IpcRequest::RotateTemporaryAccessPassword => "rotate_temporary_access_password",
                 IpcRequest::DisableTemporaryAccess => "disable_temporary_access",
@@ -1121,6 +1153,8 @@ fn macos_request_is_sensitive(request: &IpcRequest) -> bool {
             | IpcRequest::UiDetached { .. }
             | IpcRequest::WatchDisplayView { .. }
             | IpcRequest::RespondToConsent { .. }
+            | IpcRequest::ApproveApplicationView { .. }
+            | IpcRequest::ListApplicationShareSources
             | IpcRequest::ReadTemporaryAccessPassword
             | IpcRequest::RotateTemporaryAccessPassword
             | IpcRequest::DisableTemporaryAccess
@@ -1152,7 +1186,9 @@ fn macos_sensitive_request_policy_denial(
             "E_UI_CALLER_DENIED",
             "Display leases require the attached signed macOS Rdesk process",
         ),
-        IpcRequest::RespondToConsent { .. } => (
+        IpcRequest::RespondToConsent { .. }
+        | IpcRequest::ApproveApplicationView { .. }
+        | IpcRequest::ListApplicationShareSources => (
             verified && trusted_pid == peer_pid,
             "E_CONSENT_CALLER_DENIED",
             "Consent must be answered by the signed macOS Rdesk process",
@@ -1362,6 +1398,7 @@ fn requires_durable_audit_preflight(request: &IpcRequest) -> bool {
             | IpcRequest::RequestRemoteSession { .. }
             | IpcRequest::PresentIncomingConsent(_)
             | IpcRequest::RespondToConsent { .. }
+            | IpcRequest::ApproveApplicationView { .. }
             | IpcRequest::ApproveLanPairing { .. }
             | IpcRequest::EnableUnattendedAccess { .. }
             | IpcRequest::DisableUnattendedAccess { .. }
@@ -1441,6 +1478,43 @@ mod tests {
             None
         )
         .is_none());
+    }
+
+    #[test]
+    fn macos_application_consent_requires_the_attached_signed_ui() {
+        let path = Some(std::path::Path::new(
+            "/Applications/Rdesk.app/Contents/MacOS/Rdesk",
+        ));
+        for request in [
+            IpcRequest::ListApplicationShareSources,
+            IpcRequest::ApproveApplicationView {
+                session_id: SessionId("application".into()),
+                expected_policy_revision: 1u64.into(),
+                expected_created_at_ms: 2,
+                expected_peer_key_id: "peer".into(),
+                source_id: "fixture".into(),
+            },
+        ] {
+            for (pid, trusted, attached) in [
+                (None, true, None),
+                (Some(7), false, Some(7)),
+                (Some(7), true, Some(8)),
+            ] {
+                assert!(
+                    matches!(super::macos_sensitive_request_policy_denial(&request, pid, path, trusted, attached),
+                    Some(IpcResponse::Error { ref code, .. }) if code == "E_CONSENT_CALLER_DENIED")
+                );
+            }
+            assert!(super::macos_sensitive_request_policy_denial(
+                &request,
+                Some(7),
+                path,
+                true,
+                Some(7)
+            )
+            .is_none());
+            assert!(!super::management_request_is_allowed(&request));
+        }
     }
 
     #[test]

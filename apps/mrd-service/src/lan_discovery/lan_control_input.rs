@@ -1003,25 +1003,36 @@ pub async fn request_authenticated_lan_control_input(
     session_id: &SessionId,
     event: ControlInputEvent,
 ) -> std::result::Result<crate::control_input::ControlInputResult, RemoteFailure> {
-    // Momentary pointer/key events in the controller UI can arrive before the
-    // target grants consent or before the first frame. Reject them without
-    // triggering the terminal cleanup used when an active control grant fails.
-    if app_state
-        .session_authorizations
-        .snapshot(session_id)
-        .await
-        .is_some_and(|snapshot| {
-            matches!(
-                snapshot.authorization_state,
-                RemoteAuthorizationState::Authorizing
-                    | RemoteAuthorizationState::AwaitingLocalConsent
-            ) || (snapshot.authorization_state == RemoteAuthorizationState::Granted
-                && matches!(
-                    snapshot.media_state,
-                    RemoteMediaState::Idle | RemoteMediaState::Starting
-                ))
-        })
-    {
+    let snapshot = app_state.session_authorizations.snapshot(session_id).await;
+    // A screen-only grant has never owned an input sequence. A local key or
+    // pointer event must not run the failure cleanup of an active input grant.
+    if snapshot.as_ref().is_some_and(|session| {
+        session.role == mrd_ipc::RemoteSessionRole::Controller
+            && session.authorization_state == RemoteAuthorizationState::Granted
+            && session.granted_scopes == [RemotePermissionScope::ScreenView]
+    }) {
+        return match event {
+            ControlInputEvent::ReleaseAll => Ok(crate::control_input::ControlInputResult {
+                lane: ControlInputLane::Cleanup,
+                event_count: 0,
+            }),
+            _ => Err(control_failure(
+                RemoteReasonCode::ScopeDenied,
+                "this session grants screen viewing only",
+            )),
+        };
+    }
+    // Momentary controller events can also arrive before consent or the first frame.
+    if snapshot.is_some_and(|snapshot| {
+        matches!(
+            snapshot.authorization_state,
+            RemoteAuthorizationState::Authorizing | RemoteAuthorizationState::AwaitingLocalConsent
+        ) || (snapshot.authorization_state == RemoteAuthorizationState::Granted
+            && matches!(
+                snapshot.media_state,
+                RemoteMediaState::Idle | RemoteMediaState::Starting
+            ))
+    }) {
         if matches!(&event, ControlInputEvent::ReleaseAll) {
             return Ok(crate::control_input::ControlInputResult {
                 lane: ControlInputLane::Cleanup,

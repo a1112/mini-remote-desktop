@@ -13,11 +13,17 @@ use mrd_pipeline_core::{
 mod imp {
     use super::*;
     use shiguredo_video_toolbox as vt;
+    #[cfg(feature = "realtime-h264")]
+    pub mod realtime;
     use std::{collections::VecDeque, ffi::c_void, num::NonZeroU32, ptr, slice, sync::Mutex};
 
     const CV_SUCCESS: i32 = 0;
     const CV_PIXEL_FORMAT_NV12_VIDEO_RANGE: u32 = u32::from_be_bytes(*b"420v");
     const CF_NUMBER_SINT32_TYPE: i32 = 3;
+    // At low rates a startup burst can spend several seconds of the budget
+    // on repeated copies of the same desktop. Explicit refresh requests still
+    // produce a keyframe on the very next encode.
+    const LOW_BITRATE_MAX_BPS: u32 = 1_000_000;
     const DEFAULT_H264_STARTUP_KEYFRAME_BURST_MS: u64 = 2_000;
     const DEFAULT_H264_STARTUP_KEYFRAME_INTERVAL_MS: u64 = 50;
     const DEFAULT_HEVC_STARTUP_KEYFRAME_BURST_MS: u64 = 2_000;
@@ -186,7 +192,7 @@ mod imp {
         encoder: vt::Encoder,
         width: usize,
         height: usize,
-        fps: u32,
+        keyframe_interval: u32,
         frame_index: u64,
         force_next_keyframe: bool,
         startup_keyframe_burst_frames: u64,
@@ -211,6 +217,12 @@ mod imp {
         ) -> Result<Self, PipelineError> {
             validate_even_dimensions(width, height, "videotoolbox")?;
             let fps = fps.max(1);
+            let constrained = bitrate <= LOW_BITRATE_MAX_BPS;
+            let keyframe_interval = if constrained {
+                fps.saturating_mul(4)
+            } else {
+                fps
+            };
             let config = vt::EncoderConfig {
                 width: width_to_u32(width)?,
                 height: height_to_u32(height)?,
@@ -222,12 +234,12 @@ mod imp {
                 average_bitrate: Some(u64::from(bitrate.max(1))),
                 fps_numerator: fps,
                 fps_denominator: 1,
-                prioritize_encoding_speed_over_quality: true,
+                prioritize_encoding_speed_over_quality: !constrained,
                 real_time: true,
                 maximize_power_efficiency: false,
                 allow_frame_reordering: false,
                 allow_temporal_compression: true,
-                max_key_frame_interval: NonZeroU32::new(fps),
+                max_key_frame_interval: NonZeroU32::new(keyframe_interval),
                 max_key_frame_interval_duration: None,
                 max_frame_delay_count: NonZeroU32::new(1),
             };
@@ -239,10 +251,14 @@ mod imp {
                 encoder,
                 width,
                 height,
-                fps,
+                keyframe_interval,
                 frame_index: 0,
                 force_next_keyframe: false,
-                startup_keyframe_burst_frames: h264_startup_keyframe_burst_frames(fps),
+                startup_keyframe_burst_frames: if constrained {
+                    0
+                } else {
+                    h264_startup_keyframe_burst_frames(fps)
+                },
                 startup_keyframe_interval_frames: h264_startup_keyframe_interval_frames(fps),
                 nv12: vec![0; nv12_len(width, height)?],
                 timestamps: VecDeque::new(),
@@ -313,7 +329,7 @@ mod imp {
             let options = vt::EncodeOptions {
                 force_key_frame: h264_should_force_keyframe(
                     self.frame_index,
-                    self.fps,
+                    self.keyframe_interval,
                     self.force_next_keyframe,
                     self.startup_keyframe_burst_frames,
                     self.startup_keyframe_interval_frames,
@@ -395,7 +411,7 @@ mod imp {
         encoder: vt::Encoder,
         width: usize,
         height: usize,
-        fps: u32,
+        keyframe_interval: u32,
         frame_index: u64,
         force_next_keyframe: bool,
         startup_keyframe_burst_frames: u64,
@@ -420,6 +436,12 @@ mod imp {
         ) -> Result<Self, PipelineError> {
             validate_even_dimensions(width, height, "videotoolbox")?;
             let fps = fps.max(1);
+            let constrained = bitrate <= LOW_BITRATE_MAX_BPS;
+            let keyframe_interval = if constrained {
+                fps.saturating_mul(4)
+            } else {
+                fps
+            };
             let config = vt::EncoderConfig {
                 width: width_to_u32(width)?,
                 height: height_to_u32(height)?,
@@ -431,12 +453,12 @@ mod imp {
                 average_bitrate: Some(u64::from(bitrate.max(1))),
                 fps_numerator: fps,
                 fps_denominator: 1,
-                prioritize_encoding_speed_over_quality: true,
+                prioritize_encoding_speed_over_quality: !constrained,
                 real_time: true,
                 maximize_power_efficiency: false,
                 allow_frame_reordering: false,
-                allow_temporal_compression: false,
-                max_key_frame_interval: NonZeroU32::new(fps),
+                allow_temporal_compression: constrained,
+                max_key_frame_interval: NonZeroU32::new(keyframe_interval),
                 max_key_frame_interval_duration: None,
                 max_frame_delay_count: NonZeroU32::new(1),
             };
@@ -448,12 +470,14 @@ mod imp {
                 encoder,
                 width,
                 height,
-                fps,
+                keyframe_interval,
                 frame_index: 0,
                 force_next_keyframe: false,
-                startup_keyframe_burst_frames: hevc_startup_keyframe_burst_frames(
-                    width, height, fps,
-                ),
+                startup_keyframe_burst_frames: if constrained {
+                    0
+                } else {
+                    hevc_startup_keyframe_burst_frames(width, height, fps)
+                },
                 startup_keyframe_interval_frames: hevc_startup_keyframe_interval_frames(fps),
                 nv12: vec![0; nv12_len(width, height)?],
                 timestamps: VecDeque::new(),
@@ -524,7 +548,7 @@ mod imp {
             let options = vt::EncodeOptions {
                 force_key_frame: h264_should_force_keyframe(
                     self.frame_index,
-                    self.fps,
+                    self.keyframe_interval,
                     self.force_next_keyframe,
                     self.startup_keyframe_burst_frames,
                     self.startup_keyframe_interval_frames,
@@ -603,7 +627,7 @@ mod imp {
 
     fn h264_should_force_keyframe(
         frame_index: u64,
-        fps: u32,
+        keyframe_interval: u32,
         force_next: bool,
         startup_keyframe_burst_frames: u64,
         startup_keyframe_interval_frames: u64,
@@ -611,7 +635,7 @@ mod imp {
         should_force_keyframe(
             frame_index,
             force_next,
-            u64::from(fps.max(1)),
+            u64::from(keyframe_interval.max(1)),
             startup_keyframe_burst_frames,
             startup_keyframe_interval_frames,
         )
@@ -1758,6 +1782,19 @@ mod imp {
         uv_plane: &[u8],
         options: &vt::EncodeOptions,
     ) -> Result<(), PipelineError> {
+        copy_nv12_into_pixel_buffer(pixel_buffer, width, height, y_plane, uv_plane)?;
+        unsafe { encoder.encode_pixel_buffer(pixel_buffer, options) }.map_err(|error| {
+            PipelineError::message(format!("VideoToolbox H.264 encode failed: {error}"))
+        })
+    }
+
+    fn copy_nv12_into_pixel_buffer(
+        pixel_buffer: *mut c_void,
+        width: usize,
+        height: usize,
+        y_plane: &[u8],
+        uv_plane: &[u8],
+    ) -> Result<(), PipelineError> {
         let status = unsafe { CVPixelBufferLockBaseAddress(pixel_buffer, 0) };
         if status != CV_SUCCESS {
             return Err(PipelineError::message(format!(
@@ -1770,18 +1807,14 @@ mod imp {
                 .and_then(|_| copy_nv12_plane(pixel_buffer, 1, uv_plane, width, height.div_ceil(2)))
         };
         let unlock_status = unsafe { CVPixelBufferUnlockBaseAddress(pixel_buffer, 0) };
-        if let Err(error) = copy_result {
-            return Err(error);
-        }
+        copy_result?;
         if unlock_status != CV_SUCCESS {
             return Err(PipelineError::message(format!(
                 "CVPixelBufferUnlockBaseAddress(NV12) failed: status={unlock_status}"
             )));
         }
 
-        unsafe { encoder.encode_pixel_buffer(pixel_buffer, options) }.map_err(|error| {
-            PipelineError::message(format!("VideoToolbox H.264 encode failed: {error}"))
-        })
+        Ok(())
     }
 
     unsafe fn copy_nv12_plane(
@@ -2024,7 +2057,7 @@ mod imp {
                 "{backend} frame dimensions must be non-zero, got {width}x{height}"
             )));
         }
-        if width % 2 != 0 || height % 2 != 0 {
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(PipelineError::message(format!(
                 "{backend} requires even frame dimensions, got {width}x{height}"
             )));
@@ -2901,6 +2934,8 @@ mod imp {
     pub struct VideoToolboxPixelBufferFrame;
 }
 
+#[cfg(all(target_os = "macos", feature = "realtime-h264"))]
+pub use imp::realtime::{RealtimeH264Decoder, RealtimeH264Encoder};
 pub use imp::{
     VideoToolboxH264Decoder, VideoToolboxH264Encoder, VideoToolboxH264PixelBufferDecoder,
     VideoToolboxHevcDecoder, VideoToolboxHevcEncoder, VideoToolboxHevcPixelBufferDecoder,

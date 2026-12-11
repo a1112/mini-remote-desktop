@@ -38,6 +38,7 @@ fn digest(byte: char) -> String {
 
 fn media_profile() -> WanMediaProfileV3 {
     WanMediaProfileV3 {
+        decoder_codecs: Vec::new(),
         width: 64,
         height: 64,
         fps: 10,
@@ -54,6 +55,14 @@ fn media_profile() -> WanMediaProfileV3 {
 }
 
 fn relay_verified_state(session_id: SessionId, role: WanSessionRole) -> WanSessionState {
+    relay_verified_profile(session_id, role, media_profile())
+}
+
+fn relay_verified_profile(
+    session_id: SessionId,
+    role: WanSessionRole,
+    profile: WanMediaProfileV3,
+) -> WanSessionState {
     let identity = WanSessionIdentity::new(
         session_id,
         DeviceId("controller-media-device".to_owned()),
@@ -83,7 +92,7 @@ fn relay_verified_state(session_id: SessionId, role: WanSessionRole) -> WanSessi
     let grant = GrantBinding::with_profile(
         digest('c'),
         vec![WanPermissionScopeV3::ScreenView],
-        Some(media_profile()),
+        Some(profile),
         7,
         19_000,
         18_000,
@@ -146,6 +155,70 @@ async fn wait_for_active_tasks(app_state: &AppState, session_id: &SessionId, exp
     })
     .await
     .expect("media task count converges");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires local signed macOS media backends"]
+async fn native_hevc_and_av1_stream_through_both_wan_media_runtimes() {
+    for codec in ["hevc", "av1"] {
+        let id = SessionId(format!("wan-codec-{codec}"));
+        let profile = WanMediaProfileV3 {
+            codec: codec.into(),
+            width: 320,
+            height: 240,
+            ..media_profile()
+        };
+        let target_state =
+            relay_verified_profile(id.clone(), WanSessionRole::Target, profile.clone());
+        let controller_state =
+            relay_verified_profile(id.clone(), WanSessionRole::Controller, profile);
+        let target_coordinator = coordinator_with_state(&target_state).await;
+        let controller_coordinator = coordinator_with_state(&controller_state).await;
+        let target = Arc::new(AppState::new());
+        let controller = Arc::new(AppState::new());
+        let (tx, rx) = MemoryTransportMux::pair(id.clone(), TransportMuxConfig::test());
+        let sender =
+            ServiceWanMediaActivationPort::with_test_mux(&target, id.clone(), Arc::new(tx));
+        let receiver =
+            ServiceWanMediaActivationPort::with_test_mux(&controller, id.clone(), Arc::new(rx));
+        let (sent, received) = tokio::join!(
+            start_verified_media(&target_coordinator, &target_state, &sender),
+            start_verified_media(&controller_coordinator, &controller_state, &receiver),
+        );
+        sent.expect("encoded mux envelope");
+        received.expect("decoded render-ready frame");
+        assert_eq!(
+            controller_coordinator.snapshot(&id).await.unwrap().phase(),
+            WanSessionPhase::Streaming
+        );
+        let enc = target
+            .media_pipelines
+            .lock()
+            .await
+            .snapshot(&id)
+            .active_encoder
+            .unwrap();
+        let dec = controller
+            .media_pipelines
+            .lock()
+            .await
+            .snapshot(&id)
+            .active_decoder
+            .unwrap();
+        let expected = if codec == "hevc" {
+            "videotoolbox_hevc"
+        } else {
+            "libaom_av1"
+        };
+        assert_eq!(enc, expected);
+        assert_eq!(dec, expected);
+        println!("MRD_WAN_CODEC_LOOPBACK codec={codec} encoder={enc} decoder={dec} mux=memory decoded=true");
+        sender.stop_media_for_test(&id).await.unwrap();
+        receiver.stop_media_for_test(&id).await.unwrap();
+        wait_for_active_tasks(&target, &id, 0).await;
+        wait_for_active_tasks(&controller, &id, 0).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

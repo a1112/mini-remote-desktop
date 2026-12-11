@@ -28,7 +28,6 @@ use mrd_capture_api::capture_api;
 use mrd_capture_api::WindowsSource;
 #[cfg(test)]
 use mrd_ipc::CaptureSource;
-#[cfg(not(test))]
 use mrd_ipc::CaptureSourceSelection;
 use mrd_ipc::MediaProfile;
 use mrd_kernel::BackendSource;
@@ -93,10 +92,17 @@ pub(super) struct LanCapturedSenderFrame {
 }
 
 impl LanSenderFrameCapture {
-    pub(super) fn new(capture: LanFrameCapture, _profile: &MediaProfile) -> Result<Self> {
+    pub(super) fn new(
+        capture: LanFrameCapture,
+        _profile: &MediaProfile,
+        _source_id: &str,
+    ) -> Result<Self> {
         #[cfg(target_os = "macos")]
         {
-            if matches!(capture, LanFrameCapture::Macos(_)) && lan_capture_pump_enabled() {
+            if matches!(capture, LanFrameCapture::Macos(_))
+                && !_source_id.starts_with("macos:application:")
+                && lan_capture_pump_enabled()
+            {
                 return Ok(Self::Pumped(MacosPumpedLanFrameCapture::new(
                     capture,
                     macos_capture_pump_repeat_grace_timeout(_profile),
@@ -351,6 +357,14 @@ pub(crate) async fn selected_capture_source_id(
     app_state: &Arc<AppState>,
     session_id: &SessionId,
 ) -> Result<String> {
+    if let Some(selection) = consented_application_selection(app_state, session_id).await {
+        let source_id = selection.source.id.clone();
+        let mut sources = app_state.capture_sources.lock().await;
+        if sources.get(session_id).as_ref().map(|s| &s.source.id) != Some(&source_id) {
+            sources.set(session_id.clone(), selection);
+        }
+        return Ok(source_id);
+    }
     if let Some(selection) = app_state.capture_sources.lock().await.get(session_id) {
         return Ok(selection.source.id);
     }
@@ -375,6 +389,22 @@ pub(crate) async fn selected_capture_source_id(
         );
         Ok(source.id)
     }
+}
+
+pub(super) async fn consented_application_selection(
+    app_state: &AppState,
+    session_id: &SessionId,
+) -> Option<CaptureSourceSelection> {
+    let source = app_state
+        .session_authorizations
+        .application_view(session_id)
+        .await?;
+    Some(CaptureSourceSelection {
+        session_id: session_id.clone(),
+        source,
+        status: "selected".into(),
+        reason: Some("local application-only consent".into()),
+    })
 }
 
 pub(super) async fn create_lan_frame_capture(

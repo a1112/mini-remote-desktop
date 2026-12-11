@@ -736,6 +736,7 @@ pub fn ipc_media_profile(profile: &WanMediaProfileV3) -> MediaProfile {
 /// Convert an IPC media profile into the signed protocol-v3 representation.
 pub fn wan_media_profile(profile: &MediaProfile) -> WanMediaProfileV3 {
     WanMediaProfileV3 {
+        decoder_codecs: Vec::new(),
         width: profile.width,
         height: profile.height,
         fps: profile.fps,
@@ -748,6 +749,88 @@ pub fn wan_media_profile(profile: &MediaProfile) -> WanMediaProfileV3 {
         hdr_enabled: profile.hdr_enabled,
         color_mode: profile.color_mode.clone(),
         color_pipeline: profile.color_pipeline.clone(),
+    }
+}
+
+pub(crate) fn native_profile_offer(
+    state: &crate::AppState,
+    requested: Option<&MediaProfile>,
+) -> Option<WanMediaProfileV3> {
+    let mut base = requested
+        .cloned()
+        .unwrap_or_else(super::media_runtime::default_wan_media_profile);
+    if requested.is_some() && !base.codec.eq_ignore_ascii_case("auto") {
+        base.codec.make_ascii_lowercase();
+        if matches!(base.codec.as_str(), "h265" | "h.265") {
+            base.codec = "hevc".into();
+        }
+        return Some(wan_media_profile(&base));
+    }
+    let caps = crate::lan_discovery::cached_lan_media_capabilities(state, false);
+    let mut offer = wan_media_profile(&base);
+    offer.codec = "auto".into();
+    let hw_av1 = caps
+        .iter()
+        .any(|c| matches!(c.as_str(), "decode.nvdec_av1" | "decode.videotoolbox_av1"));
+    let codecs = if hw_av1 {
+        ["av1", "hevc", "h264"]
+    } else {
+        ["hevc", "av1", "h264"]
+    };
+    for codec in codecs {
+        base.codec = codec.into();
+        if super::media_runtime::validate_native_profile(&base).is_ok()
+            && crate::lan_discovery::missing_profile_receiver_media_capabilities(&base, &caps)
+                .is_empty()
+        {
+            offer.decoder_codecs.push(codec.into());
+        }
+    }
+    (!offer.decoder_codecs.is_empty()).then_some(offer)
+}
+
+pub(super) fn select_offered_profile(
+    mut offer: WanMediaProfileV3,
+    caps: &[String],
+) -> Option<WanMediaProfileV3> {
+    if !offer.valid_codec_offer() {
+        return None;
+    }
+    let choices = std::mem::take(&mut offer.decoder_codecs);
+    for codec in choices {
+        offer.codec = codec;
+        let profile = ipc_media_profile(&offer);
+        if super::media_runtime::validate_native_profile(&profile).is_ok()
+            && crate::lan_discovery::missing_profile_media_capabilities(&profile, caps).is_empty()
+        {
+            return Some(offer);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod codec_offer_tests {
+    use super::*;
+
+    #[test]
+    fn target_selects_an_offered_encoder_and_keeps_the_approved_bounds() {
+        let mut offer =
+            wan_media_profile(&super::super::media_runtime::default_wan_media_profile());
+        offer.codec = "auto".into();
+        offer.decoder_codecs = vec!["hevc".into(), "av1".into()];
+        let caps = vec!["encode.libaom_av1".into(), "media.av1_main_420_8bit".into()];
+        let choice = select_offered_profile(offer.clone(), &caps).unwrap();
+        assert_eq!(choice.codec, "av1");
+        assert!(choice.decoder_codecs.is_empty());
+        assert!(mrd_signal_proto::profile_within(
+            Some(&choice),
+            Some(&offer)
+        ));
+        let decoder_only = vec!["decode.libaom_av1".into(), "media.av1_main_420_8bit".into()];
+        assert!(select_offered_profile(offer.clone(), &decoder_only).is_none());
+        offer.decoder_codecs = vec!["hevc".into()];
+        assert!(select_offered_profile(offer, &caps).is_none());
     }
 }
 
