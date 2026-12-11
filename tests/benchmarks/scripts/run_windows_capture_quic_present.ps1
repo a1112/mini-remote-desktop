@@ -4,6 +4,8 @@ param(
   [string]$TestBinary,
   [string]$OutputDir,
   [string]$WindowHwnd,
+  [ValidateSet('window', 'monitor')][string]$Source = 'window',
+  [int]$MonitorIndex = 0,
   [ValidateSet('h264', 'hevc_main', 'hevc_main10', 'av1_main')][string]$Codec = 'h264',
   [ValidateSet('cpu', 'shared_capture', 'shared_both')][string]$Memory = 'cpu',
   [ValidateSet('wgc', 'dxgi')][string]$Capture = 'wgc',
@@ -13,6 +15,7 @@ param(
   [int]$Fps = 60,
   [int]$Bitrate = 4000000,
   [int]$Mtu = 0,
+  [ValidateRange(1, 1000000)][int]$QualityEvery = 30,
   [ValidateRange(0, 1000000)][int]$MinUpdateUs = 0,
   [ValidateRange(0, 1000000)][int]$RequestLeadUs = 0,
   [int]$Warmup = 20,
@@ -23,10 +26,12 @@ param(
   [switch]$AboveNormalPriority,
   [switch]$CompactSource,
   [switch]$TrackRequestPhase,
+  [switch]$Matrix,
   [switch]$ReportOnly
 )
 
 $ErrorActionPreference = 'Stop'
+$matrixBitrates = @(20000000, 30000000, 40000000)
 $repo = (Resolve-Path -LiteralPath $RepoRoot).Path
 . (Join-Path $repo 'tests/scripts/matrix_process_common.ps1')
 $effectiveWindowHwnd = if ($WindowHwnd.Trim()) {
@@ -34,9 +39,10 @@ $effectiveWindowHwnd = if ($WindowHwnd.Trim()) {
 } else {
   [Environment]::GetEnvironmentVariable('MRD_CAPTURE_WINDOW_HWND', 'Process')
 }
-if ([string]::IsNullOrWhiteSpace($effectiveWindowHwnd)) {
+if ($Source -eq 'window' -and [string]::IsNullOrWhiteSpace($effectiveWindowHwnd)) {
   throw 'Set -WindowHwnd or MRD_CAPTURE_WINDOW_HWND to a visible Windows window handle'
 }
+if ($MonitorIndex -lt 0) { throw 'MonitorIndex must be non-negative' }
 if ($Capture -eq 'dxgi') {
   throw 'Single-window capture requires WGC/WinRT. DXGI capture is display-only.'
 }
@@ -72,6 +78,8 @@ if (-not [IO.Path]::IsPathRooted($TestBinary)) { $TestBinary = Join-Path $repo $
 $TestBinary = (Resolve-Path -LiteralPath $TestBinary).Path
 $environment = @{
   MRD_CAPTURE_WINDOW_HWND = $effectiveWindowHwnd
+  MRD_WINDOWS_LOOPBACK_SOURCE = $Source
+  MRD_WINDOWS_LOOPBACK_MONITOR_INDEX = $MonitorIndex
   MRD_WINDOWS_LOOPBACK_REPORT = $reportPath
   MRD_WINDOWS_LOOPBACK_CODEC = $Codec
   MRD_WINDOWS_LOOPBACK_MEMORY = $Memory
@@ -81,6 +89,7 @@ $environment = @{
   MRD_WINDOWS_LOOPBACK_FPS = $Fps
   MRD_WINDOWS_LOOPBACK_BITRATE = $Bitrate
   MRD_WINDOWS_LOOPBACK_MTU = $Mtu
+  MRD_WINDOWS_LOOPBACK_QUALITY_EVERY = $QualityEvery
   MRD_WINDOWS_LOOPBACK_MIN_UPDATE_US = $MinUpdateUs
   MRD_WINDOWS_LOOPBACK_REQUEST_LEAD_US = $RequestLeadUs
   MRD_WINDOWS_LOOPBACK_TRACK_REQUEST_PHASE = [int]$TrackRequestPhase.IsPresent
@@ -168,6 +177,10 @@ Write-Output "Loopback report: $reportPath"
 Write-Output "$($report.frames_within_budget)/$($report.sample_frames) frames within 3 ms"
 if ($report.capture_policy) {
   Write-Output "$($report.capture_policy.waited_for_fresh_frame_and_presented_within_budget)/$($report.sample_frames) waited for a new frame and presented within 3 ms"
+}
+if ($report.quality) {
+  Write-Output ("Quality samples: {0}, Y-PSNR p50: {1:F2} dB, Y-SSIM p50: {2:F5}" -f `
+    $report.quality.sample_count, $report.quality.psnr_db_p50, $report.quality.ssim_p50)
 }
 if ($report.timing_ms.capture_request_to_decode.max -ne $null) {
   Write-Output ("Max request-to-decode: {0:F4} ms" -f $report.timing_ms.capture_request_to_decode.max)
