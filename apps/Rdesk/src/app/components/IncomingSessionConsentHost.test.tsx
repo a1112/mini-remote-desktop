@@ -1,8 +1,10 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type {
+  RemoteRouteKind,
+  RemoteSessionEventEnvelope,
   RemoteSessionSnapshot,
   SessionEventSubscription,
 } from "../adapters/tauri/types";
@@ -11,6 +13,8 @@ const adapter = vi.hoisted(() => ({
   getRemoteSession: vi.fn(),
   presentIncomingConsent: vi.fn(),
   respondToConsent: vi.fn(),
+  listApplications: vi.fn(),
+  approveApplication: vi.fn(),
   showWindow: vi.fn(),
   subscribeSessionEvents: vi.fn(),
 }));
@@ -23,6 +27,8 @@ vi.mock("../adapters/tauri", () => ({
   ipcGetRemoteSession: adapter.getRemoteSession,
   ipcPresentIncomingConsent: adapter.presentIncomingConsent,
   ipcRespondToConsent: adapter.respondToConsent,
+  ipcListApplicationShareSources: adapter.listApplications,
+  ipcApproveApplicationView: adapter.approveApplication,
   ipcSubscribeSessionEvents: adapter.subscribeSessionEvents,
   showWindow: adapter.showWindow,
 }));
@@ -30,6 +36,8 @@ vi.mock("../adapters/tauri", () => ({
 vi.mock("../utils/tauriWindow", () => ({
   getTauriWindowLabel: windowApi.getLabel,
 }));
+
+vi.mock("./deviceData", () => ({ useDevices: () => ({ devices: [] }) }));
 
 vi.mock("../routes", async () => {
   const React = await import("react");
@@ -45,6 +53,7 @@ vi.mock("../routes", async () => {
 });
 
 import App from "../App";
+import { ConnectionsPage } from "./ConnectionsPage";
 import { IncomingSessionConsentHost } from "./IncomingSessionConsentHost";
 import { getConnectionHistory } from "../services/connectionHistoryService";
 
@@ -104,12 +113,22 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+function historyEvent(
+  sequence: string,
+  timestamp_ms: number,
+  event: RemoteSessionEventEnvelope["event"],
+): RemoteSessionEventEnvelope {
+  return { sequence, timestamp_ms, session_id: "session-1", event };
+}
+
 describe("IncomingSessionConsentHost", () => {
   beforeEach(() => {
     localStorage.clear();
     adapter.getRemoteSession.mockReset();
     adapter.presentIncomingConsent.mockReset();
     adapter.respondToConsent.mockReset();
+    adapter.listApplications.mockReset();
+    adapter.approveApplication.mockReset();
     adapter.showWindow.mockReset();
     adapter.subscribeSessionEvents.mockReset();
     windowApi.getLabel.mockReset();
@@ -117,32 +136,188 @@ describe("IncomingSessionConsentHost", () => {
     adapter.showWindow.mockResolvedValue({ ok: true, value: undefined });
   });
 
-  it("records an incoming connection only after the service reports streaming", async () => {
+  it.each<{
+    scenario: string;
+    initialRoute: RemoteRouteKind | null;
+    lastRoute: RemoteRouteKind | null;
+    routeAt: number | null;
+    label: string;
+  }>([
+    {
+      scenario: "direct streaming and close",
+      initialRoute: "webrtc_direct",
+      lastRoute: "webrtc_direct",
+      routeAt: 60_000,
+      label: "WebRTC P2P 直连",
+    },
+    {
+      scenario: "TURN fallback and close",
+      initialRoute: "webrtc_direct",
+      lastRoute: "webrtc_relay",
+      routeAt: 68_000,
+      label: "TURN 中继",
+    },
+    {
+      scenario: "streaming with an unknown route and close",
+      initialRoute: null,
+      lastRoute: null,
+      routeAt: null,
+      label: "未记录路径",
+    },
+  ])("keeps the verified route and event times in history and CSV for $scenario in one page", async ({
+    initialRoute, lastRoute, routeAt, label,
+  }) => {
+    const startedAt = 64_000;
+    const endedAt = 70_000;
+    const events = [
+      historyEvent("1", 60_000, { kind: "route_changed", state: "connected", route: initialRoute }),
+      historyEvent("2", startedAt, { kind: "media_changed", state: "streaming" }),
+    ];
+    if (lastRoute === "webrtc_relay") {
+      events.push(historyEvent("3", 68_000, { kind: "route_changed", state: "connected", route: lastRoute }));
+    }
+    events.push(
+      historyEvent("4", endedAt, { kind: "route_changed", state: "closed", route: "webrtc_direct" }),
+      historyEvent("5", endedAt, { kind: "media_changed", state: "stopped" }),
+      historyEvent("6", endedAt, { kind: "session_closed" }),
+    );
+    adapter.subscribeSessionEvents.mockResolvedValueOnce({
+      ok: true,
+      value: subscription({ events, next_after_sequence: "6" }),
+    });
+    adapter.getRemoteSession.mockResolvedValue({
+      ok: true,
+      value: makeSession({
+        authorization_state: "revoked",
+        route_state: "closed",
+        route_kind: "webrtc_direct",
+        media_state: "stopped",
+        presentation_state: "closed",
+        updated_at_ms: 99_000,
+      }),
+    });
+
+    const { container } = render(<><IncomingSessionConsentHost /><ConnectionsPage /></>);
+    expect(await screen.findByText(`被动接入 · ${label}`)).toBeInTheDocument();
+    expect(getConnectionHistory()).toHaveLength(1);
+    expect(getConnectionHistory()[0]).toMatchObject({ sessionId: "session-1", startedAt, endedAt });
+    expect(getConnectionHistory()[0]?.routeKind).toBe(lastRoute ?? undefined);
+    expect(getConnectionHistory()[0]?.routeUpdatedAt).toBe(routeAt ?? undefined);
+    expect(adapter.getRemoteSession).toHaveBeenCalledExactlyOnceWith("session-1");
+    expect(adapter.respondToConsent).not.toHaveBeenCalled();
+
+    const dates = [startedAt, endedAt, ...(routeAt === null ? [] : [routeAt])];
+    expect(Array.from(container.querySelectorAll("time"), (time) => time.dateTime))
+      .toEqual(dates.map((value) => new Date(value).toISOString()));
+
+    const createUrl = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:rdesk-history-test");
+    const click = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "导出" }));
+      const csv = await (createUrl.mock.calls[0]?.[0] as Blob).text();
+      const row = [
+        "session-1", "device-living-room", "agent",
+        new Date(startedAt).toISOString(), new Date(endedAt).toISOString(),
+        lastRoute ?? "", routeAt === null ? "" : new Date(routeAt).toISOString(),
+      ].map((field) => `"${field}"`).join(",");
+      expect(csv.split("\r\n")).toEqual([
+        expect.stringContaining("session_id,device_id,direction,started_at,ended_at,route_kind,route_verified_at"),
+        row,
+      ]);
+    } finally {
+      createUrl.mockRestore();
+      click.mockRestore();
+    }
+  });
+
+  it("records the connected route for an incoming session and updates it after migration", async () => {
+    const migration = deferred<{ ok: true; value: SessionEventSubscription }>();
     adapter.subscribeSessionEvents.mockResolvedValueOnce({
       ok: true,
       value: subscription({
-        events: [{
-          sequence: "1",
-          timestamp_ms: 10_000,
-          session_id: "session-1",
-          event: { kind: "media_changed", state: "streaming" },
-        }],
+        events: [
+          historyEvent("1", 10_000, { kind: "route_changed", state: "connected", route: "webrtc_direct" }),
+          historyEvent("2", 10_000, { kind: "media_changed", state: "streaming" }),
+        ],
+        poll_after_ms: 0,
       }),
+    }).mockReturnValueOnce(migration.promise);
+    const connectedSession = makeSession({
+      authorization_state: "granted",
+      route_state: "connected",
+      route_kind: "webrtc_direct",
+      media_state: "streaming",
+      presentation_state: "streaming",
+      updated_at_ms: 10_000,
     });
     adapter.getRemoteSession.mockResolvedValueOnce({
       ok: true,
-      value: makeSession({
-        authorization_state: "granted",
-        media_state: "streaming",
-        presentation_state: "streaming",
-      }),
+      value: connectedSession,
     });
 
     render(<IncomingSessionConsentHost />);
     await waitFor(() => expect(getConnectionHistory()).toMatchObject([{
       sessionId: "session-1", peerDeviceId: "device-living-room",
-      role: "agent", startedAt: 10_000,
+      role: "agent", startedAt: 10_000, routeKind: "webrtc_direct",
     }]));
+    migration.resolve({
+      ok: true,
+      value: subscription({
+        events: [{
+          sequence: "3",
+          timestamp_ms: 11_000,
+          session_id: "session-1",
+          event: { kind: "route_changed", state: "connected", route: "webrtc_relay" },
+        }],
+      }),
+    });
+    await waitFor(() => expect(getConnectionHistory()).toMatchObject([{
+      sessionId: "session-1", role: "agent", startedAt: 10_000, routeKind: "webrtc_relay", routeUpdatedAt: 11_000,
+    }]));
+    expect(adapter.getRemoteSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("advances the event cursor and handles a separate consent while history identity is unavailable", async () => {
+    vi.useFakeTimers();
+    const historyLookup = deferred<{ ok: false; error: { message: string } }>();
+    const events = [
+      historyEvent("1", 1000, { kind: "route_changed", state: "connected", route: "webrtc_direct" }),
+      historyEvent("2", 1100, { kind: "media_changed", state: "streaming" }),
+      historyEvent("3", 1200, { kind: "session_closed" }),
+    ];
+    adapter.subscribeSessionEvents
+      .mockResolvedValueOnce({ ok: true, value: subscription({ events, next_after_sequence: "3", has_more: true }) })
+      .mockResolvedValueOnce({
+        ok: true,
+        value: subscription({
+          events: [{
+            ...historyEvent("4", 1300, { kind: "consent_requested", requested_scopes: ["screen.view"] }),
+            session_id: "session-2",
+          }],
+          next_after_sequence: "4",
+        }),
+      });
+    adapter.getRemoteSession
+      .mockReturnValueOnce(historyLookup.promise)
+      .mockResolvedValueOnce({ ok: true, value: makeSession({ session_id: "session-2", peer_device_id: "device-office" }) })
+      .mockResolvedValue({ ok: true, value: makeSession({ presentation_state: "closed", route_kind: "webrtc_relay" }) });
+
+    render(<IncomingSessionConsentHost />);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10); });
+    expect(adapter.subscribeSessionEvents).toHaveBeenLastCalledWith(expect.objectContaining({ after_sequence: "3" }));
+    expect(screen.getByText("device-office")).toBeInTheDocument();
+    expect(getConnectionHistory()).toEqual([]);
+
+    await act(async () => {
+      historyLookup.resolve({ ok: false, error: { message: "temporary IPC failure" } });
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    expect(getConnectionHistory()).toMatchObject([{
+      sessionId: "session-1", routeKind: "webrtc_direct", routeUpdatedAt: 1000,
+      startedAt: 1100, endedAt: 1200,
+    }]);
+    expect(adapter.getRemoteSession.mock.calls).toEqual([["session-1"], ["session-2"], ["session-1"]]);
+    expect(adapter.respondToConsent).not.toHaveBeenCalled();
   });
 
   afterEach(() => {
@@ -623,6 +798,41 @@ describe("IncomingSessionConsentHost", () => {
       wait_timeout_ms: 15_000,
     });
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  });
+
+  it("requires a local selection and sends only the exact application consent", async () => {
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+    try {
+      const session = makeSession();
+      adapter.subscribeSessionEvents.mockResolvedValueOnce({ ok: true, value: subscription() })
+        .mockImplementation(() => new Promise(() => undefined));
+      adapter.getRemoteSession.mockResolvedValue({ ok: true, value: session });
+      const id = "macos:application:0x1:321:45678";
+      adapter.listApplications.mockResolvedValueOnce({ ok: true, value: [{ id, title: "Fixture · Display" }] })
+        .mockResolvedValueOnce({ ok: true, value: [] });
+      adapter.approveApplication.mockResolvedValueOnce({ ok: false, error: { message: "所选应用已退出" } });
+      render(<IncomingSessionConsentHost />);
+      const choose = await screen.findByRole("checkbox", { name: "仅查看一个应用" });
+      expect(adapter.listApplications).not.toHaveBeenCalled();
+      await userEvent.click(choose);
+      const approve = screen.getByRole("button", { name: "同意本次连接" });
+      expect(approve).toBeDisabled();
+      expect(screen.queryByRole("checkbox", { name: "控制本机鼠标" })).toBeNull();
+      await userEvent.selectOptions(screen.getByRole("combobox"), await screen.findByRole("option", { name: "Fixture · Display" }));
+      await userEvent.click(approve);
+      expect(adapter.approveApplication).toHaveBeenCalledExactlyOnceWith(session, id);
+      expect(await screen.findByText("所选应用已退出")).toBeInTheDocument();
+      expect(adapter.respondToConsent).not.toHaveBeenCalled();
+      await userEvent.click(screen.getByRole("button", { name: "刷新应用列表" }));
+      await screen.findByText("此显示器上没有可共享的应用窗口。");
+      expect(approve).toBeDisabled();
+      adapter.respondToConsent.mockResolvedValueOnce({ ok: true, value: session });
+      await userEvent.click(screen.getByRole("button", { name: "拒绝" }));
+      expect(adapter.respondToConsent).toHaveBeenCalledExactlyOnceWith({
+        session_id: session.session_id, expected_policy_revision: session.policy_revision,
+        decision: "deny", approved_scopes: [],
+      });
+    } finally { platform.mockRestore(); }
   });
 
   it("keeps the current request visible when consent IPC fails", async () => {

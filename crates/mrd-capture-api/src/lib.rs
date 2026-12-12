@@ -9,6 +9,8 @@ use mrd_plugin_api::{CapabilityTable, CAPTURE};
 pub struct CaptureApi {
     pub list_sources: fn() -> Result<Vec<CaptureSource>>,
     #[cfg(target_os = "macos")]
+    pub list_applications: fn() -> Result<Vec<CaptureSource>>,
+    #[cfg(target_os = "macos")]
     pub open: fn(MacosSource) -> Result<Box<dyn MacosCapture>>,
     #[cfg(target_os = "macos")]
     pub source_bounds: fn(MacosSource) -> Result<MacosCaptureBounds>,
@@ -49,8 +51,17 @@ pub fn capture_api(backends: &BackendSource) -> Result<CaptureApi> {
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MacosSource {
-    Display { display_id: u32 },
-    Window { window_id: u32 },
+    Display {
+        display_id: u32,
+    },
+    Window {
+        window_id: u32,
+    },
+    Application {
+        display_id: u32,
+        pid: i32,
+        started_us: u64,
+    },
 }
 
 #[cfg(target_os = "macos")]

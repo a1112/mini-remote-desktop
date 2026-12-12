@@ -41,7 +41,7 @@ unsafe extern "C" fn create(config: *const CodecConfig, out: *mut *mut c_void) -
                 } else if c.bitrate == 0 {
                     OpenH264Encoder::new(w, h, c.fps)
                 } else {
-                    OpenH264Encoder::new_with_bitrate(w, h, c.fps, c.bitrate)
+                    OpenH264Encoder::new_for_desktop(w, h, c.fps, c.bitrate)
                 };
                 result.map(Codec::Encoder)
             }

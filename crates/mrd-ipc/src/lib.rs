@@ -10,6 +10,8 @@
 pub mod client;
 /// Binary render-proxy framing used between Rdesk and mrd-service.
 pub mod render_proxy;
+/// Versioned local status contract shared by the desktop and local consumers.
+pub mod status;
 /// Transport abstractions used by IPC client/server implementations.
 pub mod transport;
 pub mod workbench;
@@ -2151,6 +2153,16 @@ mod wire {
         PresentIncomingConsent(IncomingConsentPresentation),
         /// Record local attended consent for exact scopes and policy revision.
         RespondToConsent { response: ConsentResponse },
+        /// Application targets are visible only to the local macOS consent surface.
+        ListApplicationShareSources,
+        /// An older service must reject this operation rather than interpret it as full-screen consent.
+        ApproveApplicationView {
+            session_id: SessionId,
+            expected_policy_revision: DecimalU64,
+            expected_created_at_ms: u64,
+            expected_peer_key_id: String,
+            source_id: String,
+        },
         /// Enable unattended access under a non-secret local policy.
         EnableUnattendedAccess { policy: UnattendedAccessPolicy },
         /// Disable unattended access with optimistic policy concurrency.
@@ -2411,6 +2423,8 @@ mod wire {
                     | Self::SetSessionAudioMuted { .. }
                     | Self::RequestRemoteSession { .. }
                     | Self::RespondToConsent { .. }
+                    | Self::ApproveApplicationView { .. }
+                    | Self::ListApplicationShareSources
                     | Self::PresentIncomingConsent(_)
                     | Self::EnableUnattendedAccess { .. }
                     | Self::DisableUnattendedAccess { .. }

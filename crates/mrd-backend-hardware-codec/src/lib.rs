@@ -23,6 +23,9 @@ fn encoder(
     use mrd_encode_nvenc_av1::NvencAv1Encoder;
 
     match kind {
+        Encoder::AomAv1 if color == ColorMode::Full => Ok(Box::new(
+            mrd_codec_av1::Av1Encoder::new(width, height, fps, bitrate)?,
+        )),
         #[cfg(target_os = "macos")]
         Encoder::VideoToolboxH264 => Ok(Box::new(VideoToolboxH264Encoder::new_with_bitrate(
             width, height, fps, bitrate,
@@ -31,7 +34,7 @@ fn encoder(
         Encoder::VideoToolboxHevc => Ok(Box::new(VideoToolboxHevcEncoder::new_with_bitrate(
             width, height, fps, bitrate,
         )?)),
-        #[cfg(any(windows, target_os = "linux"))]
+        #[cfg(windows)]
         Encoder::NvencH264AgentCapture => Ok(Box::new(
             NvencH264Encoder::new_max_speed_with_bitrate_and_access_unit_limit(
                 width,
@@ -77,6 +80,9 @@ fn encoder(
 }
 
 fn decoder(id: &str) -> Result<Box<dyn VideoDecoder>, PipelineError> {
+    if id == "libaom_av1" {
+        return Ok(Box::new(mrd_codec_av1::Av1Decoder::new()?));
+    }
     #[cfg(target_os = "macos")]
     match id {
         "videotoolbox" => {

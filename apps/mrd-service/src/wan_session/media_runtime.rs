@@ -27,9 +27,11 @@ use mrd_ipc::{MediaProfile, MediaProfileNegotiation};
 use mrd_kernel::BackendDecoder;
 #[cfg(test)]
 use mrd_kernel::BackendEncoder;
+use mrd_pipeline_core::CapturedFrame;
 #[cfg(any(test, debug_assertions))]
 use mrd_pipeline_core::FramePixelFormat;
-use mrd_pipeline_core::{CapturedFrame, VideoDecoder, VideoEncoder};
+#[cfg(test)]
+use mrd_pipeline_core::{VideoDecoder, VideoEncoder};
 use mrd_proto::SessionId;
 use std::{sync::Arc, time::Duration};
 
@@ -102,20 +104,16 @@ pub(crate) async fn start_target_runtime(
     failure_context: WanMediaFailureContext,
     owned_cancellation: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<WanMediaActivationReceipt, WanMediaActivationError> {
-    let profile = install_runtime_metadata(
-        &app_state,
-        &authority,
-        WanMediaRuntimeRole::TargetSender,
-        "openh264_software",
-    )
-    .await
-    .map_err(|error| {
-        failure_context.record(TargetInstallDiagnostic::new(
-            DiagnosticStage::TargetMediaMetadata,
-            DiagnosticCode::GuardRejected,
-        ));
-        error
-    })?;
+    let profile =
+        install_runtime_metadata(&app_state, &authority, WanMediaRuntimeRole::TargetSender)
+            .await
+            .map_err(|error| {
+                failure_context.record(TargetInstallDiagnostic::new(
+                    DiagnosticStage::TargetMediaMetadata,
+                    DiagnosticCode::GuardRejected,
+                ));
+                error
+            })?;
     let session_id = authority.session_id().clone();
     let (receipt, ready) = WanMediaActivationReceipt::pending();
     let task_app_state = Arc::clone(&app_state);
@@ -178,7 +176,6 @@ pub(crate) async fn start_controller_runtime(
         &app_state,
         &authority,
         WanMediaRuntimeRole::ControllerReceiver,
-        "openh264_software",
     )
     .await?;
     let session_id = authority.session_id().clone();
@@ -221,13 +218,12 @@ async fn install_runtime_metadata(
     app_state: &Arc<AppState>,
     authority: &WanMediaAuthority,
     role: WanMediaRuntimeRole,
-    codec_backend: &str,
 ) -> Result<MediaProfile, WanMediaActivationError> {
     let profile = authority
         .approved_profile()
         .map(ipc_media_profile)
         .unwrap_or_else(default_wan_media_profile);
-    validate_h264_profile(&profile)?;
+    validate_native_profile(&profile)?;
 
     let inserted = app_state
         .media_pipelines
@@ -258,14 +254,6 @@ async fn install_runtime_metadata(
     );
     let mut pipelines = app_state.media_pipelines.lock().await;
     pipelines.set_active_media_profile(authority.session_id().clone(), &profile);
-    match role {
-        WanMediaRuntimeRole::TargetSender => {
-            pipelines.set_active_encoder(authority.session_id().clone(), codec_backend)
-        }
-        WanMediaRuntimeRole::ControllerReceiver => {
-            pipelines.set_active_decoder(authority.session_id().clone(), codec_backend)
-        }
-    }
     Ok(profile)
 }
 
@@ -278,6 +266,8 @@ async fn run_target_runtime(
     ready: &mut Option<WanMediaReadySender>,
     failure_context: &WanMediaFailureContext,
 ) -> Result<(), WanMediaRuntimeError> {
+    #[cfg(not(windows))]
+    let _ = failure_context;
     #[cfg(windows)]
     {
         #[cfg(any(test, debug_assertions))]
@@ -303,15 +293,14 @@ async fn run_target_runtime(
         test_synthetic_capture,
     )
     .await?;
-    let mut encoder = app_state
-        .backends
-        .encoder(
-            profile.width as usize,
-            profile.height as usize,
-            profile.fps,
-            profile.bitrate_mbps.saturating_mul(1_000_000),
-        )
-        .map_err(|_| WanMediaRuntimeError::Codec)?;
+    let (backend, mut encoder) =
+        crate::lan_discovery::granted_video_encoder(&app_state.backends, &profile)
+            .map_err(|_| WanMediaRuntimeError::Codec)?;
+    app_state
+        .media_pipelines
+        .lock()
+        .await
+        .set_active_encoder(authority.session_id().clone(), backend);
     let mut sequence = 0_u64;
     let frame_period = Duration::from_micros(1_000_000 / u64::from(profile.fps.max(1)));
     let mut pacing = tokio::time::interval(frame_period);
@@ -336,6 +325,15 @@ async fn run_target_runtime(
         encoder = next_encoder;
         let access_units = access_units?;
         for access_unit in access_units {
+            let actual_codec = match access_unit.codec {
+                mrd_pipeline_core::VideoCodec::H264 => "h264",
+                mrd_pipeline_core::VideoCodec::Hevc => "hevc",
+                mrd_pipeline_core::VideoCodec::Av1 => "av1",
+                _ => return Err(WanMediaRuntimeError::Codec),
+            };
+            if actual_codec != profile.codec {
+                return Err(WanMediaRuntimeError::Codec);
+            }
             if access_unit.bytes.is_empty() {
                 continue;
             }
@@ -347,7 +345,7 @@ async fn run_target_runtime(
                     sequence,
                     payload: access_unit.bytes,
                     video: Some(VideoEnvelopeMetadata {
-                        codec: "h264".to_owned(),
+                        codec: actual_codec.to_owned(),
                         timestamp_us: access_unit.timestamp_us,
                         keyframe: access_unit.is_keyframe,
                         width: profile.width,
@@ -487,10 +485,14 @@ async fn run_controller_runtime(
     mux: Arc<dyn TransportMuxPort>,
     ready: &mut Option<WanMediaReadySender>,
 ) -> Result<(), WanMediaRuntimeError> {
-    let mut decoder = app_state
-        .backends
-        .decoder()
-        .map_err(|_| WanMediaRuntimeError::Codec)?;
+    let (backend, mut decoder) =
+        crate::lan_discovery::granted_video_decoder(&app_state.backends, &profile)
+            .map_err(|_| WanMediaRuntimeError::Codec)?;
+    app_state
+        .media_pipelines
+        .lock()
+        .await
+        .set_active_decoder(authority.session_id().clone(), backend);
     let mut last_sequence = None;
     loop {
         let envelope = mux
@@ -505,7 +507,7 @@ async fn run_controller_runtime(
             return Err(WanMediaRuntimeError::Evidence);
         }
         let metadata = envelope.video.ok_or(WanMediaRuntimeError::Evidence)?;
-        if !metadata.codec.eq_ignore_ascii_case("h264")
+        if metadata.codec != profile.codec
             || metadata.width != profile.width
             || metadata.height != profile.height
         {
@@ -699,8 +701,33 @@ fn terminalize_background_failure(
     });
 }
 
-fn validate_h264_profile(profile: &MediaProfile) -> Result<(), WanMediaActivationError> {
-    if !profile.codec.eq_ignore_ascii_case("h264")
+pub(super) fn validate_native_profile(
+    profile: &MediaProfile,
+) -> Result<(), WanMediaActivationError> {
+    if !matches!(profile.codec.as_str(), "h264" | "hevc" | "av1")
+        || profile.bit_depth.is_some_and(|v| v != 8)
+        || profile.hdr_enabled == Some(true)
+        || profile
+            .chroma_subsampling
+            .as_deref()
+            .is_some_and(|s| s != "4:2:0")
+        || profile.pixel_format.as_deref().is_some_and(|s| s != "nv12")
+        || profile
+            .codec_profile
+            .as_deref()
+            .is_some_and(|s| match profile.codec.as_str() {
+                "h264" => !matches!(s, "baseline" | "main" | "high"),
+                _ => s != "main",
+            })
+        || profile
+            .color_pipeline
+            .as_deref()
+            .is_some_and(|s| s != "sdr8")
+        || profile.color_mode.as_deref().is_some_and(|s| s != "full")
+        || profile.width > 8192
+        || profile.height > 8192
+        || profile.fps > 240
+        || profile.bitrate_mbps > 1000
         || profile.width < 2
         || profile.height < 2
         || !profile.width.is_multiple_of(2)
@@ -713,7 +740,7 @@ fn validate_h264_profile(profile: &MediaProfile) -> Result<(), WanMediaActivatio
     Ok(())
 }
 
-fn default_wan_media_profile() -> MediaProfile {
+pub(super) fn default_wan_media_profile() -> MediaProfile {
     MediaProfile {
         width: DEFAULT_WAN_MEDIA_WIDTH,
         height: DEFAULT_WAN_MEDIA_HEIGHT,
@@ -735,6 +762,25 @@ fn now_unix_us() -> u64 {
 #[cfg(test)]
 mod capture_profile_tests {
     use super::*;
+
+    #[test]
+    fn native_wan_media_profile_accepts_concrete_sdr_codecs() {
+        let mut profile = default_wan_media_profile();
+        assert!(validate_native_profile(&profile).is_ok());
+        for (codec, supported) in [
+            ("hevc", true),
+            ("av1", true),
+            ("vvc", false),
+            ("auto", false),
+        ] {
+            profile.codec = codec.into();
+            assert_eq!(
+                validate_native_profile(&profile).is_ok(),
+                supported,
+                "{codec}"
+            );
+        }
+    }
 
     #[test]
     fn macos_pointer_profile_is_bound_to_the_actual_wan_capture() {

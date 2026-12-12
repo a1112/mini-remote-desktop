@@ -54,6 +54,7 @@ pub struct VerifiedIncomingAuthorizationRequest {
 
 #[derive(Debug, Clone)]
 struct AuthorizationRecord {
+    application_view: Option<mrd_ipc::CaptureSource>,
     #[cfg_attr(not(any(windows, target_os = "macos", test)), allow(dead_code))]
     instance_id: u64,
     #[cfg(any(windows, test))]
@@ -107,6 +108,7 @@ fn new_authorization_record(
 ) -> AuthorizationRecord {
     let (cancellation, _) = watch::channel(false);
     AuthorizationRecord {
+        application_view: None,
         instance_id,
         #[cfg(any(windows, test))]
         native_prompt_claimed: false,
@@ -626,7 +628,7 @@ impl SessionAuthorizationRegistry {
 
     /// Private aggregate identity. A reused public session ID is never the same
     /// authorization instance, even with a frozen clock or matching peer fields.
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub(crate) async fn product_audit_binding(
         &self,
         session_id: &SessionId,
@@ -679,6 +681,19 @@ impl SessionAuthorizationRegistry {
             .records
             .get(session_id)
             .map(|record| record.request.transport_kind.clone())
+    }
+
+    pub(crate) async fn application_view(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<mrd_ipc::CaptureSource> {
+        self.inner
+            .lock()
+            .await
+            .records
+            .get(session_id)?
+            .application_view
+            .clone()
     }
 
     pub async fn snapshot_at(
@@ -1080,7 +1095,7 @@ impl SessionAuthorizationRegistry {
                     || grant.policy_revision == record.snapshot.policy_revision.get()
             }
         };
-        let Some(route_kind) = remote_route_kind(&record.request.transport_kind) else {
+        let Some(request_route) = remote_route_kind(&record.request.transport_kind) else {
             return Err(failure(
                 RemoteReasonCode::PolicyChanged,
                 "verified grant uses an unsupported route constraint",
@@ -1102,12 +1117,14 @@ impl SessionAuthorizationRegistry {
                 "verified grant no longer matches the approved authorization",
             ));
         }
+        // The signed WAN grant binds the WebRTC workflow before ICE selects a pair.
+        let route_kind = (record.request.transport_kind != "webrtc_relay").then_some(request_route);
         record.grant = Some(grant.clone());
         record.snapshot.granted_scopes = grant.granted_scopes.clone();
         record.snapshot.policy_revision = DecimalU64::new(grant.policy_revision);
         record.snapshot.authorization_state = RemoteAuthorizationState::Granted;
         record.snapshot.route_state = RemoteRouteState::Connecting;
-        record.snapshot.route_kind = Some(route_kind);
+        record.snapshot.route_kind = route_kind;
         record.snapshot.presentation_state = RemotePresentationState::Connecting;
         record.snapshot.updated_at_ms = installed_at_ms;
         record.snapshot.authorization_expires_at_ms = Some(grant.expires_at_ms);
@@ -1127,7 +1144,7 @@ impl SessionAuthorizationRegistry {
             snapshot.session_id.clone(),
             RemoteSessionEvent::RouteChanged {
                 state: RemoteRouteState::Connecting,
-                route: Some(route_kind),
+                route: route_kind,
                 failure: None,
             },
         );
@@ -1161,6 +1178,26 @@ impl SessionAuthorizationRegistry {
         session_id: &SessionId,
         changed_at_ms: u64,
     ) -> Option<RemoteSessionSnapshot> {
+        self.mark_streaming_on_route(session_id, None, changed_at_ms)
+            .await
+    }
+
+    pub(crate) async fn mark_wan_streaming(
+        &self,
+        session_id: &SessionId,
+        verified_route: RemoteRouteKind,
+        changed_at_ms: u64,
+    ) -> Option<RemoteSessionSnapshot> {
+        self.mark_streaming_on_route(session_id, Some(verified_route), changed_at_ms)
+            .await
+    }
+
+    async fn mark_streaming_on_route(
+        &self,
+        session_id: &SessionId,
+        verified_wan_route: Option<RemoteRouteKind>,
+        changed_at_ms: u64,
+    ) -> Option<RemoteSessionSnapshot> {
         let mut inner = self.inner.lock().await;
         if expire_grant_locked(&mut inner, session_id, changed_at_ms) {
             let snapshot = inner
@@ -1175,39 +1212,51 @@ impl SessionAuthorizationRegistry {
         if record.snapshot.authorization_state != RemoteAuthorizationState::Granted {
             return None;
         }
-        let route_kind = remote_route_kind(&record.request.transport_kind)?;
-        if record.snapshot.route_state == RemoteRouteState::Connected
-            && record.snapshot.route_kind == Some(route_kind)
-            && record.snapshot.media_state == RemoteMediaState::Streaming
-            && record.snapshot.presentation_state == RemotePresentationState::Streaming
-        {
+        let route_kind = match (record.request.transport_kind.as_str(), verified_wan_route) {
+            (
+                "webrtc_relay",
+                Some(route @ (RemoteRouteKind::WebRtcDirect | RemoteRouteKind::WebRtcRelay)),
+            ) => Some(route),
+            ("webrtc_relay", None) => record.snapshot.route_kind,
+            (transport, None) => Some(remote_route_kind(transport)?),
+            _ => return None,
+        };
+        let route_changed = record.snapshot.route_state != RemoteRouteState::Connected
+            || record.snapshot.route_kind != route_kind;
+        let media_changed = record.snapshot.media_state != RemoteMediaState::Streaming
+            || record.snapshot.presentation_state != RemotePresentationState::Streaming;
+        if !route_changed && !media_changed {
             return Some(record.snapshot.clone());
         }
         record.snapshot.route_state = RemoteRouteState::Connected;
-        record.snapshot.route_kind = Some(route_kind);
+        record.snapshot.route_kind = route_kind;
         record.snapshot.media_state = RemoteMediaState::Streaming;
         record.snapshot.presentation_state = RemotePresentationState::Streaming;
         record.snapshot.updated_at_ms = changed_at_ms;
         let snapshot = record.snapshot.clone();
-        push_event(
-            &mut inner,
-            changed_at_ms,
-            session_id.clone(),
-            RemoteSessionEvent::RouteChanged {
-                state: RemoteRouteState::Connected,
-                route: Some(route_kind),
-                failure: None,
-            },
-        );
-        push_event(
-            &mut inner,
-            changed_at_ms,
-            session_id.clone(),
-            RemoteSessionEvent::MediaChanged {
-                state: RemoteMediaState::Streaming,
-                failure: None,
-            },
-        );
+        if route_changed {
+            push_event(
+                &mut inner,
+                changed_at_ms,
+                session_id.clone(),
+                RemoteSessionEvent::RouteChanged {
+                    state: RemoteRouteState::Connected,
+                    route: route_kind,
+                    failure: None,
+                },
+            );
+        }
+        if media_changed {
+            push_event(
+                &mut inner,
+                changed_at_ms,
+                session_id.clone(),
+                RemoteSessionEvent::MediaChanged {
+                    state: RemoteMediaState::Streaming,
+                    failure: None,
+                },
+            );
+        }
         drop(inner);
         self.changed.notify_waiters();
         Some(snapshot)
@@ -1502,8 +1551,23 @@ impl SessionAuthorizationRegistry {
 
     pub(crate) async fn respond_to_consent_for_instance_with_audit<F>(
         &self,
+        response: ConsentResponse,
+        expected_instance: Option<u64>,
+        decided_at_ms: u64,
+        audit: F,
+    ) -> Result<RemoteSessionSnapshot, ConsentResolutionError>
+    where
+        F: FnOnce(&RemoteSessionSnapshot, &ConsentResponse) -> bool,
+    {
+        self.resolve_local_consent(response, expected_instance, None, decided_at_ms, audit)
+            .await
+    }
+
+    pub(crate) async fn resolve_local_consent<F>(
+        &self,
         mut response: ConsentResponse,
         expected_instance: Option<u64>,
+        application_view: Option<mrd_ipc::CaptureSource>,
         decided_at_ms: u64,
         audit: F,
     ) -> Result<RemoteSessionSnapshot, ConsentResolutionError>
@@ -1602,6 +1666,26 @@ impl SessionAuthorizationRegistry {
             }
         };
 
+        if let Some(source) = application_view.as_ref() {
+            if expected_instance.is_none()
+                || source.platform != "macos"
+                || source.source_kind != "application"
+                || response.decision != ConsentDecision::Approve
+                || response.approved_scopes != [RemotePermissionScope::ScreenView]
+                || record.snapshot.role != mrd_ipc::RemoteSessionRole::Agent
+                || record.snapshot.access_mode != mrd_ipc::RemoteAccessMode::Attended
+                || record.snapshot.peer_device_id.0.starts_with("browser_")
+                || !matches!(
+                    record.request.transport_kind.as_str(),
+                    "quic" | "lan_quic" | "webrtc_relay"
+                )
+            {
+                return Err(ConsentResolutionError::Rejected(failure(
+                    RemoteReasonCode::ScopeDenied,
+                    "application sharing requires an attended native screen-view session",
+                )));
+            }
+        }
         if !audit(&record.snapshot, &response) {
             return Err(ConsentResolutionError::AuditUnavailable);
         }
@@ -1618,6 +1702,7 @@ impl SessionAuthorizationRegistry {
                 record.snapshot.updated_at_ms = decided_at_ms;
             }
             ConsentDecision::Approve => {
+                record.application_view = application_view;
                 record.snapshot.authorization_state = RemoteAuthorizationState::Authorizing;
                 record.snapshot.presentation_state = RemotePresentationState::Authenticating;
                 record.snapshot.granted_scopes = effective.expect("approved consent has scopes");
@@ -2197,7 +2282,6 @@ fn project_verified_route_evidence(
         || grant.policy_revision != record.snapshot.policy_revision.get()
         || grant.granted_scopes != record.snapshot.granted_scopes
         || grant.route_constraint != record.request.transport_kind
-        || grant.route_constraint != "quic"
         || grant
             .transport_fingerprint_sha256
             .iter()
@@ -2220,12 +2304,25 @@ fn project_verified_route_evidence(
             "route evidence peer key binding is invalid",
         ));
     }
-    if record.snapshot.route_kind != Some(RemoteRouteKind::LanQuic) {
-        return Err(failure(
-            RemoteReasonCode::PolicyChanged,
-            "route evidence selected route does not match the verified LAN grant",
-        ));
-    }
+    let selected_route = record.snapshot.route_kind;
+    let transport_fingerprint_sha256 = match (grant.route_constraint.as_str(), selected_route) {
+        ("quic", Some(RemoteRouteKind::LanQuic)) => Some(format!(
+            "sha256:{}",
+            hex_bytes(&grant.transport_fingerprint_sha256)
+        )),
+        // WAN grants carry a digest of the signed directory's TURN URLs.
+        // Leave the transport fingerprint empty for the selected ICE path.
+        (
+            "webrtc_relay",
+            None | Some(RemoteRouteKind::WebRtcDirect | RemoteRouteKind::WebRtcRelay),
+        ) => None,
+        _ => {
+            return Err(failure(
+                RemoteReasonCode::PolicyChanged,
+                "route evidence selected route does not match the verified session grant",
+            ));
+        }
+    };
 
     let candidate_state = match record.snapshot.route_state {
         RemoteRouteState::Idle => RouteCandidateState::NotTried,
@@ -2247,21 +2344,21 @@ fn project_verified_route_evidence(
     Ok(RouteEvidence {
         session_id: record.snapshot.session_id.clone(),
         route_state: record.snapshot.route_state,
-        selected_route: record.snapshot.route_kind,
+        selected_route,
         policy_revision: record.snapshot.policy_revision,
-        transport_fingerprint_sha256: Some(format!(
-            "sha256:{}",
-            hex_bytes(&grant.transport_fingerprint_sha256)
-        )),
-        candidates: vec![RouteCandidateEvidence {
-            route: RemoteRouteKind::LanQuic,
-            state: candidate_state,
-            started_at_ms: (candidate_state != RouteCandidateState::NotTried)
-                .then_some(grant.issued_at_ms),
-            completed_at_ms,
-            round_trip_ms: None,
-            failure: candidate_failure,
-        }],
+        transport_fingerprint_sha256,
+        candidates: selected_route
+            .map(|route| RouteCandidateEvidence {
+                route,
+                state: candidate_state,
+                started_at_ms: (candidate_state != RouteCandidateState::NotTried)
+                    .then_some(grant.issued_at_ms),
+                completed_at_ms,
+                round_trip_ms: None,
+                failure: candidate_failure,
+            })
+            .into_iter()
+            .collect(),
         observed_at_ms,
     })
 }
@@ -2889,6 +2986,84 @@ mod tests {
         request
     }
 
+    #[tokio::test]
+    async fn application_view_is_pinned_only_by_audited_view_only_consent_to_this_instance() {
+        let source = mrd_ipc::CaptureSource {
+            id: "macos:application:0x1:42:123".into(),
+            platform: "macos".into(),
+            source_kind: "application".into(),
+            title: "Fixture".into(),
+            class_name: "ScreenCaptureKitApplication".into(),
+            width: 640,
+            height: 360,
+            process_id: 42,
+            app_name: Some("Fixture".into()),
+            bundle_identifier: None,
+            preview_data_url: None,
+            preview_width: None,
+            preview_height: None,
+        };
+        for transport in ["quic", "webrtc_relay"] {
+            let registry = SessionAuthorizationRegistry::default();
+            let mut request = screen_and_pointer_request("app-instance");
+            request.transport_kind = transport.into();
+            let pending = registry.begin_verified_incoming(request).await.unwrap();
+            let (instance, _) = registry
+                .product_audit_binding(&pending.session_id)
+                .await
+                .unwrap();
+            let response = ConsentResponse {
+                session_id: pending.session_id.clone(),
+                decision: ConsentDecision::Approve,
+                approved_scopes: vec![RemotePermissionScope::ScreenView],
+                expected_policy_revision: pending.policy_revision,
+            };
+            let mut too_broad = response.clone();
+            too_broad
+                .approved_scopes
+                .push(RemotePermissionScope::InputPointer);
+            for (attempt, binding, audit_ok) in [
+                (response.clone(), None, true),
+                (response.clone(), Some(instance + 1), true),
+                (too_broad, Some(instance), true),
+                (response.clone(), Some(instance), false),
+            ] {
+                assert!(registry
+                    .resolve_local_consent(
+                        attempt,
+                        binding,
+                        Some(source.clone()),
+                        CREATED_AT_MS + 1,
+                        |_, _| audit_ok
+                    )
+                    .await
+                    .is_err());
+                assert!(registry
+                    .application_view(&pending.session_id)
+                    .await
+                    .is_none());
+            }
+            let consent = registry
+                .resolve_local_consent(
+                    response,
+                    Some(instance),
+                    Some(source.clone()),
+                    CREATED_AT_MS + 1,
+                    |_, _| true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(consent.granted_scopes, [RemotePermissionScope::ScreenView]);
+            assert_eq!(
+                registry
+                    .application_view(&pending.session_id)
+                    .await
+                    .as_ref(),
+                Some(&source)
+            );
+        }
+    }
+
     async fn assert_controller_grant_exceeding_ceiling_is_rejected(
         request: VerifiedIncomingAuthorizationRequest,
     ) {
@@ -3168,7 +3343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mark_streaming_preserves_the_verified_wan_route_kind() {
+    async fn wan_route_evidence_tracks_verified_direct_and_relay_paths() {
         let registry = SessionAuthorizationRegistry::default();
         let peer_public_key = [7; 32];
         let mut request = control_request("active-wan-control", &peer_public_key);
@@ -3184,19 +3359,67 @@ mod tests {
             .expect("bind WAN peer key");
         let mut grant = control_grant(&session_id);
         grant.route_constraint = "webrtc_relay".to_string();
-        registry
+        let connecting = registry
             .install_verified_grant(grant, CREATED_AT_MS + 2)
             .await
             .expect("install verified WAN grant");
+        assert_eq!(connecting.route_kind, None);
+        let pending = registry
+            .verified_route_evidence_at(&session_id, CREATED_AT_MS + 2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.selected_route, None);
+        assert!(pending.candidates.is_empty());
 
-        let streaming = registry
-            .mark_streaming(&session_id, CREATED_AT_MS + 3)
+        let direct = registry
+            .mark_wan_streaming(
+                &session_id,
+                RemoteRouteKind::WebRtcDirect,
+                CREATED_AT_MS + 3,
+            )
             .await
             .expect("mark WAN authorization streaming");
+        assert_eq!(direct.route_kind, Some(RemoteRouteKind::WebRtcDirect));
+        assert_eq!(direct.route_state, RemoteRouteState::Connected);
+        assert_eq!(direct.media_state, RemoteMediaState::Streaming);
+        let direct_evidence = registry
+            .verified_route_evidence_at(&session_id, CREATED_AT_MS + 3)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct_evidence.selected_route, direct.route_kind);
+        assert_eq!(
+            direct_evidence.candidates[0].route,
+            RemoteRouteKind::WebRtcDirect
+        );
+        assert_eq!(
+            direct_evidence.candidates[0].state,
+            RouteCandidateState::Connected
+        );
+        assert_eq!(direct_evidence.transport_fingerprint_sha256, None);
 
-        assert_eq!(streaming.route_kind, Some(RemoteRouteKind::WebRtcRelay));
-        assert_eq!(streaming.route_state, RemoteRouteState::Connected);
-        assert_eq!(streaming.media_state, RemoteMediaState::Streaming);
+        let relay = registry
+            .mark_wan_streaming(&session_id, RemoteRouteKind::WebRtcRelay, CREATED_AT_MS + 4)
+            .await
+            .unwrap();
+        let evidence = registry
+            .verified_route_evidence_at(&session_id, CREATED_AT_MS + 5)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(relay.route_kind, Some(RemoteRouteKind::WebRtcRelay));
+        assert_eq!(evidence.selected_route, relay.route_kind);
+        assert_eq!(evidence.candidates[0].route, RemoteRouteKind::WebRtcRelay);
+        assert_eq!(evidence.transport_fingerprint_sha256, None);
+        assert_eq!(
+            registry
+                .verified_route_evidence_at(&session_id, EXPIRES_AT_MS)
+                .await
+                .unwrap_err()
+                .code,
+            RemoteReasonCode::GrantExpired
+        );
     }
 
     #[tokio::test]

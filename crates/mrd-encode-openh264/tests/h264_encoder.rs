@@ -104,3 +104,68 @@ fn openh264_encoder_rejects_odd_dimensions_without_panicking() {
         .to_string()
         .contains("openh264 requires even frame dimensions"));
 }
+
+#[test]
+fn quiet_desktop_refresh_is_bounded_and_an_explicit_request_is_immediate() {
+    for advancing_clock in [true, false] {
+        let mut encoder = OpenH264Encoder::new_for_desktop(16, 16, 30, 8_000_000).unwrap();
+        let mut keyframes = Vec::new();
+        for index in 0..=150 {
+            if index == 123 {
+                encoder.request_keyframe();
+            }
+            let pts = if advancing_clock {
+                index * 1_000_000 / 30
+            } else {
+                0
+            };
+            let units = encoder.encode(&bgra_frame(pts, 80)).unwrap();
+            if units.iter().any(|au| au.is_keyframe) {
+                keyframes.push(index);
+            }
+        }
+        assert_eq!(keyframes, [0, 120, 123]);
+    }
+}
+
+#[test]
+fn desktop_above_thirty_fps_keeps_one_second_recovery() {
+    let mut encoder = OpenH264Encoder::new_for_desktop(16, 16, 60, 8_000_000).unwrap();
+    for index in 0..=60 {
+        let units = encoder
+            .encode(&bgra_frame(index * 1_000_000 / 60, 80))
+            .unwrap();
+        assert_eq!(units.iter().any(|au| au.is_keyframe), index % 60 == 0);
+    }
+}
+
+#[test]
+fn busy_content_after_a_quiet_desktop_brings_forward_recovery() {
+    let (w, h, fps) = (320, 240, 30);
+    let mut encoder = OpenH264Encoder::new_for_desktop(w, h, fps, 2_000_000).unwrap();
+    let mut frame =
+        CapturedFrame::from_cpu(w, h, FramePixelFormat::Nv12, 0, vec![128; w * h * 3 / 2]);
+    for index in 0..45 {
+        frame.timestamp_us = index * 1_000_000 / u64::from(fps);
+        let units = encoder.encode(&frame).unwrap();
+        assert_eq!(units.iter().any(|unit| unit.is_keyframe), index == 0);
+    }
+    let mut seed = 1u32;
+    for sample in &mut frame.data[..w * h] {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *sample = (seed >> 24) as u8;
+    }
+    let mut recovery = false;
+    for index in 45..50 {
+        frame.timestamp_us = index * 1_000_000 / u64::from(fps);
+        recovery |= encoder
+            .encode(&frame)
+            .unwrap()
+            .iter()
+            .any(|unit| unit.is_keyframe);
+    }
+    assert!(
+        recovery,
+        "a busy delta should restore the one-second refresh on the same encoder"
+    );
+}

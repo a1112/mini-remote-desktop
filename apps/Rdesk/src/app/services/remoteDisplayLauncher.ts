@@ -92,7 +92,6 @@ export async function launchRemoteDisplayForDevice(
   const sessionId =
     options?.sessionId ??
     createSessionId(targetIsLocal ? "local-display-test" : `p2p-${transportKind}`);
-  const lanRequestedProfile = options?.lanP2P ? options?.requestedProfile : undefined;
 
   if (!tauriRuntime) {
     if (!options?.localTest) {
@@ -132,7 +131,7 @@ export async function launchRemoteDisplayForDevice(
         sessionId,
         targetDeviceId,
         transportKind,
-        lanRequestedProfile,
+        options?.requestedProfile,
         options?.routePreference ?? (options?.lanP2P ? "lan" : "auto"),
       );
   const startedSessionId = targetIsLocal

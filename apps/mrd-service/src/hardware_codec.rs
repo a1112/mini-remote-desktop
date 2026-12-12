@@ -37,6 +37,36 @@ pub(crate) fn decoder(
     (api(source)?.decoder)(id)
 }
 
+pub(crate) fn probe_libaom_encoder(source: &BackendSource) -> Result<(), PipelineError> {
+    use mrd_pipeline_core::{CapturedFrame, FramePixelFormat, VideoCodec};
+    let mut encoder = encoder(
+        source,
+        Encoder::AomAv1,
+        64,
+        64,
+        30,
+        100_000,
+        ColorMode::Full,
+    )?;
+    let frame = CapturedFrame::from_cpu(
+        64,
+        64,
+        FramePixelFormat::Nv12,
+        0,
+        vec![128; 64 * 64 * 3 / 2],
+    );
+    if encoder
+        .encode(&frame)?
+        .iter()
+        .any(|u| u.codec == VideoCodec::Av1 && u.is_keyframe && !u.bytes.is_empty())
+    {
+        return Ok(());
+    }
+    Err(PipelineError::message(
+        "libaom did not produce an AV1 keyframe",
+    ))
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(crate) fn probe(source: &BackendSource, kind: Probe) -> Result<String, String> {
     let api = api(source).map_err(|error| error.to_string())?;

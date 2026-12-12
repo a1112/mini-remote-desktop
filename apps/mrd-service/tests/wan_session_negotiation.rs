@@ -517,6 +517,7 @@ async fn primary_peer_rtp_clock_uses_the_approved_video_frame_rate() {
                 // The backend signs the same target audience for both roles.
                 let access = relay_access(&session_id, "target-device").await;
                 let profile = WanMediaProfileV3 {
+                    decoder_codecs: Vec::new(),
                     width: 2560,
                     height: 1440,
                     fps,

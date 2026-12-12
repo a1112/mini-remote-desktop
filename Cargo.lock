@@ -3034,6 +3034,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
+name = "libaom-sys"
+version = "0.18.1+libaom.3.15.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fb571e6ba72de3f95bf11a86724aecb2e21a7aa396a205c84e65fb7ac1c842b"
+dependencies = [
+ "cmake",
+]
+
+[[package]]
 name = "libappindicator"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3378,6 +3387,7 @@ dependencies = [
 name = "mrd-backend-hardware-codec"
 version = "0.1.0"
 dependencies = [
+ "mrd-codec-av1",
  "mrd-codec-videotoolbox",
  "mrd-decode",
  "mrd-decode-nvdec",
@@ -3459,6 +3469,7 @@ version = "0.1.0"
 dependencies = [
  "core-foundation 0.9.4",
  "core-graphics 0.23.2",
+ "libc",
  "mrd-observability",
  "mrd-pipeline-core",
  "screencapturekit",
@@ -3503,9 +3514,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "mrd-codec-av1"
+version = "0.1.0"
+dependencies = [
+ "libaom-sys",
+ "mrd-pipeline-core",
+]
+
+[[package]]
+name = "mrd-codec-desktop"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "libc",
+ "mrd-codec-videotoolbox",
+ "mrd-encode-openh264",
+ "mrd-pipeline-core",
+ "mrd-transport-quic-quinn",
+ "openh264",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
 name = "mrd-codec-videotoolbox"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "mrd-observability",
  "mrd-pipeline-core",
  "serde_json",

@@ -1,6 +1,7 @@
 //! Linux headless machine owner. Graphical credentials belong to the login session.
 use crate::{
-    ipc_server::IpcServer, lan_discovery, security::linux_systemd as security, AppState, NoOpTray,
+    ipc_server::IpcServer, lan_discovery, security::linux_systemd as security, web_bridge,
+    AppState, NoOpTray,
 };
 use anyhow::{Context, Result};
 use mrd_proto::DeviceId;
@@ -36,13 +37,19 @@ pub(crate) async fn run() -> Result<()> {
     let public = crate::public_connection::spawn(state.clone()).await?;
     let core = IpcServer::new(state.clone());
     let management = IpcServer::new_management(state.clone());
+    let status = web_bridge::spawn_linux_status(core.clone()).await?;
+    let abort_status = status.as_ref().map(tokio::task::JoinHandle::abort_handle);
     let result = tokio::select! {
+        result = web_bridge::wait_for_task(status) => result.context("status API stopped"),
         result = core.run() => result.context("machine IPC stopped"),
         result = management.run() => result.context("management IPC stopped"),
         _ = terminate.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
         _ = crate::shutdown::wait_for_shutdown(&state) => Ok(()),
     };
+    if let Some(status) = abort_status {
+        status.abort();
+    }
     let mode = mrd_ipc::ShutdownMode::Graceful;
     let _ = state.shutdown.request(mode.clone());
     tokio::time::timeout(crate::shutdown::cleanup_timeout(&mode), async {

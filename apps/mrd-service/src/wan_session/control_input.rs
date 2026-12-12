@@ -44,13 +44,17 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{sync::Mutex, task::AbortHandle};
+use tokio::{
+    sync::{Mutex, OwnedMutexGuard},
+    task::AbortHandle,
+};
 
 const WAN_CONTROL_ACK_SIGNATURE_CONTEXT: &str = "MRD_WAN_CONTROL_ACK_V1";
 const WAN_CONTROL_ACK_MAX_WIRE_BYTES: usize = 4_096;
 const WAN_CONTROL_ACK_LIFETIME_MS: u64 = 2_000;
 const WAN_CONTROL_ACK_TIMEOUT: Duration = Duration::from_millis(750);
 const WAN_CONTROL_MAX_ACK_FRAMES: usize = 16;
+const WAN_CONTROL_ROUTE_CONTEXT: &[u8] = b"MRD_WAN_CONTROL_ROUTE_V1\0";
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct WanControlSenderKey {
@@ -60,23 +64,34 @@ struct WanControlSenderKey {
 }
 
 struct WanControlSenderState {
-    reliable_sequence: Arc<Mutex<u64>>,
-    realtime_sequence: Arc<Mutex<u64>>,
+    reliable_sequence: Arc<Mutex<WanControlSequence>>,
+    realtime_sequence: Arc<Mutex<WanControlSequence>>,
     next_event_id: AtomicU64,
     expires_at_ms: u64,
+}
+
+struct WanControlSequence {
+    generation: u64,
+    next: u64,
 }
 
 impl WanControlSenderState {
     fn new(expires_at_ms: u64) -> Self {
         Self {
-            reliable_sequence: Arc::new(Mutex::new(1)),
-            realtime_sequence: Arc::new(Mutex::new(1)),
+            reliable_sequence: Arc::new(Mutex::new(WanControlSequence {
+                generation: 0,
+                next: 1,
+            })),
+            realtime_sequence: Arc::new(Mutex::new(WanControlSequence {
+                generation: 0,
+                next: 1,
+            })),
             next_event_id: AtomicU64::new(1),
             expires_at_ms,
         }
     }
 
-    fn sequence_for(&self, lane: ControlInputLane) -> Arc<Mutex<u64>> {
+    fn sequence_for(&self, lane: ControlInputLane) -> Arc<Mutex<WanControlSequence>> {
         match lane {
             ControlInputLane::Reliable | ControlInputLane::Cleanup => {
                 Arc::clone(&self.reliable_sequence)
@@ -96,10 +111,83 @@ struct WanControlMuxBinding {
     mux: Arc<dyn TransportMuxPort>,
 }
 
+struct WanControlRoute {
+    generation: u64,
+    _commit_guard: Option<OwnedMutexGuard<()>>,
+}
+
+impl WanControlMuxBinding {
+    async fn lock_route(
+        &self,
+        app_state: &Arc<AppState>,
+        expected_generation: Option<u64>,
+    ) -> Result<WanControlRoute, RemoteFailure> {
+        let authority = &self.authority;
+        let session_id = authority.session_id();
+        let initial_generation = authority.generation();
+        let failover = app_state.relay_failover_coordinator();
+        #[cfg(any(test, debug_assertions))]
+        if failover.is_none()
+            && expected_generation.is_none_or(|expected| expected == initial_generation)
+        {
+            let route = self.mux.route_snapshot().await;
+            if route.kind == TransportRouteKind::TestMemory
+                && route.session_id == *session_id
+                && !route.closed
+            {
+                return Ok(WanControlRoute {
+                    generation: initial_generation,
+                    _commit_guard: None,
+                });
+            }
+        }
+
+        let failover = failover.ok_or_else(route_lost)?;
+        let peer = match authority.role() {
+            WanSessionRole::Controller => authority.target_device_id(),
+            WanSessionRole::Target => authority.controller_device_id(),
+        };
+        let generation = failover
+            .control_generation(session_id, authority.policy_revision(), peer, &self.mux)
+            .await
+            .filter(|generation| {
+                *generation >= initial_generation
+                    && expected_generation.is_none_or(|expected| expected == *generation)
+            })
+            .ok_or_else(route_lost)?;
+        let kind = if generation == initial_generation {
+            authority.expected_route_kind()
+        } else {
+            TransportRouteKind::WebRtcRelay
+        };
+        let guard = app_state
+            .webrtc_host
+            .lock_verified_control_mux(session_id, generation, kind, &self.mux)
+            .await
+            .map_err(|_| route_lost())?;
+        if failover
+            .control_generation(session_id, authority.policy_revision(), peer, &self.mux)
+            .await
+            != Some(generation)
+            || app_state
+                .control_input()
+                .lock()
+                .await
+                .session_is_migration_frozen(session_id)
+        {
+            return Err(route_lost());
+        }
+        Ok(WanControlRoute {
+            generation,
+            _commit_guard: Some(guard),
+        })
+    }
+}
+
 /// Process-owned bounded state for WAN control send, replay, and receiver ownership.
 pub(crate) struct WanControlInputRegistry {
     senders: HashMap<WanControlSenderKey, Arc<WanControlSenderState>>,
-    replays: HashMap<AuthenticatedControlReplayKey, AuthenticatedControlReplayState>,
+    replays: HashMap<(AuthenticatedControlReplayKey, u64), AuthenticatedControlReplayState>,
     receivers: HashMap<SessionId, (u64, AbortHandle)>,
     reserved_receivers: HashSet<(SessionId, u64)>,
     next_receiver_token: u64,
@@ -170,7 +258,8 @@ impl WanControlInputRegistry {
         self.reserved_receivers
             .retain(|(reserved, _)| reserved != session_id);
         self.senders.retain(|key, _| &key.session_id != session_id);
-        self.replays.retain(|key, _| key.session_id != session_id.0);
+        self.replays
+            .retain(|(key, _), _| key.session_id != session_id.0);
         self.bindings.remove(session_id);
     }
 }
@@ -207,7 +296,7 @@ impl ServiceWanControlInputPort {
     async fn resolve_binding(
         &self,
         session_id: &SessionId,
-    ) -> Result<(WanMediaAuthority, Arc<dyn TransportMuxPort>), RemoteFailure> {
+    ) -> Result<(WanControlMuxBinding, u64), RemoteFailure> {
         let app_state = self.app_state.upgrade().ok_or_else(route_lost)?;
         let installed_binding = {
             app_state
@@ -218,44 +307,29 @@ impl ServiceWanControlInputPort {
                 .get(session_id)
                 .cloned()
         };
-        if let Some(binding) = installed_binding {
-            let route = binding.mux.route_snapshot().await;
-            if route.session_id == *session_id
-                && !route.closed
-                && (route.kind == binding.authority.expected_route_kind()
-                    || cfg!(any(test, debug_assertions))
-                        && route.kind == TransportRouteKind::TestMemory)
-            {
-                if route.kind == TransportRouteKind::WebRtcDirect {
-                    let verified = app_state
-                        .webrtc_host
-                        .verified_media_mux(session_id, binding.authority.generation())
-                        .await
-                        .map_err(|_| route_lost())?;
-                    if !Arc::ptr_eq(&verified, &binding.mux) {
-                        return Err(route_lost());
-                    }
-                }
-                return Ok((binding.authority, binding.mux));
+        let binding = match installed_binding {
+            Some(binding) => binding,
+            None => {
+                let coordinator = app_state.wan_session_coordinator().ok_or_else(route_lost)?;
+                let state = coordinator
+                    .snapshot(session_id)
+                    .await
+                    .map_err(|_| route_lost())?;
+                let authority =
+                    WanMediaAuthority::from_streaming(&state).map_err(|_| route_lost())?;
+                let mux = app_state
+                    .webrtc_host
+                    .verified_media_mux(session_id, authority.generation())
+                    .await
+                    .map_err(|_| route_lost())?;
+                bind_verified_mux(&app_state, authority.clone(), Arc::clone(&mux))
+                    .await
+                    .map_err(|_| route_lost())?;
+                WanControlMuxBinding { authority, mux }
             }
-            return Err(route_lost());
-        }
-
-        let coordinator = app_state.wan_session_coordinator().ok_or_else(route_lost)?;
-        let state = coordinator
-            .snapshot(session_id)
-            .await
-            .map_err(|_| route_lost())?;
-        let authority = WanMediaAuthority::from_streaming(&state).map_err(|_| route_lost())?;
-        let mux = app_state
-            .webrtc_host
-            .verified_media_mux(session_id, authority.generation())
-            .await
-            .map_err(|_| route_lost())?;
-        bind_verified_mux(&app_state, authority.clone(), Arc::clone(&mux))
-            .await
-            .map_err(|_| route_lost())?;
-        Ok((authority, mux))
+        };
+        let generation = binding.lock_route(&app_state, None).await?.generation;
+        Ok((binding, generation))
     }
 
     async fn clear_session(&self, session_id: &SessionId) {
@@ -300,13 +374,12 @@ impl ServiceWanControlInputPort {
             sequence,
             event_id,
             event,
+            0,
         )
     }
 }
 
-/// Retain the mux only after media verified the grant and actual selected route.
-/// Native relay muxes keep their verified atomic replacement semantics. Direct
-/// muxes must remain the exact generation-zero host mux at every input use.
+/// Retain the original verified grant and stable mux. Each use checks the active generation.
 pub(crate) async fn bind_verified_mux(
     app_state: &Arc<AppState>,
     authority: WanMediaAuthority,
@@ -354,11 +427,11 @@ impl WanInputActivationPort for ServiceWanControlInputPort {
             .app_state
             .upgrade()
             .ok_or(WanMediaActivationError::StartupFailed)?;
-        let (resolved, mux) = self
+        let (binding, _) = self
             .resolve_binding(authority.session_id())
             .await
             .map_err(|_| WanMediaActivationError::StartupFailed)?;
-        if &resolved != authority {
+        if &binding.authority != authority {
             return Err(WanMediaActivationError::AuthorityChanged);
         }
         let now = now_ms();
@@ -395,10 +468,9 @@ impl WanInputActivationPort for ServiceWanControlInputPort {
         };
         let session_id = authority.session_id().clone();
         let task_app_state = Arc::clone(&app_state);
-        let task_authority = authority.clone();
         let task_session_id = session_id.clone();
         let task = tokio::spawn(async move {
-            run_target_receiver(Arc::clone(&task_app_state), task_authority, mux).await;
+            run_target_receiver(Arc::clone(&task_app_state), binding).await;
             crate::control_input::release_authenticated_input(&task_app_state, &task_session_id)
                 .await;
             task_app_state
@@ -459,7 +531,8 @@ pub async fn request_authenticated_wan_control_input(
     event: ControlInputEvent,
 ) -> Result<crate::control_input::ControlInputResult, RemoteFailure> {
     let port = ServiceWanControlInputPort::new(app_state);
-    let (authority, mux) = port.resolve_binding(session_id).await?;
+    let (binding, generation) = port.resolve_binding(session_id).await?;
+    let authority = &binding.authority;
     if authority.role() != WanSessionRole::Controller {
         return Err(control_failure(
             RemoteReasonCode::IdentityMismatch,
@@ -478,7 +551,7 @@ pub async fn request_authenticated_wan_control_input(
         != Some("webrtc_relay")
         || !authority_matches(
             app_state,
-            &authority,
+            authority,
             &authorization,
             WanSessionRole::Controller,
         )
@@ -492,8 +565,7 @@ pub async fn request_authenticated_wan_control_input(
     let mut event_count = 0_u32;
     let mut result_lane = authenticated_event_lane(&event);
     for control_event in events {
-        let result =
-            send_control_event(app_state, &authority, Arc::clone(&mux), control_event).await?;
+        let result = send_control_event(app_state, &binding, generation, control_event).await?;
         event_count = event_count.saturating_add(result.event_count);
         result_lane = if matches!(event, ControlInputEvent::ReleaseAll) {
             ControlInputLane::Cleanup
@@ -515,17 +587,32 @@ pub(crate) async fn clear_wan_control_input(app_state: &Arc<AppState>, session_i
 
 async fn send_control_event(
     app_state: &Arc<AppState>,
-    authority: &WanMediaAuthority,
-    mux: Arc<dyn TransportMuxPort>,
+    binding: &WanControlMuxBinding,
+    generation: u64,
     event: ControlEvent,
 ) -> Result<crate::control_input::ControlInputResult, RemoteFailure> {
+    let authority = &binding.authority;
     let lane = authenticated_event_lane(&ipc_event(&event)?);
     let sender = sender_state(app_state, authority).await?;
     let sequence_state = sender.sequence_for(lane);
     let mut sequence = sequence_state.lock_owned().await;
+    if sequence.generation > generation {
+        return Err(route_lost());
+    }
+    if sequence.generation < generation {
+        sequence.generation = generation;
+        // The stable mux still filters stale realtime sequence numbers. Skip the
+        // previous route's last possible in-flight sequence even if its ACK was lost.
+        sequence.next = if lane == ControlInputLane::Realtime {
+            sequence.next.saturating_add(1)
+        } else {
+            1
+        };
+    }
     let event_id = sender.next_event_id();
     let envelope = {
         let _security_guard = app_state.authorization_security_gate.lock().await;
+        let _route = binding.lock_route(app_state, Some(generation)).await?;
         let authorization = app_state
             .session_authorizations
             .active_control_authorization(authority.session_id(), now_ms())
@@ -555,9 +642,10 @@ async fn send_control_event(
             authority.controller_device_id().clone(),
             authority.target_device_id().clone(),
             scope,
-            *sequence,
+            sequence.next,
             event_id,
             event,
+            generation,
         )?
     };
     let transport_lane = transport_lane(lane);
@@ -572,22 +660,23 @@ async fn send_control_event(
     };
     let request_commitment = control_request_commitment(
         &envelope,
-        &envelope
-            .payload
-            .signing_bytes()
-            .map_err(|_| protocol_failure())?,
+        &control_signing_bytes(&envelope.payload, generation)?,
     );
     for attempt in 0..attempts {
-        let outcome = mux
-            .send(TransportEnvelope {
-                session_id: authority.session_id().clone(),
-                lane: transport_lane,
-                sequence: envelope.payload.sequence,
-                payload: encoded.clone(),
-                video: None,
-            })
-            .await
-            .map_err(|_| route_lost())?;
+        let outcome = {
+            let _route = binding.lock_route(app_state, Some(generation)).await?;
+            binding
+                .mux
+                .send(TransportEnvelope {
+                    session_id: authority.session_id().clone(),
+                    lane: transport_lane,
+                    sequence: envelope.payload.sequence,
+                    payload: encoded.clone(),
+                    video: None,
+                })
+                .await
+                .map_err(|_| route_lost())?
+        };
         match outcome {
             TransportSendOutcome::Enqueued | TransportSendOutcome::ReplacedStale => {}
             TransportSendOutcome::Backpressured if attempt + 1 < attempts => continue,
@@ -602,7 +691,7 @@ async fn send_control_event(
         match wait_for_ack(
             app_state,
             authority,
-            mux.as_ref(),
+            binding.mux.as_ref(),
             transport_lane,
             &envelope,
             request_commitment,
@@ -610,7 +699,9 @@ async fn send_control_event(
         .await
         {
             Ok(result) => {
-                *sequence = sequence.saturating_add(1);
+                // A previous ACK can arrive while the logical mux is already switching.
+                let _route = binding.lock_route(app_state, Some(generation)).await?;
+                sequence.next = sequence.next.saturating_add(1);
                 return Ok(result);
             }
             Err(failure)
@@ -652,35 +743,32 @@ async fn sender_state(
     Ok(sender)
 }
 
-async fn run_target_receiver(
-    app_state: Arc<AppState>,
-    authority: WanMediaAuthority,
-    mux: Arc<dyn TransportMuxPort>,
-) {
+async fn run_target_receiver(app_state: Arc<AppState>, binding: WanControlMuxBinding) {
     loop {
         let received = tokio::select! {
-            reliable = mux.recv(TransportLane::ControlReliable) => {
+            reliable = binding.mux.recv(TransportLane::ControlReliable) => {
                 reliable.map(|value| value.map(|envelope| (TransportLane::ControlReliable, envelope)))
             }
-            realtime = mux.recv(TransportLane::ControlRealtime) => {
+            realtime = binding.mux.recv(TransportLane::ControlRealtime) => {
                 realtime.map(|value| value.map(|envelope| (TransportLane::ControlRealtime, envelope)))
             }
         };
         let Ok(Some((lane, envelope))) = received else {
             break;
         };
-        if let Some(ack) = process_target_envelope(&app_state, &authority, lane, envelope).await {
-            let _ = mux.send(ack).await;
+        if let Some(ack) = process_target_envelope(&app_state, &binding, lane, envelope).await {
+            let _ = binding.mux.send(ack).await;
         }
     }
 }
 
 async fn process_target_envelope(
     app_state: &Arc<AppState>,
-    authority: &WanMediaAuthority,
+    binding: &WanControlMuxBinding,
     transport_lane_value: TransportLane,
     transport: TransportEnvelope,
 ) -> Option<TransportEnvelope> {
+    let authority = &binding.authority;
     if transport.session_id != *authority.session_id()
         || transport.lane != transport_lane_value
         || transport.video.is_some()
@@ -697,9 +785,10 @@ async fn process_target_envelope(
     {
         return None;
     }
-    let signing_bytes = envelope.payload.signing_bytes().ok()?;
-    let commitment = control_request_commitment(&envelope, &signing_bytes);
     let _security_guard = app_state.authorization_security_gate.lock().await;
+    let route = binding.lock_route(app_state, None).await.ok()?;
+    let signing_bytes = control_signing_bytes(&envelope.payload, route.generation).ok()?;
+    let commitment = control_request_commitment(&envelope, &signing_bytes);
     let validation = if app_state
         .session_authorizations
         .transport_kind(authority.session_id())
@@ -770,9 +859,10 @@ async fn process_target_envelope(
     };
     let replay_lane = AuthenticatedControlReplayLane::from_input_lane(input_lane);
     let mut registry = app_state.wan_control_inputs.lock().await;
-    registry
-        .replays
-        .retain(|_, replay| !replay.is_expired(received_at));
+    registry.replays.retain(|(key, generation), replay| {
+        !replay.is_expired(received_at) && (key != &replay_key || *generation == route.generation)
+    });
+    let replay_key = (replay_key, route.generation);
     if !registry.replays.contains_key(&replay_key)
         && registry.replays.len() >= CONTROL_INPUT_REPLAY_SESSION_LIMIT
     {
@@ -1024,14 +1114,19 @@ async fn wait_for_ack(
         {
             continue;
         }
-        return validate_ack(
-            app_state,
-            authority,
-            request,
-            request_commitment,
-            &received.payload,
-        )
-        .await;
+        if received.payload.is_empty() || received.payload.len() > WAN_CONTROL_ACK_MAX_WIRE_BYTES {
+            return Err(protocol_failure());
+        }
+        let ack: SignedWanControlAck =
+            serde_json::from_slice(&received.payload).map_err(|_| protocol_failure())?;
+        // Reliable sequence numbers restart after migration. A queued ACK for the
+        // retired route may have the same sequence but cannot answer this request.
+        if ack.payload.event_id != request.payload.event_id
+            || ack.payload.request_commitment != request_commitment
+        {
+            continue;
+        }
+        return validate_ack(app_state, authority, request, ack).await;
     }
     Err(protocol_failure())
 }
@@ -1040,13 +1135,8 @@ async fn validate_ack(
     app_state: &Arc<AppState>,
     authority: &WanMediaAuthority,
     request: &SignedControlEnvelopeV2,
-    request_commitment: [u8; 32],
-    bytes: &[u8],
+    ack: SignedWanControlAck,
 ) -> Result<crate::control_input::ControlInputResult, RemoteFailure> {
-    if bytes.is_empty() || bytes.len() > WAN_CONTROL_ACK_MAX_WIRE_BYTES {
-        return Err(protocol_failure());
-    }
-    let ack: SignedWanControlAck = serde_json::from_slice(bytes).map_err(|_| protocol_failure())?;
     let payload = &ack.payload;
     let now = now_ms();
     let _security_guard = app_state.authorization_security_gate.lock().await;
@@ -1066,8 +1156,6 @@ async fn validate_ack(
         || payload.source_key_id != request.payload.source_key_id
         || payload.target_key_id != request.payload.target_key_id
         || payload.sequence != request.payload.sequence
-        || payload.event_id != request.payload.event_id
-        || payload.request_commitment != request_commitment
         || payload.issued_at_ms > now.saturating_add(2_000)
         || payload.issued_at_ms > payload.expires_at_ms
         || now > payload.expires_at_ms
@@ -1121,6 +1209,7 @@ fn build_signed_envelope(
     sequence: u64,
     event_id: u64,
     event: ControlEvent,
+    generation: u64,
 ) -> Result<SignedControlEnvelopeV2, RemoteFailure> {
     let issued_at_ms = now_ms();
     let expires_at_ms = issued_at_ms
@@ -1153,7 +1242,7 @@ fn build_signed_envelope(
     let signature = identity
         .sign_context_bytes(
             CONTROL_ENVELOPE_SIGNATURE_CONTEXT,
-            &payload.signing_bytes().map_err(|_| protocol_failure())?,
+            &control_signing_bytes(&payload, generation)?,
         )
         .map_err(|_| identity_failure())?
         .try_into()
@@ -1166,6 +1255,22 @@ fn build_signed_envelope(
             .map_err(|_| identity_failure())?,
         signature,
     })
+}
+
+fn control_signing_bytes(
+    payload: &mrd_session::ControlEnvelopeV2,
+    generation: u64,
+) -> Result<Vec<u8>, RemoteFailure> {
+    let canonical = payload.signing_bytes().map_err(|_| protocol_failure())?;
+    if generation == 0 {
+        // Generation zero is also used by the existing browser and legacy peers.
+        return Ok(canonical);
+    }
+    let mut bound = Vec::with_capacity(WAN_CONTROL_ROUTE_CONTEXT.len() + 8 + canonical.len());
+    bound.extend_from_slice(WAN_CONTROL_ROUTE_CONTEXT);
+    bound.extend_from_slice(&generation.to_be_bytes());
+    bound.extend_from_slice(&canonical);
+    Ok(bound)
 }
 
 fn authority_matches(
@@ -1330,3 +1435,7 @@ fn route_lost() -> RemoteFailure {
 #[cfg(test)]
 #[path = "browser_direct_tests.rs"]
 mod browser_direct_tests;
+
+#[cfg(test)]
+#[path = "control_migration_tests.rs"]
+mod control_migration_tests;

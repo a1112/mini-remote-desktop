@@ -1405,6 +1405,27 @@ export async function ipcRespondToConsent(
   );
 }
 
+export async function ipcListApplicationShareSources(): Promise<AdapterResult<CaptureSource[]>> {
+  if (typeof window === 'undefined' || isBrowserContext()) {
+    return { ok: false, error: { code: 'E_NATIVE_ONLY', message: '请在被控 Mac 的 Rdesk 中选择应用。' } };
+  }
+  return invokeSecureRemoteContract({ type: 'ListApplicationShareSources' }, 'LocalCaptureSourceList', 'sources');
+}
+
+export async function ipcApproveApplicationView(
+  session: Pick<RemoteSessionSnapshot, 'session_id' | 'policy_revision' | 'created_at_ms' | 'peer_key_id'>,
+  sourceId: string
+): Promise<AdapterResult<RemoteSessionSnapshot>> {
+  if (typeof window === 'undefined' || isBrowserContext()) {
+    return { ok: false, error: { code: 'E_NATIVE_ONLY', message: '请在被控 Mac 的 Rdesk 中同意共享。' } };
+  }
+  return invokeSecureRemoteContract({
+    type: 'ApproveApplicationView', session_id: session.session_id,
+    expected_policy_revision: session.policy_revision, expected_created_at_ms: session.created_at_ms,
+    expected_peer_key_id: session.peer_key_id, source_id: sourceId,
+  }, 'ConsentRecorded', 'session');
+}
+
 /** Ask the installed Windows Agent to collect a local decision. This request carries no approval. */
 export async function ipcPresentIncomingConsent(
   sessionId: string,

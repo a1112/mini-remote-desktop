@@ -430,6 +430,31 @@ def test_request_identity_and_closed_wan_modes_fail_closed(
         assert response.headers["cache-control"] == "no-store, private"
 
 
+def test_automatic_codec_offer_keeps_canonical_order_and_limits_the_grant(device_sessions_api):
+    from app.services.device_sessions import _profile_within
+
+    api = device_sessions_api
+    payload = _request()
+    profile = dict(width=1280, height=720, fps=30, bitrate_mbps=8,
+                   codec="auto", decoder_codecs=["hevc", "av1"])
+    payload["requested_profile"] = profile
+    response = _create(api, payload=payload)
+    assert response.status_code == 200, response.text
+    offered = response.json()["request"]["requested_profile"]
+    assert response.json()["request_commitment"] == "6ee38fd50e07bc13c4e5d431ecacae5360041873be2d4f3379125b1adb8bf271"
+    assert list(offered)[:6] == list(profile)
+    assert offered["decoder_codecs"] == ["hevc", "av1"]
+    selected = {k: v for k, v in offered.items() if k != "decoder_codecs"}
+    selected["codec"] = "av1"
+    assert _profile_within(selected, offered)
+    assert not _profile_within({**selected, "codec": "h264"}, offered)
+    assert not _profile_within({**selected, "width": 1920}, offered)
+    assert not _profile_within(None, offered)
+    assert not _profile_within(offered, offered)
+    payload["requested_profile"] = {**profile, "decoder_codecs": ["av1", "av1"]}
+    assert _create(api, payload=payload).status_code == 400
+
+
 def test_only_exact_participants_can_reject_close_and_revoke_idempotently(
     device_sessions_api: DeviceSessionsAPI,
 ) -> None:
