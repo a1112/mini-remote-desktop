@@ -1,0 +1,11 @@
+{
+  "component": "capture",
+  "crate": "mrd-capture-winrt",
+  "backend": "winrt_window_shared",
+  "test_name": "perf_winrt_window_shared_texture_capture_reports_latency_distribution",
+  "test_target": "perf_capture",
+  "case_name": "capture.winrt_window_shared",
+  "requires_window_handle": true,
+  "sample_count": 60,
+  "threshold_file": "capture.json"
+}

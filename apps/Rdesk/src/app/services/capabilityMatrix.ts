@@ -151,7 +151,7 @@ const KNOWN_STATUS_BY_ID: Record<string, CapabilityStatus> = {
   "encode.nvenc_h264": "available",
   "encode.nvenc_hevc": "available",
   "encode.nvenc_hevc_main10": "available",
-  "encode.nvenc_av1": "unimplemented",
+  "encode.nvenc_av1": "available",
   "encode.openh264": "degraded",
   "encode.software_vvc": "unimplemented",
   "encode.vvc_software": "unimplemented",

@@ -50,6 +50,44 @@ pub(super) fn automatic_lan_media_profile(
         missing_profile_media_capabilities(profile, encoder_capabilities).is_empty()
             && missing_profile_receiver_media_capabilities(profile, decoder_capabilities).is_empty()
     };
+
+    // Automatic selection follows the low-latency speed policy. H.264 is
+    // generally the fastest hardware path, followed by HEVC, with AV1 kept
+    // as a negotiated fallback. Every hardware candidate still requires both
+    // an encoder and a decoder capability from the two peers.
+    let h264 = MediaProfile {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_mbps: 20,
+        codec: "h264".to_string(),
+        ..MediaProfile::default()
+    };
+    let hardware_h264_encoder = advertises_any(
+        encoder_capabilities,
+        &[
+            "encode.nvenc_h264",
+            "nvenc_h264",
+            "encode.videotoolbox_h264",
+            "videotoolbox_h264",
+        ],
+    );
+    let hardware_h264_decoder = advertises_any(
+        decoder_capabilities,
+        &[
+            "decode.nvdec",
+            "nvdec",
+            "decode.videotoolbox_h264",
+            "decode.videotoolbox",
+            "videotoolbox",
+            "decode.linux_h264",
+            "linux_h264",
+        ],
+    );
+    if hardware_h264_encoder && hardware_h264_decoder && can_use(&h264) {
+        return Ok(h264);
+    }
+
     let mut hevc = MediaProfile {
         width: 1920,
         height: 1080,
@@ -74,42 +112,34 @@ pub(super) fn automatic_lan_media_profile(
         return Ok(hevc);
     }
 
-    let mut h264 = MediaProfile::default();
-    if can_use(&h264) {
-        let hardware_h264_encoder = advertises_any(
-            encoder_capabilities,
-            &[
-                "encode.nvenc_h264",
-                "nvenc_h264",
-                "encode.videotoolbox_h264",
-                "videotoolbox_h264",
-            ],
-        );
-        let hardware_h264_decoder = advertises_any(
-            decoder_capabilities,
-            &[
-                "decode.nvdec",
-                "nvdec",
-                "decode.videotoolbox_h264",
-                "decode.videotoolbox",
-                "videotoolbox",
-                "decode.linux_h264",
-                "linux_h264",
-            ],
-        );
-        if hardware_h264_encoder && hardware_h264_decoder {
-            h264.width = 1920;
-            h264.height = 1080;
-            h264.fps = 60;
-            h264.bitrate_mbps = 20;
-            return Ok(h264);
-        }
-        return Ok(bounded_software_profile(h264));
+    // AV1 remains an explicit and negotiated hardware path. It is considered
+    // only after the mutually supported HEVC path, so enabling AV1 decode on
+    // one peer cannot force the other peer to encode AV1.
+    let mut av1 = MediaProfile {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_mbps: 20,
+        codec: "av1".to_string(),
+        ..MediaProfile::default()
+    };
+    apply_lan_media_profile_defaults(&mut av1);
+    let hardware_av1_encoder =
+        advertises_any(encoder_capabilities, &["encode.nvenc_av1", "nvenc_av1"]);
+    let hardware_av1_decoder =
+        advertises_any(decoder_capabilities, &["decode.nvdec_av1", "nvdec_av1"]);
+    if hardware_av1_encoder && hardware_av1_decoder && can_use(&av1) {
+        return Ok(av1);
+    }
+
+    let software_h264 = MediaProfile::default();
+    if can_use(&software_h264) {
+        return Ok(bounded_software_profile(software_h264));
     }
     if can_use(&hevc) {
         return Ok(bounded_software_profile(hevc));
     }
-    anyhow::bail!("LAN peers have no mutually available HEVC or H.264 path")
+    anyhow::bail!("LAN peers have no mutually available AV1, HEVC or H.264 path")
 }
 
 fn bounded_software_profile(mut profile: MediaProfile) -> MediaProfile {
@@ -523,6 +553,53 @@ mod automatic_profile_tests {
                 selected.fps
             ),
             ("hevc", 1920, 1080, 60)
+        );
+    }
+
+    #[test]
+    fn automatic_profile_prefers_hardware_h264_when_hevc_is_also_available() {
+        let encoder = [
+            "encode.nvenc_h264".to_string(),
+            "encode.nvenc_hevc".to_string(),
+            LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY.to_string(),
+        ];
+        let decoder = [
+            "decode.nvdec".to_string(),
+            "decode.nvdec_hevc".to_string(),
+            LAN_MEDIA_HEVC_MAIN_420_8BIT_CAPABILITY.to_string(),
+        ];
+        let selected = automatic_lan_media_profile(&encoder, &decoder).unwrap();
+        assert_eq!(
+            (
+                selected.codec.as_str(),
+                selected.width,
+                selected.height,
+                selected.fps,
+            ),
+            ("h264", 1920, 1080, 60)
+        );
+    }
+
+    #[test]
+    fn automatic_profile_uses_mutual_hardware_av1_after_hevc_is_unavailable() {
+        let encoder = [
+            "encode.nvenc_av1".to_string(),
+            LAN_MEDIA_AV1_MAIN_420_8BIT_CAPABILITY.to_string(),
+        ];
+        let decoder = [
+            "decode.nvdec_av1".to_string(),
+            LAN_MEDIA_AV1_MAIN_420_8BIT_CAPABILITY.to_string(),
+        ];
+        let selected = automatic_lan_media_profile(&encoder, &decoder).unwrap();
+        assert_eq!(
+            (
+                selected.codec.as_str(),
+                selected.codec_profile.as_deref(),
+                selected.width,
+                selected.height,
+                selected.fps,
+            ),
+            ("av1", Some("main"), 1920, 1080, 60)
         );
     }
 

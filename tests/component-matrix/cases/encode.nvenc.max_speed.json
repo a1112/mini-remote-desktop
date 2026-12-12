@@ -1,0 +1,10 @@
+{
+  "component": "encode",
+  "crate": "mrd-encode-nvenc",
+  "backend": "nvenc_max_speed",
+  "test_name": "perf_nvenc_encode_reports_latency_distribution",
+  "test_target": "perf_encode",
+  "case_name": "encode.nvenc.max_speed",
+  "sample_count": 120,
+  "threshold_file": "encode.nvenc.json"
+}

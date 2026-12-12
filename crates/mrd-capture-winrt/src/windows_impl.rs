@@ -44,7 +44,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{RedrawWindow, HMONITOR, RDW_ALLCHILDREN, RDW_INVALIDATE};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject};
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -54,8 +54,8 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetClientRect, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-    GWL_EXSTYLE, GWL_STYLE, WS_CHILD, WS_EX_TOOLWINDOW,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, GWL_EXSTYLE, GWL_STYLE, WS_CHILD, WS_EX_TOOLWINDOW,
 };
 
 // WinRT imports - use Graphics namespace not Win32
@@ -69,6 +69,7 @@ pub struct WinrtCapture {
     context: ID3D11DeviceContext,
     direct3d_device: Option<IDirect3DDevice>,
     item: Option<GraphicsCaptureItem>,
+    window_hwnd: Option<HWND>,
     frame_pool: Option<Direct3D11CaptureFramePool>,
     session: Option<GraphicsCaptureSession>,
     frame_event_rx: Option<Receiver<()>>,
@@ -262,7 +263,9 @@ impl WinrtCapture {
     pub fn from_window(hwnd: HWND) -> Result<Self, PipelineError> {
         let item = Self::create_item_for_window(hwnd)
             .map_err(|e| PipelineError::message(format!("create window item failed: {e}")))?;
-        Self::from_item(item)
+        let mut capture = Self::from_item(item)?;
+        capture.window_hwnd = Some(hwnd);
+        Ok(capture)
     }
 
     /// Create a new D3D11 shared-texture capture from a window handle.
@@ -311,6 +314,7 @@ impl WinrtCapture {
             context,
             direct3d_device: None,
             item: Some(item),
+            window_hwnd: None,
             frame_pool: None,
             session: None,
             frame_event_rx: None,
@@ -500,6 +504,14 @@ impl WinrtCapture {
         let item = self.item.as_ref().cloned().ok_or_else(|| {
             PipelineError::message("Cannot start capture: no capture item available")
         })?;
+        if let Some(hwnd) = self.window_hwnd {
+            validate_window_hwnd(hwnd.0 as isize)?;
+            if unsafe { IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() } {
+                return Err(PipelineError::message(
+                    "WinRT capture requires a visible, restored window for the first frame",
+                ));
+            }
+        }
         self.closed.store(false, Ordering::Relaxed);
 
         // Create Direct3D device for WinRT
@@ -539,6 +551,7 @@ impl WinrtCapture {
         configure_capture_session(&session)?;
 
         let (frame_event_tx, frame_event_rx) = sync_channel::<()>(1);
+        let closed_event_tx = frame_event_tx.clone();
         let frame_arrived_token = frame_pool
             .FrameArrived(
                 &TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |_, _| {
@@ -553,22 +566,30 @@ impl WinrtCapture {
             .Closed(
                 &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
                     closed.store(true, Ordering::Relaxed);
+                    let _ = closed_event_tx.try_send(());
                     Ok(())
                 }),
             )
             .map_err(|e| PipelineError::message(format!("register Closed failed: {e:?}")))?;
 
+        let start_result = session.StartCapture();
         self.frame_pool = Some(frame_pool);
         self.session = Some(session);
         self.frame_event_rx = Some(frame_event_rx);
         self.frame_arrived_token = Some(frame_arrived_token);
         self.closed_token = Some(closed_token);
 
-        // Start capture
-        if let Some(session) = &self.session {
-            session
-                .StartCapture()
-                .map_err(|e| PipelineError::message(format!("StartCapture failed: {e:?}")))?;
+        if let Err(error) = start_result {
+            self.stop()?;
+            return Err(PipelineError::message(format!(
+                "StartCapture failed: {error:?}"
+            )));
+        }
+        if let Some(hwnd) = self.window_hwnd {
+            // Give an idle window a chance to paint into the frame pool. Invalidate
+            // asynchronously so starting capture never waits for the app's UI thread.
+            let _ =
+                unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN) };
         }
 
         Ok(())
@@ -639,7 +660,7 @@ impl WinrtCapture {
             .ok_or_else(|| PipelineError::message("Capture not started - call start() first"))?;
 
         let deadline = Instant::now() + timeout;
-        let mut last_error: Option<String>;
+        let mut last_error: Option<String> = None;
 
         loop {
             if self.closed.load(Ordering::Relaxed) {
@@ -655,7 +676,9 @@ impl WinrtCapture {
                     last_error =
                         Some("WGC surface is resizing or all capture slots are leased".to_string());
                 }
-                Err(error) => last_error = Some(format!("{error:?}")),
+                Err(error) if error.code().is_err() => last_error = Some(format!("{error:?}")),
+                // The WinRT projection reports a null frame as an error with S_OK.
+                Err(_) => {}
             }
 
             if let Some(frame) = self.last_frame.as_ref() {

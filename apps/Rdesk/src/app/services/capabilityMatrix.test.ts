@@ -139,13 +139,13 @@ describe("buildCapabilitySnapshotFromEnvironment", () => {
     expect(capabilityOptionState(snapshot, "decoder", "videotoolbox")).toBe("selectable");
   });
 
-  it("does not mark unwired NVENC AV1 encode as available from legacy fallback", () => {
+  it("marks NVENC AV1 encode as available from the native hardware fallback", () => {
     const snapshot = buildCapabilitySnapshotFromEnvironment({
       ...windowsEnvironment,
       available_encoders: ["nvenc_av1"],
     });
 
-    expect(statusOf(snapshot, "encode.nvenc_av1")).toBe("unimplemented");
+    expect(statusOf(snapshot, "encode.nvenc_av1")).toBe("available");
   });
 
   it("does not expose unwired H.266/VVC software codec paths as selectable legacy capabilities", () => {

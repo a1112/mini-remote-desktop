@@ -5,6 +5,7 @@ param(
   [string]$Toolchain,
   [string]$OutputDir,
   [string]$WindowHwnd,
+  [switch]$AnimatedWindow,
   [ValidateSet('window', 'monitor')][string]$Source = 'window',
   [int]$MonitorIndex = 0,
   [ValidateSet('h264', 'hevc_main', 'hevc_main10', 'av1_main')][string]$Codec = 'h264',
@@ -15,6 +16,7 @@ param(
   [int]$Height = 360,
   [int]$Fps = 60,
   [int]$Bitrate = 4000000,
+  [ValidateScript({ $_ -gt 0 -and -not [double]::IsInfinity($_) })][double]$LatencyBudgetMs = 1.5,
   [int]$Mtu = 0,
   [ValidateRange(1, 1000000)][int]$QualityEvery = 30,
   [ValidateRange(0, 1000000)][int]$MinUpdateUs = 0,
@@ -35,7 +37,12 @@ param(
 $ErrorActionPreference = 'Stop'
 $matrixBitrates = @(20000000, 30000000, 40000000)
 $repo = (Resolve-Path -LiteralPath $RepoRoot).Path
-$effectiveWindowHwnd = if (-not [string]::IsNullOrWhiteSpace($WindowHwnd)) {
+if ($AnimatedWindow -and (-not [string]::IsNullOrWhiteSpace($WindowHwnd) -or (-not $Matrix -and $Source -ne 'window'))) {
+  throw '-AnimatedWindow selects its own window source. Use -WindowHwnd to measure an existing window.'
+}
+$effectiveWindowHwnd = if ($AnimatedWindow) {
+  $null
+} elseif (-not [string]::IsNullOrWhiteSpace($WindowHwnd)) {
   $WindowHwnd.Trim()
 } else {
   [Environment]::GetEnvironmentVariable('MRD_CAPTURE_WINDOW_HWND', 'Process')
@@ -47,7 +54,7 @@ if ($Matrix) {
   if (-not $PSBoundParameters.ContainsKey('Width')) { $Width = 0 }
   if (-not $PSBoundParameters.ContainsKey('Height')) { $Height = 0 }
   if (-not $PSBoundParameters.ContainsKey('Warmup')) { $Warmup = 30 }
-  if ([string]::IsNullOrWhiteSpace($effectiveWindowHwnd)) {
+  if (-not $AnimatedWindow -and [string]::IsNullOrWhiteSpace($effectiveWindowHwnd)) {
     if (-not ('MrdLoopback.Foreground' -as [type])) {
       Add-Type -Namespace MrdLoopback -Name Foreground -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();'
     }
@@ -55,9 +62,10 @@ if ($Matrix) {
     if ($effectiveWindowHwnd -eq '0') { throw 'No foreground window. Set -WindowHwnd to the visible window to measure.' }
   }
 }
-if (($Matrix -or $Source -eq 'window') -and [string]::IsNullOrWhiteSpace($effectiveWindowHwnd)) {
-  throw 'Set -WindowHwnd or MRD_CAPTURE_WINDOW_HWND to a visible Windows window handle'
+if (-not $AnimatedWindow -and ($Matrix -or $Source -eq 'window') -and [string]::IsNullOrWhiteSpace($effectiveWindowHwnd)) {
+  throw 'Set -WindowHwnd or MRD_CAPTURE_WINDOW_HWND to a visible Windows window handle, or use -AnimatedWindow'
 }
+if ($Memory -eq 'shared_both' -and -not $PSBoundParameters.ContainsKey('PresentMode')) { $PresentMode = 'blocking' }
 if ($MonitorIndex -lt 0) { throw 'MonitorIndex must be non-negative' }
 $monitorDevice = $null
 if ($Matrix -or ($Source -eq 'monitor' -and -not $PSBoundParameters.ContainsKey('MonitorIndex'))) {
@@ -119,6 +127,7 @@ function Invoke-LoopbackCase([string]$CaseSource, [int]$CaseBitrate, [string]$Ca
     MRD_WINDOWS_LOOPBACK_HEIGHT = $Height
     MRD_WINDOWS_LOOPBACK_FPS = $Fps
     MRD_WINDOWS_LOOPBACK_BITRATE = $CaseBitrate
+    MRD_WINDOWS_LOOPBACK_LATENCY_BUDGET_MS = $LatencyBudgetMs.ToString('R', [cultureinfo]::InvariantCulture)
     MRD_WINDOWS_LOOPBACK_MTU = $Mtu
     MRD_WINDOWS_LOOPBACK_QUALITY_EVERY = $QualityEvery
     MRD_WINDOWS_LOOPBACK_MIN_UPDATE_US = $MinUpdateUs
@@ -137,11 +146,22 @@ function Invoke-LoopbackCase([string]$CaseSource, [int]$CaseBitrate, [string]$Ca
   $saved = @{}
   $child = $null
   $gpuMonitor = $null
+  $stimulus = $null
+  $animatedSourceId = $null
   $samples = [Collections.Generic.List[object]]::new()
   $counterError = $null
   $stdout = Join-Path $CaseDir 'stdout.log'
   $stderr = Join-Path $CaseDir 'stderr.log'
   try {
+    if ($AnimatedWindow -and $CaseSource -eq 'window') {
+      . (Join-Path $PSScriptRoot 'windows_motion_stimulus.ps1')
+      $stimulusWidth = if ($Width -eq 0) { 640 } else { $Width }
+      $stimulusHeight = if ($Height -eq 0) { 360 } else { $Height }
+      $stimulus = Start-MotionStimulusWindow -Title 'MRD animated capture test' -Width $stimulusWidth -Height $stimulusHeight -HideConsole
+      $animatedSourceId = Resolve-ProcessWindowCaptureSourceId -Process $stimulus -TimeoutSecs 10
+      if (-not $animatedSourceId) { throw 'The animated capture window did not become visible' }
+      $environment.MRD_CAPTURE_WINDOW_HWND = $animatedSourceId
+    }
     foreach ($name in $environment.Keys) {
       $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
       [Environment]::SetEnvironmentVariable($name, [string]$environment[$name], 'Process')
@@ -198,7 +218,7 @@ function Invoke-LoopbackCase([string]$CaseSource, [int]$CaseBitrate, [string]$Ca
     foreach ($name in $saved.Keys) {
       [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')
     }
-    foreach ($process in @($child, $gpuMonitor)) {
+    foreach ($process in @($stimulus, $child, $gpuMonitor)) {
       if ($null -eq $process) { continue }
       if (-not $process.HasExited) {
         try { $process.Kill() } catch { if (-not $process.HasExited) { throw } }
@@ -209,20 +229,25 @@ function Invoke-LoopbackCase([string]$CaseSource, [int]$CaseBitrate, [string]$Ca
     $gpuStats = [ordered]@{ source = 'Windows GPU Engine counters for the test process'; error = $counterError; samples = $samples.ToArray() }
     [IO.File]::WriteAllText((Join-Path $CaseDir 'gpu-engines.json'), ($gpuStats | ConvertTo-Json -Depth 6))
   }
-  return $childExitCode
+  return [pscustomobject]@{ exit_code = $childExitCode; animated_source_id = $animatedSourceId }
 }
 
-function Assert-LoopbackReport($Report, [string]$CaseSource, [int]$CaseBitrate) {
+function Assert-LoopbackReport($Report, [string]$CaseSource, [int]$CaseBitrate, [string]$AnimatedSourceId) {
   if ($Report.passed -ne $true -or $Report.sample_frames -ne $Frames -or $Report.decoded_frames -ne $Frames) {
     throw "Incomplete run: decoded $($Report.decoded_frames) of $Frames measured frames"
   }
   if ($Report.bitrate_bps -ne $CaseBitrate -or $Report.memory_path -ne $Memory -or $Report.codec -ne $Codec -or $Report.source -ne $CaseSource) {
     throw 'Report does not match the requested bitrate, memory path, codec and source'
   }
+  if ($AnimatedSourceId -and ($Report.capture_source_id -ne $AnimatedSourceId -or
+      $Report.capture_policy.first_frame_ms -le 0 -or $Report.capture_policy.fresh_wgc_frames -lt 1)) {
+    throw 'The report did not capture the first frame and fresh frames from the animated HWND'
+  }
   if ($Report.actual_bitrate_mbps -le 0 -or $Report.width -le 0 -or $Report.height -le 0) {
     throw 'Missing measured bitrate or captured dimensions'
   }
-  if ($null -eq $Report.budget_met -or $Report.budget_ms -le 0 -or $null -eq $Report.frames_within_budget -or
+  if ($Report.budget_ms -ne $LatencyBudgetMs) { throw 'The reported latency budget does not match -LatencyBudgetMs' }
+  if ($null -eq $Report.budget_met -or $null -eq $Report.frames_within_budget -or
       $Report.frames_within_budget -lt 0 -or $Report.frames_within_budget -gt $Frames -or
       $Report.budget_met -ne ($Report.frames_within_budget -eq $Frames)) { throw 'Missing or inconsistent timing budget result' }
   $latency = if ($Memory -eq 'shared_both') { $Report.timing_ms.capture_request_to_present } else { $Report.timing_ms.capture_request_to_decode }
@@ -272,9 +297,10 @@ foreach ($caseSource in $caseSources) {
       if ($Matrix -and $binaryHash -ne (Get-FileHash -LiteralPath $TestBinary -Algorithm SHA256).Hash) {
         throw 'Test binary changed during the matrix'
       }
-      $childExitCode = Invoke-LoopbackCase $caseSource $caseBitrate $caseDir
+      $run = Invoke-LoopbackCase $caseSource $caseBitrate $caseDir
+      $childExitCode = $run.exit_code
       $report = Get-Content -LiteralPath (Join-Path $caseDir 'result.json') -Encoding UTF8 -Raw | ConvertFrom-Json
-      Assert-LoopbackReport $report $caseSource $caseBitrate
+      Assert-LoopbackReport $report $caseSource $caseBitrate $run.animated_source_id
       if ($null -ne $childExitCode -and $childExitCode -ne 0 -and ($ReportOnly -or $report.budget_met)) {
         throw "Loopback process exited with code $childExitCode. See $caseDir/stderr.log"
       }
@@ -285,6 +311,7 @@ foreach ($caseSource in $caseSources) {
     $timing = if ($Memory -eq 'shared_both') { $report.timing_ms.capture_request_to_present } else { $report.timing_ms.capture_request_to_decode }
     $rows.Add([pscustomobject][ordered]@{
       source = $caseSource
+      capture_source_id = $report.capture_source_id
       bitrate_bps = $caseBitrate
       passed = ($null -eq $failure)
       error = $failure
@@ -338,6 +365,7 @@ if ($Matrix) {
     memory_path = $Memory
     direct_shared_encode_requested = $useDirect
     present_mode = $PresentMode
+    latency_budget_ms = $LatencyBudgetMs
     width_limit = $Width
     height_limit = $Height
     fps = $Fps

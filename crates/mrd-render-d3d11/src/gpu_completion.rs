@@ -15,6 +15,7 @@ use windows::{
 };
 
 const MAX_PENDING: usize = 8;
+pub(super) const COMPLETION_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct Pending {
     query: ID3D11Query,
@@ -34,6 +35,19 @@ struct State {
     wake: Condvar,
     count: AtomicUsize,
     failed: AtomicBool,
+}
+
+impl State {
+    fn retire_one(&self, reusable: Option<ID3D11Query>) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(query) = reusable {
+            if !queue.stopping && queue.reusable.len() < MAX_PENDING {
+                queue.reusable.push(query);
+            }
+        }
+        self.count.fetch_sub(1, Ordering::AcqRel);
+        self.wake.notify_all();
+    }
 }
 
 pub(super) struct GpuCompletionTracker {
@@ -80,7 +94,7 @@ impl GpuCompletionTracker {
                         pending
                     };
                     let started = Instant::now();
-                    loop {
+                    let reusable = loop {
                         let mut done = BOOL(0);
                         let result = unsafe {
                             context.GetData(
@@ -91,16 +105,12 @@ impl GpuCompletionTracker {
                             )
                         };
                         if result.is_ok() && done.as_bool() {
-                            let mut queue = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
-                            if !queue.stopping && queue.reusable.len() < MAX_PENDING {
-                                queue.reusable.push(pending.query.clone());
-                            }
-                            break;
+                            break Some(pending.query.clone());
                         }
                         if unsafe { device.GetDeviceRemovedReason() }.is_err() {
-                            break;
+                            break None;
                         }
-                        if started.elapsed() >= Duration::from_secs(2) {
+                        if started.elapsed() >= COMPLETION_TIMEOUT {
                             // Stop accepting frames, but keep the bounded pending
                             // leases alive until completion/device removal. Drop
                             // never waits on a stalled GPU or reuses live storage.
@@ -109,9 +119,9 @@ impl GpuCompletionTracker {
                         } else {
                             std::thread::sleep(Duration::from_millis(1));
                         }
-                    }
+                    };
                     drop(pending);
-                    worker.count.fetch_sub(1, Ordering::AcqRel);
+                    worker.retire_one(reusable);
                 }
             })
             .map_err(|error| {
@@ -130,6 +140,25 @@ impl GpuCompletionTracker {
             ));
         }
         Ok(self.state.count.load(Ordering::Acquire) < MAX_PENDING)
+    }
+
+    pub(super) fn wait_for_capacity(&self, timeout: Duration) -> Result<(), RenderError> {
+        let queue = self.state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let (_queue, _) = self
+            .state
+            .wake
+            .wait_timeout_while(queue, timeout, |_| {
+                self.state.count.load(Ordering::Acquire) >= MAX_PENDING
+                    && !self.state.failed.load(Ordering::Acquire)
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        if self.can_submit()? {
+            Ok(())
+        } else {
+            Err(RenderError::Message(
+                "D3D11 timed out waiting for a shared frame read to complete".into(),
+            ))
+        }
     }
 
     pub(super) fn acquire_query(&self, device: &ID3D11Device) -> Result<ID3D11Query, RenderError> {
@@ -248,7 +277,7 @@ mod tests {
             renderer.context.Flush();
         }
         let deadline = Instant::now() + Duration::from_secs(2);
-        while Arc::strong_count(&owner) != 1 && Instant::now() < deadline {
+        while tracker.state.count.load(Ordering::Acquire) != 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(Arc::strong_count(&owner), 1);
@@ -274,5 +303,22 @@ mod tests {
         let error = tracker.can_submit().unwrap_err().to_string();
         assert!(error.contains("timed out"));
         assert!(error.contains("retained"));
+    }
+
+    #[test]
+    fn blocking_admission_waits_for_space_in_the_retirement_queue() {
+        let tracker = GpuCompletionTracker {
+            state: Arc::new(State::default()),
+        };
+        tracker.state.count.store(MAX_PENDING, Ordering::Release);
+        assert!(tracker.wait_for_capacity(Duration::ZERO).is_err());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(10));
+                tracker.state.retire_one(None);
+            });
+            tracker.wait_for_capacity(Duration::from_secs(1)).unwrap();
+        });
+        assert!(tracker.can_submit().unwrap());
     }
 }

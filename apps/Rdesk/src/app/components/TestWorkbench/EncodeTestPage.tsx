@@ -333,7 +333,7 @@ export function EncodeTestPage() {
     if (!selectedOption || !selectedAvailable) {
       setStartError(
         selectedEncoder === "nvenc_av1"
-          ? "当前 GPU/驱动未暴露 NVENC AV1 编码能力。RTX 30 系通常支持 AV1 解码，但不支持 AV1 NVENC 编码。"
+          ? "当前 GPU/驱动未暴露 NVENC AV1 编码能力。"
           : "当前环境未暴露所选编码器能力。"
       );
       return;

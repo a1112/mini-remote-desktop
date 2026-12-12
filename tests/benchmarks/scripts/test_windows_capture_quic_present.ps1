@@ -45,9 +45,15 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
   # Exercise the actual matrix and report validation, with a completed process in
   # place of the GPU binary. No desktop capture or encoder is started by this test.
   $caseInvocations = [Collections.Generic.List[object]]::new()
+  $motionWindow = [pscustomobject]@{ HasExited = $false; MainWindowHandle = [IntPtr]42 }
+  $motionWindow | Add-Member ScriptMethod Refresh { }
+  $motionWindow | Add-Member ScriptMethod Kill { $this.HasExited = $true }
+  $motionWindow | Add-Member ScriptMethod WaitForExit { $true }
+  $motionWindow | Add-Member ScriptMethod Dispose { }
   function Start-Process {
     param($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle, [switch]$PassThru,
       $RedirectStandardOutput, $RedirectStandardError)
+    if ($ArgumentList -contains '-EncodedCommand') { return $motionWindow }
     $process = [pscustomobject]@{ HasExited = $true; ExitCode = 0 }
     $process | Add-Member ScriptMethod Refresh { }
     $process | Add-Member ScriptMethod Dispose { }
@@ -66,13 +72,20 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
       warmup = [int]$env:MRD_WINDOWS_LOOPBACK_WARMUP
       direct = [int]$env:MRD_WINDOWS_LOOPBACK_DIRECT_SHARED_ENCODE
       hwnd = $env:MRD_CAPTURE_WINDOW_HWND
+      blocking = $env:MRD_D3D11_RENDER_PRESENT_BLOCKING -eq 'true'
+      latency_budget = $env:MRD_WINDOWS_LOOPBACK_LATENCY_BUDGET_MS
       monitor = $env:MRD_WINDOWS_LOOPBACK_MONITOR_DEVICE
     })
+    $budget = 1.5
+    if ($env:MRD_WINDOWS_LOOPBACK_LATENCY_BUDGET_MS -and $fixtureFault -ne 'wrong-budget') {
+      $budget = [double]::Parse($env:MRD_WINDOWS_LOOPBACK_LATENCY_BUDGET_MS, [cultureinfo]::InvariantCulture)
+    }
     @{
       passed = $true
       budget_met = $false
-      budget_ms = 1.5
+      budget_ms = $budget
       source = $env:MRD_WINDOWS_LOOPBACK_SOURCE
+      capture_source_id = $env:MRD_CAPTURE_WINDOW_HWND
       memory_path = $env:MRD_WINDOWS_LOOPBACK_MEMORY
       codec = $env:MRD_WINDOWS_LOOPBACK_CODEC
       bitrate_bps = [int]$env:MRD_WINDOWS_LOOPBACK_BITRATE
@@ -84,6 +97,7 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
       presented_frames = $p
       skipped_present_frames = $n - $p
       frames_within_budget = 0
+      capture_policy = @{ first_frame_ms = 10; fresh_wgc_frames = $n }
       quality = @{
         sample_count = $q; source_sample_count = $q; decoded_sample_count = $q
         psnr_db_p50 = 35; pooled_psnr_db = 34.7; ssim_p50 = 0.98
@@ -130,10 +144,25 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     foreach ($case in $matrix.cases) {
       Assert-True (Test-Path -LiteralPath (Join-Path $matrixDir $case.report)) "Missing per-case report"
     }
-    foreach ($fixtureFault in @('quality', 'present', 'quic', 'datagram', 'budget')) {
+    $animated = @{
+      RepoRoot = $common.RepoRoot
+      TestBinary = $common.TestBinary
+      OutputDir = Join-Path $testRoot 'animated'
+      AnimatedWindow = $true
+      Memory = 'shared_both'
+      LatencyBudgetMs = 3
+      ReportOnly = $true
+    }
+    & $scriptPath @animated | Out-Null
+    $animatedCase = $caseInvocations[$caseInvocations.Count - 1]
+    Assert-True ($animatedCase.hwnd -eq 'windows:window:0x2A') "Animated capture must use its own HWND"
+    Assert-True ($animatedCase.blocking) "Shared texture loopback should wait for Present by default"
+    Assert-True ($animatedCase.latency_budget -eq '3') "The requested latency budget must reach the binary"
+    Assert-True ($motionWindow.HasExited) "The animated source must be stopped when the test finishes"
+    foreach ($fixtureFault in @('quality', 'present', 'quic', 'datagram', 'wrong-budget', 'budget')) {
       $failedAsExpected = $false
       try {
-        & $scriptPath @common -OutputDir (Join-Path $testRoot $fixtureFault) -Memory shared_both -DisableDirectSharedEncode -ReportOnly:($fixtureFault -ne 'budget') | Out-Null
+        & $scriptPath @common -OutputDir (Join-Path $testRoot $fixtureFault) -Memory shared_both -DisableDirectSharedEncode -LatencyBudgetMs 3 -ReportOnly:($fixtureFault -ne 'budget') | Out-Null
       } catch {
         $failedAsExpected = $_.Exception.Message -match 'incomplete|latency budget'
       }

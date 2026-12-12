@@ -357,6 +357,13 @@ fn run_loopback() -> Result<()> {
     let warmup = parse_env_usize("MRD_WINDOWS_LOOPBACK_WARMUP", DEFAULT_WARMUP)?;
     let frames = parse_env_usize("MRD_WINDOWS_LOOPBACK_FRAMES", DEFAULT_FRAMES)?;
     let mtu = parse_env_usize("MRD_WINDOWS_LOOPBACK_MTU", 0)?;
+    let latency_budget_ms = env::var("MRD_WINDOWS_LOOPBACK_LATENCY_BUDGET_MS")
+        .map_or(Ok(DEFAULT_BUDGET_MS), |value| value.parse::<f64>())
+        .context("parse MRD_WINDOWS_LOOPBACK_LATENCY_BUDGET_MS")?;
+    ensure!(
+        latency_budget_ms.is_finite() && latency_budget_ms > 0.0,
+        "latency budget must be finite and positive"
+    );
     let quality_every = parse_env_usize("MRD_WINDOWS_LOOPBACK_QUALITY_EVERY", 30)?.max(1);
     ensure!(
         ((width == 0 && height == 0) || (width >= 2 && height >= 2)) && fps > 0 && frames > 0,
@@ -391,11 +398,17 @@ fn run_loopback() -> Result<()> {
     if width != 0 {
         capture.set_target_dimensions(width, height);
     }
-    capture.start().context("start WinRT window capture")?;
+    let capture_started = Instant::now();
+    capture.start().context("start WinRT capture")?;
 
-    let first_frame = capture
-        .capture_frame_with_timeout(Duration::from_secs(3))
+    let (first_frame, first_frame_fresh) = capture
+        .capture_frame_with_freshness(Duration::from_secs(3))
         .context("obtain the first WGC surface for codec configuration")?;
+    let first_frame_ms = ms(capture_started.elapsed());
+    ensure!(
+        first_frame_fresh,
+        "first WGC frame must come from the frame pool"
+    );
     let encode_width = first_frame.width;
     let encode_height = first_frame.height;
     drop(first_frame);
@@ -631,7 +644,7 @@ fn run_loopback() -> Result<()> {
                         measured.fresh_present.push(elapsed);
                     }
                     measured.render.push(ms(time - decoded_at));
-                    measured.within_budget += usize::from(elapsed <= DEFAULT_BUDGET_MS);
+                    measured.within_budget += usize::from(elapsed <= latency_budget_ms);
                 } else {
                     *measured
                         .skips
@@ -648,7 +661,7 @@ fn run_loopback() -> Result<()> {
                 measured.draw.extend(snapshot.last_render_draw_present_ms);
             } else {
                 measured.within_budget +=
-                    usize::from(ms(decoded_at - input.requested) <= DEFAULT_BUDGET_MS);
+                    usize::from(ms(decoded_at - input.requested) <= latency_budget_ms);
             }
         }
     }
@@ -688,7 +701,7 @@ fn run_loopback() -> Result<()> {
     };
     let mut report = report_metadata(memory, source);
     let counters = json!({
-        "passed": passed, "budget_met": budget_met, "budget_ms": DEFAULT_BUDGET_MS,
+        "passed": passed, "budget_met": budget_met, "budget_ms": latency_budget_ms,
         "budget_boundary": if present_target.is_some() {"capture request to D3D11 Present API"} else {"capture request to NVDEC decode completion"},
         "capture_backend": "wgc", "capture_source_id": capture_source_id,
         "codec": codec.name, "width": encode_width, "height": encode_height,
@@ -703,7 +716,7 @@ fn run_loopback() -> Result<()> {
         "measured_fps": decoded_frames as f64 / seconds,
         "frames_within_budget": measured.within_budget, "late_or_missing_frames": frames - measured.within_budget,
         "capture_policy": {"request":"paced WGC dequeue with cached-frame reuse on idle desktop",
-            "fresh_wgc_frames":measured.fresh, "reused_frames":frames-measured.fresh},
+            "first_frame_ms":first_frame_ms, "fresh_wgc_frames":measured.fresh, "reused_frames":frames-measured.fresh},
         "shared_encoder_input": shared_after.map(|after| json!({
             "direct_frames":after.direct_frames - shared_before.as_ref().map_or(0, |s| s.direct_frames),
             "copied_frames":after.copied_frames - shared_before.as_ref().map_or(0, |s| s.copied_frames),
@@ -722,6 +735,7 @@ fn run_loopback() -> Result<()> {
         "encode": describe(&measured.encode), "network": describe(&measured.network), "decode": describe(&measured.decode),
         "render_present":describe(&measured.render), "shared_resource":describe(&measured.resource), "draw_present":describe(&measured.draw),
         "capture_request_to_decode": describe(&measured.request_to_decode), "capture_request_to_present": describe(&measured.present),
+        "capture_request_to_present_samples": measured.present,
         "fresh_capture_request_to_present": describe(&measured.fresh_present),
     });
     report["quality"] = json!(quality);

@@ -1438,7 +1438,7 @@ impl D3d11Renderer {
         }
 
         let draw_started = std::time::Instant::now();
-        let submitted = self.submit_frame_read(frame, |context| unsafe {
+        let submitted = self.submit_frame_read(frame, present_mode, |context| unsafe {
             if frame.width == surface_width as usize && frame.height == surface_height as usize {
                 context.CopyResource(&target_resource, &source_resource);
             } else {
@@ -1673,7 +1673,7 @@ impl D3d11Renderer {
         let empty_srvs: [Option<ID3D11ShaderResourceView>; 2] = [None, None];
 
         let draw_started = std::time::Instant::now();
-        let submitted = self.submit_frame_read(frame, |context| unsafe {
+        let submitted = self.submit_frame_read(frame, present_mode, |context| unsafe {
             if should_clear_shared_present_surface(
                 surface_width,
                 surface_height,
@@ -1702,11 +1702,12 @@ impl D3d11Renderer {
     }
 
     /// Hold shared storage through the GPU read, including when the subsequent
-    /// Present is skipped or fails. A full retirement queue skips the read.
+    /// Present is skipped or fails. Blocking mode waits for room in the retirement queue.
     #[cfg(windows)]
     fn submit_frame_read(
         &mut self,
         frame: &RenderFrame,
+        present_mode: D3d11PresentMode,
         submit: impl FnOnce(&windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext),
     ) -> Result<bool, RenderError> {
         let Some(lease) = frame.gpu_lease() else {
@@ -1721,7 +1722,10 @@ impl D3d11Renderer {
         }
         let tracker = self.gpu_completion.as_ref().unwrap();
         if !tracker.can_submit()? {
-            return Ok(false);
+            if present_mode != D3d11PresentMode::Blocking {
+                return Ok(false);
+            }
+            tracker.wait_for_capacity(gpu_completion::COMPLETION_TIMEOUT)?;
         }
         let query = tracker.acquire_query(&self.device)?;
         submit(&self.context);
